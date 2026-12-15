@@ -1,0 +1,128 @@
+package server
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"time"
+
+	"tuktuk/internal/extensions"
+	"tuktuk/internal/home"
+)
+
+const layoutPath = "layouts/default.json"
+
+type layout struct {
+	Theme         string `json:"theme"`
+	InspectorOpen *bool  `json:"inspectorOpen"`
+}
+
+func (l layout) valid() bool {
+	return (l.Theme == "light" || l.Theme == "dark") && l.InspectorOpen != nil
+}
+
+func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
+	if err := home.Dir(a.root, "layouts"); err != nil {
+		return err
+	}
+	m, err := extensions.Open(a.root)
+	if err != nil {
+		return err
+	}
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.Reload()
+			}
+		}
+	}()
+	mux.HandleFunc("GET /api/ui/layout", func(w http.ResponseWriter, r *http.Request) {
+		data, err := home.Read(a.root, layoutPath, 1024)
+		if errors.Is(err, fs.ErrNotExist) {
+			reply(w, layout{"light", new(true)}, nil)
+			return
+		}
+		var l layout
+		if err != nil || json.Unmarshal(data, &l, json.RejectUnknownMembers(true)) != nil || !l.valid() {
+			http.Error(w, "invalid layout", 500)
+			return
+		}
+		reply(w, l, nil)
+	})
+	mux.HandleFunc("PUT /api/ui/layout", func(w http.ResponseWriter, r *http.Request) {
+		var l layout
+		if !decode(w, r, 1024, &l) {
+			return
+		}
+		if !l.valid() {
+			http.Error(w, "invalid layout", 400)
+			return
+		}
+		data, err := json.Marshal(l)
+		if err == nil {
+			err = home.Atomic(a.root, layoutPath, data)
+		}
+		reply(w, l, err)
+	})
+	mux.HandleFunc("GET /api/ui/widgets", func(w http.ResponseWriter, r *http.Request) { widgets, _ := m.Snapshot(); reply(w, widgets, nil) })
+	mux.HandleFunc("GET /api/ui/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		rc := http.NewResponseController(w)
+		for {
+			_, changed := m.Snapshot()
+			// Invalidate once on connection as well, covering changes while offline.
+			rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if _, err := io.WriteString(w, "event: ui.updated\ndata: {}\n\n"); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
+			rc.SetWriteDeadline(time.Time{})
+			select {
+			case <-changed:
+			case <-r.Context().Done():
+				return
+			}
+		}
+	})
+	mux.HandleFunc("POST /api/plugins/{id}/enable", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
+		if err := m.Enable(r.PathValue("id")); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		reply(w, "enabled", nil)
+	}))
+	mux.HandleFunc("GET /api/plugins/{id}/export", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
+		data, err := m.Export(r.PathValue("id"))
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Write(data)
+	}))
+	mux.HandleFunc("POST /api/plugins/import", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, extensions.MaxArchive))
+		if err != nil {
+			http.Error(w, "archive too large", 413)
+			return
+		}
+		id, err := m.Import(data)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		reply(w, fmt.Sprintf("imported %s (inactive)", id), nil)
+	}))
+	return nil
+}

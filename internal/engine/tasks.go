@@ -1,0 +1,274 @@
+package engine
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"time"
+
+	"tuktuk/internal/effect"
+	"tuktuk/internal/plan"
+	"tuktuk/internal/policy"
+	"tuktuk/internal/store"
+)
+
+type Checkpoint struct {
+	State  string `json:"state"`
+	StepID string `json:"stepId"`
+	Phase  string `json:"phase"`
+}
+type Task struct {
+	ID string `json:"id"`
+	Checkpoint
+	Until     string         `json:"until,omitempty"`
+	ParentID  string         `json:"parentId,omitempty"`
+	Approval  *Approval      `json:"approval,omitempty"`
+	Children  []string       `json:"children,omitempty"`
+	Join      string         `json:"join,omitempty"`
+	WinnerID  string         `json:"winnerId,omitempty"`
+	Effect    *effect.Intent `json:"effect,omitempty"`
+	IntentSeq int            `json:"intentSeq,omitzero"`
+}
+
+type task struct {
+	id string
+	Checkpoint
+	parent        *task
+	owned         []*task
+	approval      int
+	children      []string
+	join          string
+	winner        string
+	terminal      int
+	outcome       string
+	stopping      bool
+	effect        *effect.Intent
+	intentSeq     int
+	recoverEffect bool
+}
+type Approval struct {
+	StepID      string `json:"stepId"`
+	ApprovalSeq int    `json:"approvalSeq"`
+	Prompt      string `json:"prompt"`
+}
+type change struct {
+	Version     int            `json:"version"`
+	TaskID      string         `json:"taskId"`
+	Kind        string         `json:"kind"`
+	From        Checkpoint     `json:"from"`
+	To          Checkpoint     `json:"to"`
+	Prompt      string         `json:"prompt,omitempty"`
+	Error       string         `json:"error,omitempty"`
+	Actor       string         `json:"actor,omitempty"`
+	CommandID   string         `json:"commandId,omitempty"`
+	ApprovalSeq int            `json:"approvalSeq,omitzero"`
+	Decision    string         `json:"decision,omitempty"`
+	Signal      *signalData    `json:"signal,omitempty"`
+	Wait        signalWait     `json:"wait,omitzero"`
+	ReceiptSeq  int            `json:"receiptSeq,omitzero"`
+	ExpiredAt   *time.Time     `json:"expiredAt,omitempty"`
+	Children    []string       `json:"children,omitempty"`
+	Join        string         `json:"join,omitempty"`
+	WinnerID    string         `json:"winnerId,omitempty"`
+	Outcome     string         `json:"outcome,omitempty"`
+	Effect      *effect.Intent `json:"effect,omitempty"`
+	IntentSeq   int            `json:"intentSeq,omitzero"`
+	Resolution  string         `json:"resolution,omitempty"`
+}
+
+func executable(step string) Checkpoint { return Checkpoint{"pending", step, "execute"} }
+
+func (t *task) change(kind string, to Checkpoint) change {
+	return change{Version: 1, TaskID: t.id, Kind: kind, From: t.Checkpoint, To: to}
+}
+
+func (r *run) decision(t *task, actor, id, decision string) change {
+	var c change
+	if decision == "approve" {
+		c = t.change("approval.decided", executable(r.plan.Steps[t.StepID].OnApprove))
+	} else {
+		c = t.finish("approval.decided", "rejected")
+	}
+	c.ApprovalSeq, c.Actor, c.CommandID, c.Decision = t.approval, actor, id, decision
+	return c
+}
+
+func (t *task) branch(next string, err error) change {
+	if err == nil {
+		return t.change("branch", executable(next))
+	}
+	c := t.finish("failed", "failed")
+	c.Error = err.Error()
+	return c
+}
+
+func (r *run) execute(t *task, expiredAt *time.Time) (change, bool) {
+	s := r.plan.Steps[t.StepID]
+	if t.State == "sleeping" {
+		return r.signalStep(t, s, expiredAt)
+	}
+	if t.State != "pending" {
+		return change{}, false
+	}
+	switch s.Type {
+	case "approval":
+		c := t.change("approval.requested", Checkpoint{"waiting", s.ID, "approval"})
+		c.Prompt = s.Prompt
+		return c, true
+	case "signal":
+		return r.signalStep(t, s, expiredAt)
+	case "parallel":
+		return t.spawn(s), true
+	case "end":
+		kind := "completed"
+		if t.hasLiveChildren() {
+			kind = "task.completing"
+		}
+		return t.finish(kind, "completed"), true
+	}
+	// Branch computation is claimed outside the run lock.
+	return change{}, false
+}
+
+func canonical(payload []byte, expected change) bool {
+	// The writer omits irrelevant fields. Reject even null or zero-valued extras.
+	raw, err := json.Marshal(expected, json.Deterministic(true))
+	return err == nil && bytes.Equal(raw, payload)
+}
+
+func (r *run) replay(event store.Event) error {
+	var c change
+	if err := json.Unmarshal(event.Payload, &c, json.RejectUnknownMembers(true)); err != nil {
+		return err
+	}
+	t := r.byID[c.TaskID]
+	if t == nil || r.legacyRejected {
+		return ErrConflict
+	}
+	if c.Kind == "signal.received" {
+		return r.replayReceipt(event, t, c)
+	}
+	expected, ok := r.expected(t, c)
+	if !ok || !canonical(event.Payload, expected) {
+		return ErrConflict
+	}
+	if expected.Kind == "effect.intent" {
+		t.recoverEffect = true
+	}
+	r.install(event, expected)
+	return nil
+}
+
+func (r *run) expected(t *task, c change) (change, bool) {
+	s := r.plan.Steps[t.StepID]
+	if c.Kind == "task.completing" && (c.Actor != "" || c.CommandID != "") {
+		return r.cancelIntent(t, c.Actor, c.CommandID)
+	}
+	switch c.Kind {
+	case "effect.intent", "effect.accepted", "effect.uncertain", "effect.resolved":
+		return r.expectedEffect(t, s, c)
+	}
+	if expected, ok := r.control(t); ok {
+		return expected, true
+	}
+	if r.blocked(t) || t.terminal != 0 {
+		return change{}, false
+	}
+	switch {
+	case t.approval != 0:
+		if !policy.Check(c.Actor, "approval:decide", r.ID).Allowed || !plan.ValidID(c.CommandID) || (c.Decision != "approve" && c.Decision != "reject") {
+			return change{}, false
+		}
+		return r.decision(t, c.Actor, c.CommandID, c.Decision), true
+	case t.State == "pending" && s.Type == "branch":
+		next, err := s.Next(r.input)
+		return t.branch(next, err), true
+	case t.State == "pending" && s.Type == "effect":
+		// An absent private grant is a historical fact, not today's config.
+		return t.effectDenied(), true
+	default:
+		if c.ExpiredAt != nil && (c.ExpiredAt.IsZero() || c.ExpiredAt.Location() != time.UTC || !expired(s, *c.ExpiredAt)) {
+			return change{}, false
+		}
+		return r.execute(t, c.ExpiredAt)
+	}
+}
+
+func (r *run) install(event store.Event, c change) {
+	t := r.byID[c.TaskID]
+	t.Checkpoint = c.To
+	t.approval = 0
+	t.installEffect(event.Seq, c)
+	if c.Kind == "effect.resolved" {
+		if r.resolutions == nil {
+			r.resolutions = make(map[command]struct{})
+		}
+		r.resolutions[command{c.Actor, c.CommandID}] = struct{}{}
+	}
+	if c.Kind == "approval.requested" {
+		t.approval = event.Seq
+	}
+	if c.Kind == "parallel.spawn" {
+		t.children, t.join, t.winner = c.Children, c.Join, ""
+		for i, entry := range r.plan.Steps[t.StepID].Children {
+			child := &task{id: c.Children[i], Checkpoint: executable(entry), parent: t}
+			t.owned = append(t.owned, child)
+			r.tasks = append(r.tasks, child)
+			r.byID[child.id] = child
+		}
+	}
+	if c.WinnerID != "" {
+		t.winner = c.WinnerID
+	}
+	if c.To.State == "completing" || c.Kind == "task.completing" {
+		t.outcome = c.Outcome
+		t.stopping = t.stopping || (c.Kind == "task.completing" && (c.Actor != "" || c.WinnerID != ""))
+	}
+	if c.Kind == "task.completing" && c.Actor != "" {
+		if r.cancellations == nil {
+			r.cancellations = make(map[command]struct{})
+		}
+		r.cancellations[command{c.Actor, c.CommandID}] = struct{}{}
+	}
+	if c.To.Phase == "done" {
+		t.terminal = event.Seq
+		t.stopping = false
+	}
+	r.modern = true
+	r.events = append(r.events, event)
+	r.updateStatus()
+}
+
+func (r *run) updateStatus() {
+	if root := r.tasks[0]; root.terminal != 0 {
+		r.Status = root.State
+		return
+	}
+	for _, t := range r.tasks {
+		if t.Phase == "reconcile" || (t.approval != 0 && !r.blocked(t)) {
+			r.Status = "pending"
+			return
+		}
+	}
+	r.Status = "running"
+}
+
+func (r *run) notify(err error) {
+	r.fault = err
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+func (e *Engine) commit(r *run, c change) error {
+	if r.fault != nil {
+		return r.fault
+	}
+	event, err := store.Append(e.root, r.ID, r.events, "task.transition", c)
+	if err == nil {
+		r.install(event, c)
+		if c.From.State == "sleeping" || c.To.State == "sleeping" || c.To.State == "completing" {
+			e.reschedule()
+		}
+	}
+	r.notify(err)
+	return err
+}

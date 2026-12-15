@@ -1,0 +1,143 @@
+# TukTuk architecture
+
+TukTuk is a server-first workflow engine. The [Linux foundation](../README.md) runs versioned JSON workflows with scalar branches, human approvals, single-use signals, absolute deadlines, parallel tasks, joins and cancellation. One Go executable serves both the CLI and an embedded TypeScript browser UI. It does not launch Pi.
+
+**Delivered:** a single local operator, authenticated loopback HTTP, a synced event log, restart recovery, a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. The sections below describe the wider design. Connectors, hooks, model adapters, agents, arbitrary plugin code, OS isolation and PII screening remain planned. The [feature matrix](feature-matrix.md) tracks the broader acceptance criteria.
+
+## Future example: route a Salesforce case
+
+An authenticated connector receives a case update. A rule checks the account and routes routine cases to the right queue without calling a model. For ambiguous cases, a local decision model scores urgency. The workflow can ask a language model to draft a reply from permitted fields. A reviewer can edit or reject the draft before a separate, authorized action writes it back to Salesforce.
+
+If the selected provider cannot receive the case data, the workflow routes the case to a human without sending the request. The same engine can run a GitHub review workflow by changing the trigger, steps and permissions.
+
+## What belongs in the server
+
+Borrow DSH’s separation of the harness from its interfaces, Pi’s small agent loop and OMP’s precise coding tools. Start with one server per OS user and restricted workers. Keep scheduling independent of HTTP and the UI so an approved host can embed the same engine with the same policy checks.
+
+| Component | Responsibility | Boundary |
+| --- | --- | --- |
+| Client API and connectors | Authenticate callers, validate incoming events and stream authorized updates | A source can trigger only workflows explicitly assigned to it. |
+| Workflow engine | Schedule steps, enforce limits, pause for decisions and resume runs | Only the engine advances run state. Individual steps cannot grant permissions. |
+| Run and session store | Record ordered events, checkpoints and pending decisions | A run tracks one workflow execution. A session holds a conversation across turns. |
+| Agent loop | Call a model and dispatch tools within a bounded step | Serialize turns in one session. Independent agents can run concurrently. |
+| Context and memory plugins | Retrieve permitted data and assemble inputs in a stable order | Every contribution has a source, scope and access policy. |
+| Model adapters | Invoke an approved model using its declared input and output types | No requirement for chat messages, tokens or streaming. No silent provider fallback. |
+| Capability registry | Select tools, connectors and models for a run | A registration makes a capability available, not authorized. |
+| Policy and execution | Check each action, obtain any required approval and dispatch it to a restricted worker | The model cannot grant permissions. The OS enforces worker limits. |
+
+## Workflow execution
+
+Define a workflow as versioned data: input types, named steps, permitted actions, transitions and limits. Start with declarative JSON. An optional TypeScript builder can emit the same plan at authoring time. The server validates the plan without running authoring code or requiring a JavaScript engine just to load a workflow.
+
+Version 1 accepts up to 64 reachable steps in an acyclic graph. Each run pins its validated plan and input. The server appends and syncs each event before advancing or notifying readers. Restart reconstructs the next step from committed transitions, truncates only an unfinished final record and refuses a corrupt complete record. The SHA-256 chain detects accidental corruption. It cannot authenticate history or detect a writer who replaces the chain or removes its tail.
+
+- **Triggers:** A client, schedule, webhook, polling connector or authorized event subscription can start a run. Adapters normalize Salesforce, GitHub and other API inputs into a source identity, event type, delivery ID and typed payload. Treat payloads as data, never as permission grants.
+- **Control flow:** Support conditional branches, parallel steps with explicit joins, bounded loops and nested workflows. Pin the plan version per run. Record external inputs, model outputs, human decisions and any ordering that affects a branch. Given the same plan and recorded inputs, the scheduler must choose the same transitions. A fresh model call need not return the same answer.
+- **Recovery:** Validate every journal before dispatch. Checkpoint completed steps. The [loopback effect adapter](../README.md#send-a-local-effect) records intent before sending. For unfinished requests, retry only within the receiver’s deduplication window or after authoritative confirmation of absence. Otherwise stop for reconciliation. A recorded uncertain result requires an operator, not another restart.
+
+## Events, hooks and human decisions
+
+Publish typed events for run, step, model, tool and approval outcomes. Allow authorized users to register custom events and actions. An observer sees only permitted fields. A separately authorized subscription can start another workflow. Track the originating event and bound trigger depth to prevent feedback loops.
+
+Before dispatch, a hook may propose an edit, replace an action, reject it or request human review. Run hooks in a declared order with their own restricted permissions. Hooks cannot rewrite committed events, remove data restrictions or disable mandatory checks.
+
+Policy determines which actions run automatically, which require a named reviewer role and which are forbidden. Persist a pending review across disconnects and restarts. An authorized reviewer may approve, reject or return an edited proposal. Revalidate edits as new proposals. Bind approval to one run, step, action, destination and exact input. Reject expired or reused approvals and recheck current policy before dispatch. **Approval cannot override a denial.**
+
+## One session across clients
+
+`tuktuk serve` starts the server. `tuktuk web` prints its address and current login code. The browser, `tuktuk run` and `tuktuk decide` use the same API and local operator identity. A terminal UI, session attachment and SDK are future clients.
+
+Start with authenticated HTTP on loopback. Use JSON requests for commands and server-sent events for updates. Serve the web UI from the same origin with local HTML, CSS and JavaScript. Validate the host and browser origin, protect state-changing requests against forgery and never put credentials in URLs. Remote access is off by default.
+
+Scope command IDs to the authenticated caller and delivery IDs to the source and trigger. Record acceptance before acknowledging it. An identical retry returns the existing run ID. Reject reuse of an ID with different input.
+
+Each durable event has a run ID and increasing sequence number, plus a session ID when applicable. A reconnecting client supplies the last sequence it applied. The server sends missed events and continues the live stream without a gap. Token previews are temporary; the completed message replaces them. Closing a client leaves work running. An explicit stop command cancels work.
+
+## Models, agents and memory
+
+Select a model per step by capability and input/output schema. A decision model might accept a record and return a score; a language model might stream a draft. A new model family supplies an adapter and a contract. Reject incompatible connections before execution. Model output is data, not authorization to act.
+
+An agent combines a model, instructions, permitted tools, context sources and a budget. Run agents in isolated workspaces. Allow direct messages and explicit artifact transfers through the server, subject to sender and recipient permissions. A child cannot inherit more authority than its parent can delegate.
+
+SimpleCode remains independent. A proposed CLI adapter lets it start a TukTuk session, resume by ID and send review feedback. TukTuk also runs workflows without SimpleCode. An external agent runtime is eligible only if the deployment can enforce the same data and execution restrictions.
+
+Agents request context explicitly. Optional plugins provide session, agent, workspace or organization memory with separate read and write permissions. Record source versions, ordering and size for each contribution. Attribute token usage and cache changes where supported, distinguishing estimates from provider counts. Keep required access checks in the engine even when a memory plugin is replaced.
+
+## Milestone 8: model access
+
+Offer three explicit choices in the CLI and browser: **Sign in with ChatGPT** for eligible plan usage, **OpenAI API key** for separately billed API calls, and **Local inference** for approved local endpoints. Show the selected account, model and billing mode before execution. If access expires, a model disappears or a limit is reached, pause for operator action. Never switch accounts, billing modes or providers automatically.
+
+For eligible open-source, locally hosted installations, follow OpenAI’s [Sign in with ChatGPT registration flow](https://developers.openai.com/siwc/token-sharing-open-source). Persist an opaque host ID before first sign-in. Register TukTuk’s own OAuth client for the selected user and workspace, validate the ID token and check consent for plan usage. Do not reuse another application’s client ID or credentials. No Codex CLI is required.
+
+The Go server manages [credential storage and refresh](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions). Keep tokens and API keys out of browser state, journals, diagnostics and exports. Store only credential references in workflows. Recheck authorization on resume and discard cached model choices when accounts change.
+
+For ChatGPT plan usage, fetch the signed-in account’s catalog from `GET /v1/models` and show only listed models. Use the same account’s access token for `POST /v1/responses` at `https://api.openai.com` with `store: false` and `stream: true`, following [OpenAI’s inference requirements](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference). These streaming requirements apply only to this adapter. Air-gapped profiles must block cloud sign-in, token refresh, catalog discovery and inference.
+
+## Data access and provider policy
+
+Use deployment profiles to set the maximum permissions. A connected profile can allow selected external APIs and models. A restricted profile can limit them to internal endpoints. An air-gapped profile uses local resources only. Workflows and users may narrow these permissions, never expand them. Restrict network access at the OS boundary as well as in the server.
+
+Evaluate the caller, workflow, agent, model, destination, operation and data source together. Deny by default. Apply two separate checks:
+
+1. **Before access:** Resolve the actual resource and enforce folder rules in the worker’s filesystem view. For example, deny a hosted model access to `payroll/` and `legal/` even when a local model may read them. Cover aliases, shell commands, search indexes and child processes. Carry source restrictions into summaries, tool results, memory, caches and agent messages. Recheck on model changes; exclude restricted history or block the request if its origin is unknown.
+2. **Before transmission:** After all hooks and formatting, check the complete outbound payload against the exact model and endpoint. For selected destinations, run an approved local classifier for personally identifiable information (PII) before sending any bytes. Policy can block a match, require review or allow redaction followed by a fresh check. Block delivery if a required scanner fails or cannot inspect part of the payload. Send only the checked payload to the checked destination. Repeat checks on retries or destination changes.
+
+A classifier can miss sensitive data. A clean scan cannot lift a folder restriction. Route outbound traffic through the controlled sender so tools, plugins and external runtimes cannot bypass these rules. Keep a tamper-evident audit record of actions, policy versions, decisions and approvals without copying sensitive payloads into diagnostics.
+
+## Keep the runtime small
+
+Use Go for the server, CLI and workflow engine. Keep scheduling, policy, storage and adapters in separate packages. Use the standard library first: `net/http` for the API, `encoding/json` for plans and `go:embed` for local web assets. Ship the base application as one executable. Neither Node.js nor a plugin host is required to run a model-free workflow.
+
+The Go application replaces the TypeScript/Pi prototype. TypeScript is now a build tool for the browser only. Verify cancellation, worker isolation and packaging separately on each future target OS. Apply the [dependency policy](feature-matrix.md#dependency-approval) to the toolchain, runtime, model artifacts and external executables too.
+
+Register built-in capabilities explicitly at startup. Load external extensions only from approved locations. Never execute a plugin just because it appears in a workspace.
+
+Keep language servers, shell access and other high-privilege integrations optional. A read-only session should work without installing or starting any of them. Build a library in-house when the team can review and maintain it. Use approved security primitives rather than writing custom cryptography.
+
+## Live extensions and portable workspaces
+
+Today, the sole extension slot is `app.inspector`. It displays a title and plain text. The local operator enables a validated directory through the CLI. Each second the server checks the registry and authorized files, keeping the last valid card during a bad edit. Removing a grant removes the card. UI notifications are independent of the run journal. A `.tuk` archive carries the two card files and their checksums, not an authorization. The destination imports it inactive. Checksums do not prove who published it.
+
+Keep customizations outside the Go executable. Store versioned, human-readable definitions under `~/.tuktuk/` in `plugins/`, `agents/`, `workflows/`, `hooks/`, `themes/`, `layouts/` and `profiles/`. Each plugin has its own directory with a `manifest.json` declaring its identity, version, compatible host API, required capabilities, requested permissions and contributions. Save edits from the UI to the same files users can edit and version independently.
+
+### Web workspace
+
+Make the browser a full client for sessions, workflows, run history, agents, integrations, approvals, model settings and policy inspection. Let users arrange panels and save layouts per profile. Expose named slots such as `app.sidebar`, `workspace.main`, `app.inspector`, `session.toolbar`, `session.composer` and `app.statusbar`.
+
+Prefer declarative widgets, forms and actions. For example, a token monitor can subscribe to authorized usage events in `app.inspector`. Displaying costs does not grant permission to pause an agent. Each control calls the server under the current user's and plugin's permissions.
+
+Render custom HTML, CSS and JavaScript in a sandboxed frame with a separate origin, no ambient credentials and network access denied by default. Expose only a narrow, validated message interface. Do not inject plugin code or styles into the host page. Preview generated extensions with synthetic inputs before installation. Run executable backend plugins as restricted subprocesses over JSON-RPC, not native Go plugins.
+
+### Reload without losing work
+
+1. In development, watch approved directories for saved changes. Validate the complete candidate, dependencies, integrity and permissions before activation. New permissions require fresh authorization.
+2. Stage the candidate in isolation. If validation or startup fails, show diagnostics and keep the last authorized version. A revoked permission takes effect immediately, even on an older version.
+3. Switch registrations together and notify connected clients to refresh only affected panels. Preserve the active session, drafts and layout. New runs use the new version. Existing runs keep pinned versions under current policy; pause if a required version is no longer authorized.
+4. When no run needs the retired version, release its subscriptions, timers and workers. Disable dependents when a required capability disappears.
+
+Enterprise deployments can restrict reload to approved releases. Classified profiles disable live editing and reload by default. Site policy governs imports, exports and executable code in every profile.
+
+### Export and reuse
+
+Use a `.tuk` ZIP archive with a versioned manifest, file digests and signatures where required. Export an individual definition or a profile with selected dependencies. Include only approved portable files. Exclude credentials, permission grants, session history, private memory, audit records and machine-specific paths. Resolve secret references and local resources on the destination.
+
+Before extraction, reject unsafe paths, links and oversized archives. Verify integrity, publisher trust, compatibility and dependencies. Show a preview and requested permissions. Import into an inactive state; activation requires local authorization. A valid checksum alone does not establish trust.
+
+
+## Build order
+
+The model-free engine and local clients are in place. Before adding connectors, follow the [durable execution roadmap](durable-execution.md) for task checkpoints, signals, recovery from uncertain writes and approval rules.
+
+| Stage | Deliverable | Proof before moving on |
+| --- | --- | --- |
+| 1. Model-free engine | Run a versioned plan with rules, a human gate, policy checks and a local event log. | Process a synthetic case without Pi, a model or a repository. Resume after a restart without repeating a completed action. |
+| 2. Server and clients | Expose the engine through the authenticated API, terminal and web UI. Add a connector and permissioned event hooks. | Submit a case twice, review it in another client and produce one authorized update. Reject an unauthorized trigger. |
+| 3. Models and data policy | Add a decision adapter, a language adapter, scoped context and a controlled sender. | Route a case by score. Demonstrate that forbidden folder data and flagged PII never reach the selected provider. |
+| 4. Agents | Add the bounded agent loop, isolated tools, cache reporting and session resume. | Resume an agent with review feedback and reject an unauthorized cross-agent transfer. |
+| 5. Restricted release | Package approved inputs and local UI assets for offline installation. Verify the build, execution limits and data handling against site policy. | Rebuild offline, reject altered artifacts and demonstrate operation with public network access blocked. |
+
+## Classified deployment boundary
+
+Treat session history, tool output, caches, temporary files and crash reports as sensitive. Keep reconstructable content in protected session storage under site retention rules. Keep raw prompts, file contents and secrets out of routine diagnostics. Enforce network restrictions outside the application as well as in provider configuration.
+
+Use synthetic data until the responsible security authority approves the specific build, model, configuration and environment. Local execution and a small dependency tree alone do not authorize classified use.

@@ -1,5 +1,6 @@
 node_modules/
-dist/
+/internal/web/dist/
+/tuktuk
 .env
 .env.*
 .tuktuk/

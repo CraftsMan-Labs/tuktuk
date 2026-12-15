@@ -1,0 +1,54 @@
+# Why I chose this stack for TukTuk
+
+I want to run a workflow without installing a coding agent, opening a browser or calling a language model. I also want to open that same workflow in a browser, inspect a decision and change how the workspace looks without rebuilding the server. Those two requirements shaped my choice of stack.
+
+**I chose Go for the server, workflow engine and CLI.** The [first working version](../README.md) replaces the TypeScript/Pi prototype. It runs model-free workflows and serves the browser UI. The adapter, agent and isolation decisions below describe what I want to build next.
+
+## Why Go
+
+I wanted to see how much of the first working system I could build with one toolchain. Go gives me an HTTP server and client through `net/http`, JSON support through `encoding/json`, cancellation through `context`, and tests through `testing`. I can use `go:embed` to ship the browser assets with the server and CLI in one executable per target platform.
+
+I’ll keep scheduling, policy, storage and integrations in separate Go packages. I can change how a Salesforce connector works without changing how the scheduler resumes a run. I don’t need to deploy a separate service for each module.
+
+I considered two alternatives:
+
+- **TypeScript on Node.js** gave me a quick way to explore Pi. I could remove Pi and keep Node, but most of the prototype’s behavior belongs to Pi. There’s little first-party runtime code to preserve, and I’d rather avoid requiring a separate Node installation on production machines.
+- **Rust** offers fine control over memory and resource usage. For the first release, I’m more concerned with getting permissions, cancellation and recovery right than with low-level resource tuning. Go covers the HTTP and serialization work I need without adding crates or maintaining a second backend toolchain.
+
+The tradeoff is that I have to replace behavior the prototype got from Pi. I started with a model-free workflow that can pause for approval and recover after a restart. That gives me a way to test the engine independently of any provider.
+
+## Why the workflow comes first
+
+A Salesforce case might need a routing rule, a decision model that returns a score, or a person’s judgment. I don’t want to turn every one of those operations into a chat prompt. I’ll describe workflows as versioned JSON plans with typed inputs, named steps, transitions and limits. An optional TypeScript authoring tool can produce the same JSON without making the server execute user code.
+
+I’ll use an append-only local event log and checkpoints to start. The engine can reconstruct a decision from recorded inputs without calling the model again. If a crash leaves the outcome of a Salesforce update unknown, I want the engine to reconcile it with Salesforce before trying again. That matters more to me than introducing a database service or message broker on day one.
+
+## Why a browser UI
+
+What I liked about DSH was being able to operate the harness from the browser. I want to start a task in the terminal, close it, then review the result in the web UI. The server owns the run. Both clients use authenticated HTTP with JSON commands and server-sent events for live updates.
+
+I’ll write the frontend in **TypeScript, HTML and CSS**. TypeScript helps me catch mismatches between server events and UI state during development. I’ll compile it to browser-native JavaScript modules at build time and embed the output with `go:embed`. Users won’t need Node.js, a development server or a connection to a CDN.
+
+I’ll start with native Web Components for reusable panels. If keeping the session view, workflow editor and inspector in sync requires building my own reactive framework, I’ll evaluate Preact instead.
+
+## How I want the interface to feel
+
+I want the current task to be the first thing I see. On a wide screen, I’ll put workspace navigation on the left, the conversation or workflow in the center and a collapsible inspector on the right. On a narrow screen, the inspector opens on demand. An approval belongs next to the proposed change, with the destination and the exact action visible before I confirm.
+
+I’ll use CSS custom properties for type, spacing, color and focus styles so built-in panels and custom widgets can share a theme. I’ll use a readable system font for prose, monospace for code and aligned numbers for usage. I’ll reserve strong color for decisions and status, always paired with a label. Before adding more panels, I’ll check the workspace with a long transcript, a pending approval and a failed run in both light and dark themes, using the keyboard as well as the mouse.
+
+## Why extensions live outside the executable
+
+I want the base application to work offline and a saved widget to update while a session is running. I’ll embed the default UI and keep user-defined plugins, layouts and workflows under `~/.tuktuk/`. The UI and a text editor should modify the same files.
+
+I’ll use declarative panels for common widgets, sandboxed browser frames for custom interfaces and restricted subprocesses speaking JSON-RPC for executable backend extensions. I chose subprocesses over Go’s native plugin mechanism so the server can stop and replace an extension without restarting itself. A separate process still needs OS-enforced limits.
+
+For sharing, I chose a `.tuk` package: a ZIP archive with a versioned manifest and file digests. I can move a workspace to another machine without copying credentials or access grants. The destination verifies the package and decides what to authorize.
+
+## Where I draw the security boundary
+
+I want as few external dependencies as practical, but I won’t write my own cryptography to reach zero. I’ll use the standard library first and apply the same [dependency review](feature-matrix.md#dependency-approval) to build tools, transitive packages and code copied into the repository.
+
+I’ll enforce permissions in the engine and at the OS boundary. A model barred from `payroll/` must also be barred from summaries derived from it. For selected providers, I’ll require a local check for personally identifiable information (PII) after hooks have finished editing the request and before any data leaves. If a required check cannot run, the request stays local. A clean scan cannot override a folder restriction.
+
+I’ll use the [architecture and build order](architecture.md#build-order) to verify these choices. A small executable makes distribution easier. It does not establish that a deployment is safe for classified data.

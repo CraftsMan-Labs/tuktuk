@@ -1,0 +1,21 @@
+# Milestone 5: external effects
+
+Prove recovery against a real synthetic loopback HTTP receiver before adding service connectors. Never equate a missing response with failure. Keep v1 workflows, journal prefixes, signal redaction and the single-binary Go runtime. No cloud credentials, plugins, shell, arbitrary URLs or new dependencies.
+
+## 1. Operator-controlled actions
+
+An effect step is exactly `{"id":"send","type":"effect","action":"notify","body":{"case":42},"next":"done"}`. `Action string` is a valid ID, `Body jsontext.Value` a literal JSON object up to 64 KiB, `NextStep` the same-owner successor. No implicit access to input or signals. The operator alone configures private optional `$TUKTUK_HOME/effects.json`: `{"notify":{"url":"http://127.0.0.1:9901/notify","strategy":"idempotent","ttlSeconds":300}}`. Reject unknown fields, unsafe files, URLs outside numeric IPv4 loopback with explicit port and simple path, and redirects. Load at startup; restart for changes. Only idempotent requires a positive bounded TTL. Other strategies: `verify`, `manual`. Missing grant before intent fails the step without I/O.
+
+## 2. Durable protocol
+
+`internal/effect` exposes `Load(*os.Root) (Registry,error)`, `type Registry map[string]Target`, `type Target struct {URL string; Strategy string; TTLSeconds int}` (JSON url,strategy,ttlSeconds), `type Intent struct {Action string; Target Target; Digest string; Key string; CreatedAt time.Time}` (JSON action,target,digest,key,createdAt). `Registry.Dispatch(i Intent, body []byte, recovery bool, now func() time.Time) bool` returns true only for confirmed acceptance. Recheck identical current grant and SHA-256 lowercase hex digest. POST exact compact JSON body, `X-TukTuk-Effect` stable key, `Idempotency-Key` only for idempotent. Only 200/201/204 confirm. Bound time, disable proxies, implicit retries and redirects. No response content in logs or journals.
+
+Persist `effect.intent` before I/O (waiting/effect); derive key from run/task/step, retain digest, destination, strategy and UTC time. Commit `effect.accepted` and successor together or `effect.uncertain` (waiting/reconcile, pending status) on ambiguous result. Never loop on errors. On recovery of an unmatched intent only: manual never resends; idempotent repeats the identical key and bytes strictly within the dedup window; verify GETs same endpoint and effect header (200/204 confirms, 404 definitively absent permits one POST, anything else stops). Require a receiver guaranteeing durable deduplication or authoritative, final absence respectively. Changed grants and expired keys stop for review. Never dispatch during replay validation or under run/registry locks. Serialize cancellation with dispatch: unresolved writes cannot be discarded by cancellation or failFast. Reconcile before cleanup, never dispatch further work under a stopping ancestor.
+
+## 3. Operator resolution
+
+`Task.Effect *effect.Intent` (`effect`) and `Task.IntentSeq int` (`intentSeq`) while unresolved. Each effect transition carries `effect` and `intentSeq` (intent may omit its own seq). `effect.resolved` adds actor, commandId, resolution. Operator `Engine.Resolve(actor,id string,c ResolveRequest) (View,error)` accepts `TaskID string, IntentSeq int, Resolution string (applied|notApplied), CommandID string` lower camel JSON. Applied advances, notApplied fails, neither resends. Require policy `effect:resolve`; policy `effect:dispatch` for writes. Reject stale or racing decisions. `POST /api/runs/{id}/resolve` authenticated like decisions, CLI `tuktuk resolve <run-id> <task-id> <intent-seq> <applied|notApplied>`. Console shows evidence and explicit confirmation, distinct from approval.
+
+## 4. Verification
+
+Test each strategy against a counting receiver at the accepted-before-ack crash boundary, absence, ambiguous results, changed grant, expiry, replay corruption, parallel cancellation and competing resolutions. Run Go tests, engine/server/effect race checks, TypeScript check/build, binary build and module inventory. Exercise CLI and browser against a private synthetic home. Update README and roadmap with guarantees and limits. Milestone 6 owns editable hooks; milestone 7 owns general connectors.

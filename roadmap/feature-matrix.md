@@ -1,0 +1,60 @@
+# TukTuk feature matrix
+
+**Default: add no third-party dependencies.** Pi, DeepSeek Harness (DSH), Oh My Pi (OMP) and SimpleCode are design references. Borrowing an idea does not approve its implementation or its dependency tree.
+
+The [Linux foundation](../README.md) ships as one Go executable with no third-party Go modules. The [build manifest](../package.json) pins TypeScript 7.0.2 for the embedded browser UI. Review the full [lockfile](../package-lock.json), including platform-specific compiler binaries, before approving a restricted build. A version pin identifies a release; it does not establish trust.
+
+## Capabilities
+
+“Current” describes the foundation. “Partial” means only the named subset works. “Planned” describes the agreed direction for the [workflow engine](architecture.md#workflow-execution). “Proposed” describes a design to evaluate. “Required” blocks classified deployment until verified.
+
+| Capability | Reference | Status | Acceptance criterion |
+| --- | --- | --- | --- |
+| Minimal agent loop | Pi | Planned | Run a prompt, execute a tool and return its result without loading optional integrations. |
+| Cache reporting | TukTuk | Planned | Show reported cache reads in the terminal and emit per-message token counts without including prompt text. |
+| Lean Go runtime | TukTuk | Current on Linux | Ship the base server, CLI and web assets in one executable. Run a model-free workflow without Node.js or external plugins. |
+| Model-free workflows | SimpleCode | Partial: JSON branches, approvals, signals, deadlines and nested parallel joins | Run equivalent declarative and TypeScript-built plans with branching, parallel joins, bounded loops and nested steps without an LLM. |
+| Run recovery | TukTuk | Current for local journals and [loopback effects](../README.md#send-a-local-effect) | Kill the worker after acceptance but before acknowledgement. Recover without duplicating the write. Preserve uncertain outcomes for operator review even during cancellation. |
+| API and event triggers | TukTuk | Planned | Accept synthetic Salesforce and GitHub events through separate connectors. Deduplicate retries and reject unauthorized triggers. |
+| Hooks and human review | TukTuk | Partial: approve or reject | Permit observation, edits, replacement, rejection and follow-on runs separately. Recheck edits and reject stale approvals or attempts to override a denial. |
+| Model contracts | TukTuk | Planned | Use a decision score and a language model in different steps. Register a non-chat adapter without changing the scheduler. |
+| Agent coordination | SimpleCode | Planned | Run agents concurrently in isolated workspaces. Deliver permitted messages and block restricted artifact transfers. |
+| Runtime interoperability | SimpleCode | Planned | Let SimpleCode start and resume a TukTuk session with feedback. Run TukTuk independently and reject external runtimes that cannot enforce policy. |
+| Pluggable memory | TukTuk | Planned | Request context by session, agent, workspace or organization. Replace a memory provider without widening access. |
+| Replaceable providers | DSH | Planned | Switch between approved model providers without editing the loop. Reject unapproved endpoints rather than falling back to a public service. |
+| [Model access modes](architecture.md#milestone-8-model-access) | TukTuk | Planned · Milestone 8 | Exercise ChatGPT plan usage, API-key billing and local inference independently. Verify that exhausted plan usage never triggers a paid API call, switching accounts refreshes the catalog and local-only operation makes no cloud requests. |
+| Live extension reload | DSH | Partial: inspector text cards | Refresh a saved widget without losing a draft. Keep the last authorized version on failure, pin active runs and release retired resources. |
+| Custom web workspace | TukTuk | Partial: theme and inspector visibility | Save a sidebar widget and layout, restart and restore both. Deny an unauthorized action even when the widget displays its control. |
+| Portable extensions | TukTuk | Partial: one card per archive | Export a profile and restore it on a clean installation without secrets or grants. Reject tampering and require local approval before activation. |
+| Extension policy | TukTuk | Required | Block unapproved code, live reload and unauthorized exports in the classified profile. Apply permission revocation to pinned versions. |
+| Context accounting | DSH | Planned | Explain which prompt section, tool schema or message changed the request prefix. Keep sensitive content out of diagnostic logs. |
+| Code intelligence | OMP | Proposed | Enable an approved local language server per workspace. Keep basic editing usable without it. |
+| Deployment profiles | TukTuk | Required | Allow a configured API in a connected profile, restrict traffic to internal endpoints in a restricted profile and reject all external connections when air-gapped. |
+| Model-specific folder rules | TukTuk | Required | Permit a local model to read a protected folder. Deny a second model direct, aliased and indirect access, including through summaries and retained history. |
+| Pre-provider inspection | TukTuk | Required | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
+| Audit integrity | TukTuk | Required | Detect altered or missing action records. Trace a denial to its policy version without exposing the blocked content. |
+| Offline operation | TukTuk | Required | Install and run from approved local artifacts with public network access blocked. Disable automatic downloads, updates and external telemetry. |
+| Tool and extension isolation | TukTuk | Required | Deny unapproved executable code, including workspace plugins. Enforce filesystem, process and network limits outside the model, including for child processes. |
+| Sensitive data handling | TukTuk | Required | Apply site access, storage, retention and deletion rules to sessions, caches, logs, temporary files and crash reports. Verify with synthetic data. |
+| Release integrity | TukTuk | Required | Rebuild offline from approved inputs, compare artifact digests and reject unsigned, altered or unapproved release bundles. |
+
+## Build or adopt
+
+1. **Use the approved runtime and standard library first.** Remove the feature if its value does not justify the additional code or permissions.
+2. **Build in-house when we can own the result.** Implement the smallest useful interface. Build a complete library if necessary and if a named maintainer can cover testing, independent review, fixes and long-term compatibility. Prefer approved, independently evaluated implementations for cryptography and other security-critical primitives. If none qualifies, block the feature.
+3. **Treat external code as an exception.** Apply the same review to runtime and build dependencies, transitive packages, native binaries, plugins and vendored source. Copying code into the repository does not make it first-party.
+
+## Dependency approval
+
+Before adding or upgrading an external component, record the following with the change:
+
+- **Need and ownership:** the capability, alternatives considered, reason for the exception, responsible maintainer and independent approver.
+- **Trust evidence:** upstream source, publisher identity, exact version, artifact digest, verified provenance, maintenance history and known vulnerability review. Inspect the shipped code, install scripts, native payloads and changes to the dependency tree.
+- **Exposure:** build-time and runtime permissions, data access, network requirements and how to disable or replace the component.
+- **Release evidence:** include the component in the software bill of materials (SBOM). Store approved artifacts in a controlled repository. Reject unreviewed changes to the dependency graph and disable install scripts unless separately approved.
+
+If evidence is missing, keep the component out of the restricted build. Reopen review when ownership, provenance or exposure changes, or when a vulnerability affects the approved version.
+
+## Classified deployment
+
+This roadmap does not authorize TukTuk to handle classified data. Use synthetic data until the responsible security authority approves the specific build, model, configuration and operating environment. Keep the verification results and dependency approvals with that release.

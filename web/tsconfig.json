@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "module": "ESNext", "strict": true,
+    "lib": ["ES2023", "DOM"], "types": [], "noEmitOnError": true,
+    "rootDir": "src", "outDir": "../internal/web/dist"
+  },
+  "include": ["src/**/*.ts"]
+}

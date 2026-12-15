@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TukTuk · Workflows</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <form id="login" method="post" hidden>
+    <img src="/mark.svg" width="48" alt="">
+    <h1>TukTuk</h1>
+    <p>Run <code>tuktuk web</code> in your terminal, then enter the code for this server.</p>
+    <label>Login code <input type="password" required autocomplete="off" id="code"></label>
+    <button class="primary">Connect to workspace</button>
+    <p role="alert"></p>
+  </form>
+  <div id="workspace" hidden>
+    <header>
+      <strong class="brand"><img src="/mark.svg" width="31" alt="">TukTuk</strong>
+      <span class="context">Workflow console</span>
+      <span id="connection" role="status">Local server</span>
+      <button id="theme" title="Switch theme" aria-label="Switch theme">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path fill="currentColor" d="M12 3.5a8.5 8.5 0 0 0 0 17Z"/></svg>
+      </button>
+      <button id="inspect" aria-controls="inspector" aria-label="Toggle inspector" title="Toggle inspector">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+      </button>
+    </header>
+    <nav aria-label="Workflow runs">
+      <button id="new-run" class="primary"><span aria-hidden="true">＋</span> New run</button>
+      <run-list></run-list>
+    </nav>
+    <main>
+      <p role="alert" id="notice"></p>
+      <run-detail></run-detail>
+    </main>
+    <aside id="inspector">
+      <h2>Inspector</h2>
+      <run-inspector></run-inspector>
+      <div id="widgets"></div>
+    </aside>
+  </div>
+  <dialog aria-labelledby="form-title">
+    <form id="start" method="dialog">
+      <h2 id="form-title">New run</h2>
+      <label>Workflow<select id="plan" required></select></label>
+      <label>JSON input<textarea id="input" rows="7" spellcheck="false" required>{}</textarea></label>
+      <p role="alert"></p>
+      <footer><button type="button" id="cancel">Cancel</button><button class="primary" id="submit">Start run</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>
