@@ -2,7 +2,7 @@
 
 TukTuk is a server-first workflow engine. The [Linux foundation](../README.md) runs versioned JSON workflows with scalar branches, human approvals, single-use signals, absolute deadlines, parallel tasks, joins and cancellation. One Go executable serves both the CLI and an embedded TypeScript browser UI. It does not launch Pi.
 
-**Delivered:** a single local operator, authenticated loopback HTTP, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded model turns](../README.md#run-a-model-step), a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. [Deployment controls](../README.md#restricted-deployment) include profile ceilings, text inspection rules and an audit chain. The Linux service templates constrain the server, not external receivers. Native vendor event connections, autonomous tool use and arbitrary plugin code remain planned.
+**Delivered:** a single local operator, authenticated loopback HTTP, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded agent loops](../README.md#run-a-bounded-agent), a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. [Deployment controls](../README.md#restricted-deployment) include profile ceilings, text inspection rules and an audit chain. The Linux service templates constrain the server, not external receivers. Native vendor event connections, model-directed external effects and executable plugins remain planned.
 
 ## Future example: route a Salesforce case
 
@@ -54,6 +54,8 @@ Scope command IDs to the authenticated caller and delivery IDs to the source and
 Each durable event has a run ID and increasing sequence number, plus a session ID when applicable. A reconnecting client supplies the last sequence it applied. The server sends missed events and continues the live stream without a gap. Token previews are temporary; the completed message replaces them. Closing a client leaves work running. An explicit stop command cancels work.
 
 ## Models, agents and memory
+
+The `agent` step can choose only between approved pure functions. Each task keeps its own observation history. The engine pins the model binding and records an intent for each attempt. The operator authorizes the remaining budget, not a general right to use tools. The `model` step still requires one approval per request and has no tools. Workspace access, shared memory and agent messaging below are design goals.
 
 Select a model per step by capability and input/output schema. A decision model might accept a record and return a score; a language model might stream a draft. A new model family supplies an adapter and a contract. Reject incompatible connections before execution. Model output is data, not authorization to act.
 

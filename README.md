@@ -192,6 +192,29 @@ Keep `models.json` private (mode `0600`). Only use `profile: "connected"` when c
 
 Set the workflow’s `account` and `model` to the intended pair before starting a new run. The [Milestone 8 plan](roadmap/plns/MILESTONE-8.md) describes recovery and verification.
 
+## Run a bounded agent
+
+Use an `agent` step when the model should choose a local tool, see its result and answer in another turn. A `model` step still sends one static prompt. Both use the same account setup.
+
+Save `workflows/math.json` in your TukTuk home. Replace `lab` and `demo` with an approved account and model.
+
+```json
+{"version":1,"id":"math","start":"solve","steps":[
+  {"id":"solve","type":"agent","account":"lab","model":"demo",
+   "prompt":"Use calculate to multiply 123 by 37, then report the result.",
+   "tools":["calculate"],"maxTurns":3,"next":"done"},
+  {"id":"done","type":"end"}
+]}
+```
+
+Run `./tuktuk run math input.json` with `{}` as input. Review the task in the browser or use `./tuktuk models` and `./tuktuk model <run-id> <task-id> <seq> <binding>`. For three remaining calls, type `yes 3`. A plain `yes` cannot authorize a loop. HTTP clients must include the pinned **total** `maxTurns` in the model command, even when continuing partway through.
+
+One approval permits up to 2–8 turns in total, not just one billable request. The model must return a single JSON object, for example `{"tool":"calculate","input":"123*37"}` or `{"final":"4551"}`. `calculate` evaluates signed integer arithmetic. `text_stats` counts bytes, Unicode code points, words and lines. Only listed tools can run. Neither can access files, the network, workflow inputs or other tasks.
+
+Each new prompt includes this task’s goal and previous tool inputs and results. The provider sees those values, and the journal retains them in plaintext. Account inspection rules check both the original fields and the assembled prompt. Keep goals within 4,096 UTF-8 bytes and tool inputs within 512 bytes. The full prompt must fit 16 KiB.
+
+Check the timeline before continuing an interrupted turn. An intent consumes a turn even if its outcome is unknown. Restart does not grant new calls or reset the budget. A continuation uses the original account binding. Cancel the task rather than switching providers mid-loop.
+
 ## Send a local effect
 
 Use a dedicated synthetic receiver that you control. With the server stopped, save this as `effects.json` in the TukTuk home with mode `0600`:

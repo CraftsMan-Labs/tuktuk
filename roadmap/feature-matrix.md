@@ -10,7 +10,7 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 
 | Capability | Reference | Status | Acceptance criterion |
 | --- | --- | --- | --- |
-| Minimal agent loop | Pi | Planned | Run a prompt, execute a tool and return its result without loading optional integrations. |
+| Minimal agent loop | Pi | [Bounded pure tools](../README.md#run-a-bounded-agent) | Run a prompt, execute a tool and return its result without loading optional integrations. |
 | Cache reporting | TukTuk | Planned | Show reported cache reads in the terminal and emit per-message token counts without including prompt text. |
 | Lean Go runtime | TukTuk | Current on Linux | Ship the base server, CLI and web assets in one executable. Run a model-free workflow without Node.js or external plugins. |
 | Model-free workflows | SimpleCode | Partial: JSON branches, approvals, signals, deadlines and nested parallel joins | Run equivalent declarative and TypeScript-built plans with branching, parallel joins, bounded loops and nested steps without an LLM. |
@@ -31,7 +31,7 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 | Code intelligence | OMP | Proposed | Enable an approved local language server per workspace. Keep basic editing usable without it. |
 | Deployment profiles | TukTuk | [Server ceilings](../README.md#restricted-deployment) | Allow a configured API in a connected profile, restrict traffic to internal endpoints in a restricted profile and reject all external connections when air-gapped. |
 | Model-specific folder rules | TukTuk | Required; all model file access closed | Permit a local model to read a protected folder. Deny a second model direct, aliased and indirect access, including through summaries and retained history. |
-| Pre-provider inspection | TukTuk | Partial: static text and model name only | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
+| Pre-provider inspection | TukTuk | Partial: model name, assembled text, goal and tool observations | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
 | Audit integrity | TukTuk | [HTTP actions and external checkpoints](../README.md#audit-and-disposal) | Detect altered or missing action records. Trace a denial to its policy version without exposing the blocked content. |
 | Offline operation | TukTuk | Target verification required | Install and run from approved local artifacts with public network access blocked. Disable automatic downloads, updates and external telemetry. |
 | Tool and extension isolation | TukTuk | [Linux server units](../deploy/linux/README.md); receivers separate | Deny unapproved executable code, including workspace plugins. Enforce filesystem, process and network limits outside the model, including for child processes. |

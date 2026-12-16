@@ -90,5 +90,6 @@ Pi Durable’s [tool gates](https://github.com/earendil-works/pi/tree/main/packa
 | 7. Connectors — delivered for [signed bridge events](plns/MILESTONE-7.md) | Authenticated sources and root callbacks | Route a synthetic case, handle a duplicate webhook after restart and reject an unauthorized sender. |
 | 8. Models and agents — [bounded model turns](plns/MILESTONE-8.md) | [ChatGPT plan usage, API keys and local inference](architecture.md#milestone-8-model-access) on root or child tasks | Resume interrupted work under current permissions without repeating completed tools or silently changing the provider, account or billing mode. |
 | 9. [Restricted deployment](plns/MILESTONE-9.md) | Profile ceilings, service isolation and release controls | Demonstrate the [required controls](feature-matrix.md#capabilities) on the target system before seeking approval. |
+| 10. [Bounded agent loop](plns/MILESTONE-10.md) | Operator-approved, task-local tool use | Complete a calculation across turns. Reject stale consent and invalid tools. Reopen without repeating a provider call. |
 
 Use synthetic data throughout development. No phase by itself authorizes classified use.
