@@ -2,7 +2,7 @@
 
 Run a JSON workflow from the terminal, review it in the browser and resume it after a server restart. The Linux executable includes the server, CLI and web assets. No Pi, Node.js, model or external service is required at runtime.
 
-**Use synthetic data.** The local journal stores the workflow, full input, signal values, model prompts and output in plaintext. This release does not provide worker isolation, PII screening, authenticated audit or approval for classified use.
+**Use synthetic data.** The journal stores workflows, inputs, signals, prompts and output in plaintext. Deployment controls do not constitute approval for classified use.
 
 ## Build and start
 
@@ -309,4 +309,26 @@ The server reads older journals without rewriting their history. New task checkp
 
 The browser and CLI share one local operator identity. `tuktuk run` prints its command ID to stderr before submission. If the reply is lost, check run history or retry `POST /api/runs` with the same `planId`, `input` and `commandId` to recover the original run. Changed content under that command ID conflicts. **Running the CLI command again creates a new run and can repeat external writes.**
 
-See the [architecture](roadmap/architecture.md) and [feature matrix](roadmap/feature-matrix.md) for future model adapters, remote connectors, executable extensions and deployment controls.
+## Restricted deployment
+
+Set `TUKTUK_PROFILE` on **the server**, not the client. Restart to change it. The trusted administrator must protect the launch configuration. Unset or empty preserves earlier behavior; an unknown value stops startup.
+
+| Profile | Maximum service access | Extensions and signed hooks |
+|---|---|---|
+| `connected` | Existing grants, including cloud only if enabled separately in `models.json` | Available |
+| `restricted` | Approved loopback tools and local model accounts with inspection rules | Disabled, including reload and export |
+| `air-gapped` | No tool or model service requests, including loopback | Disabled |
+
+For example, add `"pii_patterns":["[[:digit:]]{3}-[[:digit:]]{2}-[[:digit:]]{4}"]` to a model account to block prompts containing that format. Use Go regular expressions. Rules match text, not meaning: they can miss reformatted data. They do not scrub storage, model responses or tool requests. No model has a workspace reader or automatic access to prior messages. Copying text into a plan loses its provenance.
+
+Use the [Linux service](deploy/linux/README.md) for OS controls and the [offline release procedure](release/README.md) for approved builds. A shell variable alone cannot constrain another process. Isolate receivers independently.
+
+### Audit and disposal
+
+After stopping the server, run `tuktuk audit checkpoint` and keep the JSON in independently protected storage. Later run `tuktuk audit verify < trusted-checkpoint.json` with the server stopped. A local head detects a missing tail, but an administrator who can replace both local files can rewrite history up to the next independent check.
+
+The audit records action names, profile, policy version and HTTP outcomes, not bodies or credentials. A zero status precedes an action. If the result is missing, inspect the run before retrying. A successful HTTP response can represent a paused workflow. Use the run journal for individual transitions. Requests rejected before authentication and background timers are not an operator action log.
+
+Use a separate encrypted volume and private home per retention period. Stop intake, drain or reconcile pending work, revoke credentials and stop the service before retiring a home. Preserve required checkpoints separately. Retire the whole volume and any backups under site policy; deleting individual journals also discards replay and deduplication evidence. There is no automatic expiry or secure erase.
+
+See the [architecture](roadmap/architecture.md) and [feature matrix](roadmap/feature-matrix.md).

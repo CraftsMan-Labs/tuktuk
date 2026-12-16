@@ -26,17 +26,17 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 | Live extension reload | DSH | Partial: inspector text cards | Refresh a saved widget without losing a draft. Keep the last authorized version on failure, pin active runs and release retired resources. |
 | Custom web workspace | TukTuk | Partial: theme and inspector visibility | Save a sidebar widget and layout, restart and restore both. Deny an unauthorized action even when the widget displays its control. |
 | Portable extensions | TukTuk | Partial: one card per archive | Export a profile and restore it on a clean installation without secrets or grants. Reject tampering and require local approval before activation. |
-| Extension policy | TukTuk | Required | Block unapproved code, live reload and unauthorized exports in the classified profile. Apply permission revocation to pinned versions. |
+| Extension policy | TukTuk | Restricted profiles disable all cards | Block unapproved code, live reload and unauthorized exports in the classified profile. Apply permission revocation to pinned versions. |
 | Context accounting | DSH | Planned | Explain which prompt section, tool schema or message changed the request prefix. Keep sensitive content out of diagnostic logs. |
 | Code intelligence | OMP | Proposed | Enable an approved local language server per workspace. Keep basic editing usable without it. |
-| Deployment profiles | TukTuk | Required | Allow a configured API in a connected profile, restrict traffic to internal endpoints in a restricted profile and reject all external connections when air-gapped. |
-| Model-specific folder rules | TukTuk | Required | Permit a local model to read a protected folder. Deny a second model direct, aliased and indirect access, including through summaries and retained history. |
-| Pre-provider inspection | TukTuk | Required | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
-| Audit integrity | TukTuk | Required | Detect altered or missing action records. Trace a denial to its policy version without exposing the blocked content. |
-| Offline operation | TukTuk | Required | Install and run from approved local artifacts with public network access blocked. Disable automatic downloads, updates and external telemetry. |
-| Tool and extension isolation | TukTuk | Required | Deny unapproved executable code, including workspace plugins. Enforce filesystem, process and network limits outside the model, including for child processes. |
-| Sensitive data handling | TukTuk | Required | Apply site access, storage, retention and deletion rules to sessions, caches, logs, temporary files and crash reports. Verify with synthetic data. |
-| Release integrity | TukTuk | Required | Rebuild offline from approved inputs, compare artifact digests and reject unsigned, altered or unapproved release bundles. |
+| Deployment profiles | TukTuk | [Server ceilings](../README.md#restricted-deployment) | Allow a configured API in a connected profile, restrict traffic to internal endpoints in a restricted profile and reject all external connections when air-gapped. |
+| Model-specific folder rules | TukTuk | Required; all model file access closed | Permit a local model to read a protected folder. Deny a second model direct, aliased and indirect access, including through summaries and retained history. |
+| Pre-provider inspection | TukTuk | Partial: static text and model name only | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
+| Audit integrity | TukTuk | [HTTP actions and external checkpoints](../README.md#audit-and-disposal) | Detect altered or missing action records. Trace a denial to its policy version without exposing the blocked content. |
+| Offline operation | TukTuk | Target verification required | Install and run from approved local artifacts with public network access blocked. Disable automatic downloads, updates and external telemetry. |
+| Tool and extension isolation | TukTuk | [Linux server units](../deploy/linux/README.md); receivers separate | Deny unapproved executable code, including workspace plugins. Enforce filesystem, process and network limits outside the model, including for child processes. |
+| Sensitive data handling | TukTuk | Private storage; site-managed retention | Apply site access, storage, retention and deletion rules to sessions, caches, logs, temporary files and crash reports. Verify with synthetic data. |
+| Release integrity | TukTuk | [Offline executable verification](../release/README.md) | Rebuild offline from approved inputs, compare artifact digests and reject unsigned, altered or unapproved release bundles. |
 
 ## Build or adopt
 

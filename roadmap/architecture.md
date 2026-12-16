@@ -2,7 +2,7 @@
 
 TukTuk is a server-first workflow engine. The [Linux foundation](../README.md) runs versioned JSON workflows with scalar branches, human approvals, single-use signals, absolute deadlines, parallel tasks, joins and cancellation. One Go executable serves both the CLI and an embedded TypeScript browser UI. It does not launch Pi.
 
-**Delivered:** a single local operator, authenticated loopback HTTP, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded model turns](../README.md#run-a-model-step), a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. Native vendor event connections, autonomous tool use, arbitrary plugin code, OS isolation and PII screening remain planned. The [feature matrix](feature-matrix.md) tracks the broader acceptance criteria.
+**Delivered:** a single local operator, authenticated loopback HTTP, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded model turns](../README.md#run-a-model-step), a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. [Deployment controls](../README.md#restricted-deployment) include profile ceilings, text inspection rules and an audit chain. The Linux service templates constrain the server, not external receivers. Native vendor event connections, autonomous tool use and arbitrary plugin code remain planned.
 
 ## Future example: route a Salesforce case
 
