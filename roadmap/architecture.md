@@ -55,7 +55,9 @@ Each durable event has a run ID and increasing sequence number, plus a session I
 
 ## Models, agents and memory
 
-The `agent` step can choose only between approved pure functions. Each task keeps its own observation history. The engine pins the model binding and records an intent for each attempt. The operator authorizes the remaining budget, not a general right to use tools. The `model` step still requires one approval per request and has no tools. Workspace access, shared memory and agent messaging below are design goals.
+The `agent` step can call pure functions. A local model can also use [explicitly granted workspace tools](../README.md#review-a-coding-agent). Each task keeps its own observation history. The engine pins the account, model grants and workspace policy and records an intent for each attempt. The operator approves the remaining turn budget, then decides each proposed file edit or checker invocation separately. Replay validates saved workspace observations without reading live files. The `model` step still requires one approval per request and has no tools. Shared memory, isolated agent workspaces and agent messaging below are design goals.
+
+With `reviewFinal: true`, a draft waits for the operator before it becomes task output. The operator can [return a draft or workspace proposal](../README.md#return-an-agent-draft-for-revision) without executing the proposal. The engine records feedback against that task and review sequence, then waits for fresh model consent. The original binding and remaining budget survive restart. No other task receives the feedback.
 
 Select a model per step by capability and input/output schema. A decision model might accept a record and return a score; a language model might stream a draft. A new model family supplies an adapter and a contract. Reject incompatible connections before execution. Model output is data, not authorization to act.
 

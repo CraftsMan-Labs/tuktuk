@@ -10,7 +10,8 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 
 | Capability | Reference | Status | Acceptance criterion |
 | --- | --- | --- | --- |
-| Minimal agent loop | Pi | [Bounded pure tools](../README.md#run-a-bounded-agent) | Run a prompt, execute a tool and return its result without loading optional integrations. |
+| Minimal agent loop | Pi | [Bounded tools](../README.md#run-a-bounded-agent) | Run a prompt, execute a tool and return its result without loading optional integrations. |
+| Agent review and resume | TukTuk | [Task-local feedback](../README.md#return-an-agent-draft-for-revision) | Return a draft or workspace proposal, restart, then authorize the remaining turns without changing the model or repeating an action. |
 | Cache reporting | TukTuk | Planned | Show reported cache reads in the terminal and emit per-message token counts without including prompt text. |
 | Lean Go runtime | TukTuk | Current on Linux | Ship the base server, CLI and web assets in one executable. Run a model-free workflow without Node.js or external plugins. |
 | Model-free workflows | SimpleCode | Partial: JSON branches, approvals, signals, deadlines and nested parallel joins | Run equivalent declarative and TypeScript-built plans with branching, parallel joins, bounded loops and nested steps without an LLM. |
@@ -28,10 +29,11 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 | Portable extensions | TukTuk | Partial: one card per archive | Export a profile and restore it on a clean installation without secrets or grants. Reject tampering and require local approval before activation. |
 | Extension policy | TukTuk | Restricted profiles disable all cards | Block unapproved code, live reload and unauthorized exports in the classified profile. Apply permission revocation to pinned versions. |
 | Context accounting | DSH | Planned | Explain which prompt section, tool schema or message changed the request prefix. Keep sensitive content out of diagnostic logs. |
+| Coding tools | OMP | [Staged workspace](../README.md#review-a-coding-agent) | Find text, read files, review exact edits and run approved checks. Go syntax diagnostics work without a language server. |
 | Code intelligence | OMP | Proposed | Enable an approved local language server per workspace. Keep basic editing usable without it. |
 | Deployment profiles | TukTuk | [Server ceilings](../README.md#restricted-deployment) | Allow a configured API in a connected profile, restrict traffic to internal endpoints in a restricted profile and reject all external connections when air-gapped. |
-| Model-specific folder rules | TukTuk | Required; all model file access closed | Permit a local model to read a protected folder. Deny a second model direct, aliased and indirect access, including through summaries and retained history. |
-| Pre-provider inspection | TukTuk | Partial: model name, assembled text, goal and tool observations | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
+| Model-specific folder rules | TukTuk | Partial: local model grants for exact staged files | Permit one model to read a protected file. Deny a second model direct, aliased and indirect access, including through summaries and retained history. General provenance tracking remains required. |
+| Pre-provider inspection | TukTuk | Partial: model name, assembled text, goal, tool observations, returned drafts and feedback | With a blocking policy, transmit no payload bytes for synthetic PII introduced by a hook, a failed mandatory scan or an uninspectable attachment. Verify clean permitted input reaches only the selected endpoint. |
 | Audit integrity | TukTuk | [HTTP actions and external checkpoints](../README.md#audit-and-disposal) | Detect altered or missing action records. Trace a denial to its policy version without exposing the blocked content. |
 | Offline operation | TukTuk | Target verification required | Install and run from approved local artifacts with public network access blocked. Disable automatic downloads, updates and external telemetry. |
 | Tool and extension isolation | TukTuk | [Linux server units](../deploy/linux/README.md); receivers separate | Deny unapproved executable code, including workspace plugins. Enforce filesystem, process and network limits outside the model, including for child processes. |

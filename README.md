@@ -215,6 +215,87 @@ Each new prompt includes this task’s goal and previous tool inputs and results
 
 Check the timeline before continuing an interrupted turn. An intent consumes a turn even if its outcome is unknown. Restart does not grant new calls or reset the budget. A continuation uses the original account binding. Cancel the task rather than switching providers mid-loop.
 
+## Return an agent draft for revision
+
+Add `"reviewFinal":true` to the `solve` step above to review each answer before the workflow advances. Omit the field for automatic completion. In the `answer` phase, the draft appears in `task.model.agent.draft`. Use the browser or choose one command with the current `task.model.seq`:
+
+```sh
+./tuktuk agent-review <run-id> <task-id> <seq> accept
+./tuktuk agent-review <run-id> <task-id> <seq> reject
+./tuktuk agent-review <run-id> <task-id> <seq> revise feedback.txt
+```
+
+Accepting publishes the reviewed draft as task output and continues the workflow. Rejecting ends the task. You can also use `revise` on a pending [workspace proposal](#review-a-coding-agent), even without `reviewFinal`. TukTuk discards the proposed action without running it. Earlier approved actions stay in effect.
+
+**Revision pauses for fresh consent.** Supply a nonblank UTF-8 text file of at most 2,048 bytes, without NUL. The journal stores your exact feedback and the returned draft or tool request in plaintext. Check the new prompt before authorizing it with `tuktuk model` or in the browser. The same provider receives this history on subsequent turns, subject to account inspection. Revision cannot switch accounts, change the workspace or add turns. If the next prompt exceeds 16 KiB, the original review stays open. On the last turn you can only accept or reject the answer.
+
+For API clients, send `{"taskId":"c-solve","seq":5,"commandId":"return-1","decision":"revise","feedback":"Show the calculation."}` to `POST /api/runs/{id}/agent-review`. Substitute the actual task ID and review sequence. Omit `feedback` for `accept` or `reject`. After a lost response, retry only the identical command with the same ID. A stale sequence, changed retry or revision outside the remaining budget returns 409.
+
+## Review a coding agent
+
+Stage a copy of the files you want a **local model** to work on. TukTuk does not scan your checkout. This example creates a new workspace with one synthetic Go file:
+
+```sh
+home=${TUKTUK_HOME:-"$HOME/.tuktuk"}
+umask 077
+mkdir -p "$home/workspaces"
+mkdir "$home/workspaces/sample" &&
+  printf 'package sample\nfunc Add(a, b int) int { return a - b }\n' > "$home/workspaces/sample/add.go"
+```
+
+Add `workspaces` to the `lab` account in `models.json`. The key `demo` must match a granted model, not a display name. This is the complete account entry:
+
+```json
+{
+  "mode":"local","url":"http://127.0.0.1:8080/v1","models":["demo"],
+  "workspaces":{
+    "demo":{"id":"sample","files":["add.go"],"tools":["read_file","search","go_diagnostics","edit_file"]}
+  }
+}
+```
+
+Save `workflows/fix.json`:
+
+```json
+{"version":1,"id":"fix","start":"repair","steps":[
+  {"id":"repair","type":"agent","account":"lab","model":"demo",
+   "prompt":"Read add.go. Fix Add with edit_file, check Go syntax and report what changed.",
+   "tools":["read_file","edit_file","go_diagnostics"],"maxTurns":5,"next":"done"},
+  {"id":"done","type":"end"}
+]}
+```
+
+Start `./tuktuk run fix input.json` with `{}`. Review the account, allowed files, requested tools and budget as for a [bounded agent](#run-a-bounded-agent). The model sees the goal, not a directory listing. Name relevant paths in the goal or grant `search`. A grant may list up to 32 exact relative paths. Only tools listed in both the plan and the grant can access them.
+
+| Tool | Input and result |
+| --- | --- |
+| `read_file` | Relative path. Returns bounded file text. |
+| `search` | Literal text. Returns matching lines with file names and line numbers. |
+| `go_diagnostics` | Relative path. Reports Go syntax errors without building, loading dependencies or running the program. |
+| `edit_file` | A JSON string such as `{"path":"add.go","old":"a - b","new":"a + b"}` in the `input` field. The old text must match exactly once. An empty replacement deletes that match. |
+| `run_check` | Relative path. Sends the entire file to the approved checker on stdin. Returns pass or fail, never process output. |
+
+Each edit or check pauses the agent. Inspect the **file SHA-256** and exact replacement or command. [Return the proposal for revision](#return-an-agent-draft-for-revision), or approve or reject it in the browser or CLI using the current `task.model.seq`:
+
+```sh
+./tuktuk workspace <run-id> <task-id> <seq> approve
+./tuktuk workspace <run-id> <task-id> <seq> reject
+```
+
+Choose one. Approval requires typing `approve`. It authorizes this action once and resumes the remaining model budget. Rejection stops this agent. A changed digest or revoked grant prevents application. A restart preserves pending proposals. If the journal records approval without an outcome, inspect the file or checker before starting another run. TukTuk will not repeat the action. Review and copy approved changes back to your checkout yourself.
+
+API clients must send `workspace` (the reviewed workspace ID) alongside `maxTurns` on the model command. To decide, send a body such as `{"taskId":"c-repair","seq":7,"commandId":"review-1","decision":"approve"}` to `POST /api/runs/{id}/workspace`. Substitute the task ID and proposal sequence. Use `"decision":"reject"` to decline. Choose a fresh command ID for each decision. After a lost response, read the run first. Repeat only the identical command with the same ID.
+
+### Workspace limits and trust
+
+Linux must expose `/proc/self/fd` and `/proc/self/fdinfo` so TukTuk can open the checked file descriptor and reject mount crossings. `read_file` marks a shortened result with `[truncated]`.
+
+Use a dedicated private directory tree owned by the service account (`0700` directories, `0600` files or `0400` for read-only files). Stage regular UTF-8 text up to 64 KiB per file. Use ASCII letters, digits, `_` and `-` in names, with dots permitted after the first character of each path component. Links, mount crossings and unlisted paths are not allowed. Results are bounded to 4,096 bytes. File contents and proposals may remain in plaintext in the journal even when inspection blocks inference. Use separate stages for different trust boundaries. Do not run another writer against a live stage.
+
+`run_check` requires an explicit `TUKTUK_PROFILE=connected`, a local account and the tool in both lists. Add a `check` object to that model’s workspace grant with `path` (absolute path to a trusted, installed ELF executable), `args` (fixed string array) and `sha256` (lowercase executable digest). The command runs from `/` with an empty environment and a two-second timeout. The model cannot supply arguments. Arguments are visible in reviews and journals. Never include secrets or grant a shell, interpreter or checker that executes its input.
+
+**A digest is not a sandbox.** The checker runs with the server account’s OS authority. Protect the executable and its dependencies from modification and restrict filesystem and network access at deployment. Leave this tool disabled if the checker cannot be trusted. See the [Milestone 11 plan](roadmap/plns/MILESTONE-11.md).
+
 ## Send a local effect
 
 Use a dedicated synthetic receiver that you control. With the server stopped, save this as `effects.json` in the TukTuk home with mode `0600`:
@@ -342,7 +423,7 @@ Set `TUKTUK_PROFILE` on **the server**, not the client. Restart to change it. Th
 | `restricted` | Approved loopback tools and local model accounts with inspection rules | Disabled, including reload and export |
 | `air-gapped` | No tool or model service requests, including loopback | Disabled |
 
-For example, add `"pii_patterns":["[[:digit:]]{3}-[[:digit:]]{2}-[[:digit:]]{4}"]` to a model account to block prompts containing that format. Use Go regular expressions. Rules match text, not meaning: they can miss reformatted data. They do not scrub storage, model responses or tool requests. No model has a workspace reader or automatic access to prior messages. Copying text into a plan loses its provenance.
+For example, add `"pii_patterns":["[[:digit:]]{3}-[[:digit:]]{2}-[[:digit:]]{4}"]` to a model account to block prompts containing that format. Use Go regular expressions. Rules match text, not meaning: they can miss reformatted data. They do not scrub storage, model responses or tool requests. Workspace tools require explicit grants for a local model. Copying text into a plan loses its provenance.
 
 Use the [Linux service](deploy/linux/README.md) for OS controls and the [offline release procedure](release/README.md) for approved builds. A shell variable alone cannot constrain another process. Isolate receivers independently.
 

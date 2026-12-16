@@ -91,5 +91,7 @@ Pi Durable’s [tool gates](https://github.com/earendil-works/pi/tree/main/packa
 | 8. Models and agents — [bounded model turns](plns/MILESTONE-8.md) | [ChatGPT plan usage, API keys and local inference](architecture.md#milestone-8-model-access) on root or child tasks | Resume interrupted work under current permissions without repeating completed tools or silently changing the provider, account or billing mode. |
 | 9. [Restricted deployment](plns/MILESTONE-9.md) | Profile ceilings, service isolation and release controls | Demonstrate the [required controls](feature-matrix.md#capabilities) on the target system before seeking approval. |
 | 10. [Bounded agent loop](plns/MILESTONE-10.md) | Operator-approved, task-local tool use | Complete a calculation across turns. Reject stale consent and invalid tools. Reopen without repeating a provider call. |
+| 11. [Coding harness](plns/MILESTONE-11.md) | Grant local models access to staged files and review edits and checks separately | Replay observations without rereading files. Reject stale approvals and never repeat an action after an unconfirmed dispatch. |
+| 12. [Agent review and revision](plns/MILESTONE-12.md) | Review final answers and return drafts or workspace proposals with feedback | Restart during review and after revision. Require fresh consent without resetting the budget, publishing a draft or applying a returned action. |
 
 Use synthetic data throughout development. No phase by itself authorizes classified use.
