@@ -31,6 +31,8 @@ const usage = `usage: tuktuk serve | web | run <plan-id> <input.json> | decide <
        tuktuk cancel <run-id> [task-id]
        tuktuk models [login|logout <account>]
        tuktuk model <run-id> <task-id> <seq> <binding>
+       tuktuk workspace <run-id> <task-id> <seq> approve|reject
+       tuktuk agent-review <run-id> <task-id> <seq> accept|reject|revise [feedback-file]
        tuktuk export plugin <id> <file.tuk> | import <file.tuk> | plugin enable <id>`
 
 const (
@@ -77,6 +79,10 @@ func clientCommand(root *os.Root, args []string) error {
 		return c.models(args[1:])
 	case args[0] == "model" && len(args) == 5:
 		return c.model(args[1:], os.Stdin, os.Stderr)
+	case args[0] == "workspace" && len(args) == 5:
+		return c.workspace(args[1:], os.Stdin, os.Stderr)
+	case args[0] == "agent-review":
+		return c.agentReview(args[1:], os.Stdin, os.Stderr)
 	case len(args) == 3 && args[0] == "plugin" && args[1] == "enable" && plan.ValidID(args[2]):
 		return c.post("plugins/"+args[2]+"/enable", struct{}{})
 	case len(args) == 4 && args[0] == "export" && args[1] == "plugin" && plan.ValidID(args[2]) && strings.HasSuffix(args[3], ".tuk"):
@@ -295,7 +301,7 @@ func (c client) call(method, path string, body []byte) ([]byte, error) {
 	timeout := apiTimeout
 	if method == http.MethodPost && (path == "runs" || strings.HasPrefix(path, "runs/")) {
 		timeout = runAdvanceTimeout
-		if strings.HasSuffix(path, "/model") {
+		if strings.HasSuffix(path, "/model") || strings.HasSuffix(path, "/workspace") {
 			timeout += agent.MaxTurns * time.Minute // Includes catalog preflight on every turn.
 		}
 	}

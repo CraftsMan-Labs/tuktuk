@@ -7,8 +7,10 @@ interface Connector {
   callback?: {event: string; signal: string; key: string};
 }
 export interface Summary { id: string; planId: string; status: Status; created: string; connector?: Connector }
-type Decision = "approve" | "reject";
+export type Decision = "approve" | "reject";
 export type ReviewDecision = Decision | "edit";
+export type AgentReviewDecision = "accept" | "reject" | "revise";
+export type AgentReviewPhase = "answer" | "workspace";
 interface ApprovalDecision {
   approvalSeq: number;
   actor: string;
@@ -38,12 +40,19 @@ export interface EffectIntent {
   key: string;
   createdAt: string;
 }
-export interface Observation { tool: string; input: string; result: string }
+export interface Observation { tool: string; input: string; result: string; feedback?: string }
+export interface WorkspaceCheck { path: string; args: string[] | null; sha256: string }
+export interface WorkspaceGrant { id: string; files: string[]; tools: string[]; check?: WorkspaceCheck }
+export interface WorkspaceProposal { path: string; sha256: string; old?: string; new?: string; check?: WorkspaceCheck }
 export interface AgentPreview {
   turn: number;
   maxTurns: number;
   tools: string[];
   history: Observation[];
+  workspace?: string;
+  proposal?: WorkspaceProposal;
+  reviewFinal?: boolean;
+  draft?: string;
 }
 export interface ModelProposal {
   account: string;
@@ -61,13 +70,14 @@ export interface ModelAccount {
   url: string;
   models: string[];
   labels?: Record<string,string>;
+  workspaces?: Record<string,WorkspaceGrant>;
   binding: string;
   status: "ready" | "disabled" | "unavailable" | "no-models" | "sign-in-required" | "consent-required";
 }
 interface Checkpoint {
   state: "pending" | "waiting" | "sleeping" | "completing" | Outcome;
   stepId: string;
-  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "agent" | "done";
+  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "agent" | "workspace" | "apply" | "answer" | "done";
 }
 export interface Task extends Checkpoint {
   id: string;
@@ -118,9 +128,14 @@ type Transition = { version: 1; taskId: string; from: Checkpoint; to: Checkpoint
   | { kind: "model.paused" | "model.uncertain"; intentSeq: number; error: string }
   | { kind: "agent.requested"; prompt: string }
   | { kind: "agent.intent"; turn: number; prompt: string; model: {seq: number; binding: string; maxTurns: number}; actor?: string }
-  | { kind: "agent.observed"; turn: number; intentSeq: number; observation: Observation }
+  | { kind: "agent.proposed"; turn: number; intentSeq: number; proposal: WorkspaceProposal; workspace: string }
+  | { kind: "agent.approved" | "agent.rejected"; turn: number; approvalSeq: number; actor: string; commandId: string; decision: Decision }
+  | { kind: "agent.observed"; turn: number; intentSeq?: number; observation: Observation }
   | { kind: "agent.completed"; turn: number; intentSeq: number; output: string }
-  | { kind: "agent.failed" | "agent.paused" | "agent.uncertain"; turn: number; intentSeq?: number; error: string }
+  | { kind: "agent.drafted"; turn: number; intentSeq: number; output: string }
+  | { kind: "agent.accepted" | "agent.declined"; turn: number; approvalSeq: number; actor: string; commandId: string; decision: "accept" | "reject" }
+  | { kind: "agent.revised"; turn: number; approvalSeq: number; actor: string; commandId: string; decision: "revise"; observation: Observation }
+  | { kind: "agent.failed" | "agent.paused" | "agent.uncertain"; turn: number; intentSeq?: number; error: string; modelFailure?: string }
 );
 interface JournalEntry<Type extends string, Payload> {
   seq: number;
@@ -150,22 +165,34 @@ export interface Run extends Summary {
 
 export const pendingReview = (task: Task) => task.state==="waiting" && task.phase==="review" ? task.review : undefined;
 export const safeSequence = (seq: number) => Number.isSafeInteger(seq) && seq > 0;
+function sameCheck(a: WorkspaceCheck | undefined, b: WorkspaceCheck | undefined) {
+  if (!a || !b) return a===b;
+  const aa = a.args ?? [];
+  const ba = b.args ?? [];
+  return a.path===b.path && a.sha256===b.sha256 && aa.length===ba.length && aa.every((arg,i) => arg===ba[i]);
+}
+function sameProposal(a: WorkspaceProposal | undefined, b: WorkspaceProposal | undefined) {
+  if (!a || !b) return a===b;
+  return a.path===b.path && a.sha256===b.sha256 && a.old===b.old && a.new===b.new && sameCheck(a.check,b.check);
+}
 function sameAgent(a: AgentPreview | undefined, b: AgentPreview | undefined) {
   if (!a || !b) return a===b;
   return a.turn===b.turn && a.maxTurns===b.maxTurns && a.tools.length===b.tools.length
+    && a.reviewFinal===b.reviewFinal && a.draft===b.draft && a.workspace===b.workspace && sameProposal(a.proposal,b.proposal)
     && a.tools.every((tool,i) => tool===b.tools[i]) && a.history.length===b.history.length
-    && a.history.every(({tool,input,result},i) => {
+    && a.history.every(({tool,input,result,feedback},i) => {
       const prior = b.history[i];
-      return tool===prior.tool && input===prior.input && result===prior.result;
+      return tool===prior.tool && input===prior.input && result===prior.result && feedback===prior.feedback;
     });
 }
-export function modelIsCurrent(runId: string, taskId: string, model: ModelProposal) {
+export function sameModel(a: ModelProposal | undefined, b: ModelProposal) {
+  return a?.seq===b.seq && a.account===b.account && a.model===b.model && a.prompt===b.prompt
+    && a.binding===b.binding && a.warning===b.warning && sameAgent(a.agent,b.agent);
+}
+export function modelIsCurrent(runId: string, taskId: string, model: ModelProposal, phase: "model" | AgentReviewPhase = "model") {
   if (state.runRead!=="ready" || selectedId!==runId || state.current?.id!==runId) return false;
   const task = state.current.tasks.find(task => task.id===taskId);
-  const current = task?.model;
-  return task?.state==="waiting" && task.phase==="model" && current?.seq===model.seq && current.account===model.account
-    && current.model===model.model && current.prompt===model.prompt && current.binding===model.binding
-    && current.warning===model.warning && sameAgent(current.agent,model.agent);
+  return task?.state==="waiting" && task.phase===phase && sameModel(task.model,model);
 }
 export function sameReview(a: Review | undefined, b: Review) {
   return a?.approvalSeq===b.approvalSeq && a.stepId===b.stepId && a.digest===b.digest && a.policyDigest===b.policyDigest;
@@ -363,7 +390,7 @@ export async function reviewEffect(runId: string, taskId: string, review: Review
 
 export class UnconfirmedModel extends Error {}
 
-export async function authorizeModel(runId: string, taskId: string, model: ModelProposal, binding: string, commandId: string) {
+export async function authorizeModel(runId: string, taskId: string, model: ModelProposal, binding: string, commandId: string, workspace?: string) {
   const {seq} = model;
   if (!safeSequence(seq) || !modelIsCurrent(runId,taskId,model)) {
     throw Error("This model proposal is no longer current. Check the task.");
@@ -371,7 +398,7 @@ export async function authorizeModel(runId: string, taskId: string, model: Model
   const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
   let result: Run;
   try {
-    result = await request<Run>(`runs/${runId}/model`,JSON.stringify({taskId,seq,binding,commandId,maxTurns:model.agent?.maxTurns}));
+    result = await request<Run>(`runs/${runId}/model`,JSON.stringify({taskId,seq,binding,commandId,maxTurns:model.agent?.maxTurns,workspace}));
   } catch (error) {
     await reload().catch(() => state.onConnection(false));
     if (error instanceof HTTPError && [400,401,403,404,409,413].includes(error.status)) throw error;
@@ -383,6 +410,87 @@ export async function authorizeModel(runId: string, taskId: string, model: Model
     throw Error("The server accepted the authorization, but the console could not reload. Check the current run before deciding again.");
   }
   return result.tasks.find(task => task.id===taskId)?.model?.warning;
+}
+
+export class UnconfirmedWorkspace extends Error {}
+
+export async function decideWorkspace(runId: string, taskId: string, model: ModelProposal, decision: Decision, commandId: string) {
+  const {seq} = model;
+  if (!safeSequence(seq) || !modelIsCurrent(runId,taskId,model,"workspace")) {
+    throw Error("This workspace proposal is no longer current. Check the task.");
+  }
+  const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
+  try {
+    await request<Run>(`runs/${runId}/workspace`,JSON.stringify({taskId,seq,commandId,decision}));
+  } catch (error) {
+    await reload().catch(() => state.onConnection(false));
+    if (state.current?.id===runId && state.current.events.some(entry => {
+      if (entry.type!=="task.transition") return false;
+      const p = entry.payload;
+      return (p.kind==="agent.approved" || p.kind==="agent.rejected") && p.taskId===taskId
+        && p.approvalSeq===seq && p.commandId===commandId && p.decision===decision;
+    })) return true;
+    if (error instanceof HTTPError) {
+      switch (error.status) {
+        case 400: case 413: throw Error("The server rejected this workspace decision.");
+        case 401: case 403: throw Error("This workspace decision is not allowed. Check your operator session and access.");
+        case 404: throw Error("The workspace task or run was not found.");
+        case 409: throw Error("This workspace proposal is no longer current. Check the task.");
+      }
+    }
+    throw new UnconfirmedWorkspace("The workspace decision could not be confirmed.");
+  }
+  const [view,list] = await Promise.allSettled([reload(),refresh()]);
+  if (view.status==="rejected" || list.status==="rejected") state.onConnection(false);
+  return view.status==="fulfilled";
+}
+
+export class UnconfirmedAgentReview extends Error {}
+
+export async function reviewAgent(runId: string, taskId: string, model: ModelProposal, phase: AgentReviewPhase,
+    decision: AgentReviewDecision, commandId: string, feedback?: string) {
+  const {seq} = model;
+  if (!safeSequence(seq) || !modelIsCurrent(runId,taskId,model,phase)) {
+    throw Error("This agent review is no longer current. Check the task.");
+  }
+  const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
+  try {
+    await request<Run>(`runs/${runId}/agent-review`,JSON.stringify({taskId,seq,commandId,decision,feedback}));
+  } catch (error) {
+    await reload().catch(() => state.onConnection(false));
+    if (state.current?.id===runId && state.current.events.some(entry => {
+      if (entry.type!=="task.transition") return false;
+      const p = entry.payload;
+      if (p.taskId!==taskId) return false;
+      switch (p.kind) {
+        case "agent.revised":
+        case "agent.accepted":
+        case "agent.declined":
+          return p.approvalSeq===seq && p.commandId===commandId && p.decision===decision
+            && (p.kind!=="agent.revised" || p.observation.feedback===feedback);
+        default: return false;
+      }
+    })) return true;
+    if (error instanceof HTTPError) {
+      switch (error.status) {
+        case 400: case 413:
+          throw Error(decision==="revise"
+            ? "The server rejected this revision. Feedback must fit within 2048 bytes and the next prompt within 16 KiB."
+            : "The server rejected this agent decision.");
+        case 401: case 403: throw Error("This agent decision is not allowed. Check your operator session and access.");
+        case 404: throw Error("The agent task or run was not found.");
+        case 409:
+          if (decision==="revise" && modelIsCurrent(runId,taskId,model,phase)) {
+            throw Error("The server refused this revision. The next prompt may exceed 16 KiB.");
+          }
+          throw Error("This agent review is no longer current. Check the task.");
+      }
+    }
+    throw new UnconfirmedAgentReview("The agent decision could not be confirmed.");
+  }
+  const [view,list] = await Promise.allSettled([reload(),refresh()]);
+  if (view.status==="rejected" || list.status==="rejected") state.onConnection(false);
+  return view.status==="fulfilled";
 }
 
 async function command(run: Run, action: "decision" | "cancel" | "resolve", data: object) {

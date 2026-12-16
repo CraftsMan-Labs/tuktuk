@@ -14,6 +14,7 @@ import (
 	"tuktuk/internal/home"
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
+	"tuktuk/internal/workspace"
 )
 
 func (c client) models(args []string) error {
@@ -95,6 +96,9 @@ func (c client) model(args []string, confirm io.Reader, preview io.Writer) error
 			}
 			command := engine.ModelRequest{TaskID: taskID, Seq: seq, Binding: binding, CommandID: home.Token(16)}
 			if agent := pending.Agent; agent != nil {
+				if slices.ContainsFunc(agent.Tools, workspace.IsTool) {
+					command.Workspace = account.Workspaces[pending.Model].ID
+				}
 				command.MaxTurns = agent.MaxTurns
 			}
 			if err := printCommandID(command.CommandID); err != nil {
@@ -134,9 +138,36 @@ func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pendi
 	answer := "yes"
 	question := "Authorize this one model request? Type yes:"
 	if agent := pending.Agent; agent != nil {
+		if slices.ContainsFunc(agent.Tools, workspace.IsTool) {
+			g, ok := account.Workspaces[pending.Model]
+			if !ok || account.Mode != "local" || !g.Allows(agent.Tools) || (agent.Workspace != "" && agent.Workspace != g.ID) {
+				return errors.New("workspace tools are not granted for this local model")
+			}
+			if _, err := fmt.Fprintf(output, "Workspace: %q\nFiles: %q\nEach edit or check requires separate approval.\n", g.ID, g.Files); err != nil {
+				return err
+			}
+			if slices.Contains(agent.Tools, "run_check") {
+				if err := printCheck(output, g.Check); err != nil {
+					return err
+				}
+			}
+		}
+		if agent.ReviewFinal {
+			if _, err := fmt.Fprintln(output, "Final answers pause as drafts for review before the workflow continues."); err != nil {
+				return err
+			}
+		}
+		for _, item := range agent.History {
+			if item.Feedback != "" {
+				if _, err := fmt.Fprintln(output, "This request sends the returned draft or unapplied proposal and review feedback in the history to this provider."); err != nil {
+					return err
+				}
+				break
+			}
+		}
 		remaining := agent.MaxTurns - agent.Turn + 1
 		answer = "yes " + strconv.Itoa(remaining)
-		question = fmt.Sprintf("Agent turn %d of %d. Tools: %q. Tool inputs and results return to this provider.\nAuthorize up to %d model requests without further confirmation? Type %s:",
+		question = fmt.Sprintf("Agent turn %d of %d. Tools: %q. Tool inputs and results return to this provider.\nAuthorize up to %d model requests? Type %s:",
 			agent.Turn, agent.MaxTurns, agent.Tools, remaining, answer)
 	}
 	if _, err := fmt.Fprintln(output, question); err != nil {

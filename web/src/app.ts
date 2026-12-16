@@ -1,4 +1,4 @@
-import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount, type AgentPreview, type Observation } from "./state.js";
+import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, sameModel, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, decideWorkspace, UnconfirmedWorkspace, reviewAgent, UnconfirmedAgentReview, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount, type AgentPreview, type Observation, type Decision, type AgentReviewDecision, type AgentReviewPhase, type WorkspaceCheck, type WorkspaceGrant, type WorkspaceProposal } from "./state.js";
 
 const get = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
@@ -22,6 +22,8 @@ const hasEffect = (task: Task): task is EffectTask => task.effect !== undefined 
 const effectHeading = (id: string) => `effect-heading-${id}`;
 const reviewHeading = (id: string) => `action-review-${id}`;
 const modelHeading = (id: string) => `model-heading-${id}`;
+const workspaceHeading = (id: string) => `workspace-heading-${id}`;
+const answerHeading = (id: string) => `answer-heading-${id}`;
 const resolutionKey = (task: EffectTask, resolution: Resolution) => `resolve-${task.id}-${task.intentSeq}-${resolution}`;
 const resolutionChoices: Record<Resolution, string> = {applied:"applied",notApplied:"not applied"};
 
@@ -29,9 +31,12 @@ function runBadge(run: Summary, current?: Run) {
   if (run.status==="pending" && current?.id===run.id) {
     if (current.tasks.some(task => task.phase==="reconcile")) return badge("pending","Awaiting effect resolution");
     if (current.tasks.some(pendingReview)) return badge("pending","Awaiting effect review");
+    if (current.tasks.some(task => task.phase==="workspace")) return badge("pending","Awaiting workspace review");
+    if (current.tasks.some(task => task.phase==="answer")) return badge("pending","Awaiting answer review");
     if (current.tasks.some(task => task.phase==="model" && task.model?.agent)) return badge("pending","Awaiting agent authorization");
     if (current.tasks.some(task => task.phase==="model")) return badge("pending","Awaiting model authorization");
     if (current.tasks.some(task => task.approval)) return badge("pending","Awaiting approval");
+    if (current.tasks.some(task => task.phase==="apply")) return badge("running","Workspace operation in progress");
     if (current.tasks.some(task => task.phase==="agent" || (task.phase==="infer" && task.model?.agent))) return badge("running","Agent in progress");
     if (current.tasks.some(task => task.phase==="infer")) return badge("running","Model request in progress");
   }
@@ -48,6 +53,9 @@ function taskBadge(task: Task) {
         case "effect": return el("span","Awaiting effect confirmation","status waiting");
         case "reconcile": return badge("pending","Awaiting effect resolution");
         case "review": return badge("pending","Awaiting effect review");
+        case "workspace": return badge("pending","Awaiting workspace review");
+        case "answer": return badge("pending","Awaiting answer review");
+        case "apply": return el("span","Workspace operation in progress","status waiting");
         case "model": return badge("pending",task.model?.agent
           ? (task.model.binding ? "Awaiting agent continuation" : "Awaiting agent authorization")
           : (task.model?.binding ? "Model outcome uncertain" : "Awaiting model authorization"));
@@ -357,15 +365,27 @@ const catalog = {
 interface ModelAttempt {
   seq: number;
   binding: string;
+  workspace?: string;
   commandId: string;
   busy: boolean;
 }
 interface ModelCard {
   panel: HTMLElement;
+  review?: { model: ModelProposal; phase: AgentReviewPhase };
   update?(): void;
 }
 const modelAttempts = new Map<string,ModelAttempt>();
 const modelKey = (runId: string, taskId: string) => `${runId}:${taskId}`;
+const workspaceTools: Record<string,true> = {read_file:true,search:true,go_diagnostics:true,edit_file:true,run_check:true};
+
+function workspaceGrant(account: ModelAccount | undefined, name: string) {
+  const grants = account?.mode==="local" ? account.workspaces : undefined;
+  return grants && Object.hasOwn(grants,name) ? grants[name] : undefined;
+}
+
+function literalCode(value: string) {
+  return el("code",hiddenPromptChar.test(value) ? quotedText(value) : value);
+}
 
 function modelText(text: string, label: string) {
   const pre = el("pre",text,"model-text");
@@ -377,9 +397,8 @@ function modelText(text: string, label: string) {
 const hiddenPromptChar = /(?![ \n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}]/u;
 const jsonPromptChar = new RegExp(`${/["\\\n\t]/.source}|${hiddenPromptChar.source}`,"gu");
 
-function modelPrompt(text: string, label = "Exact model prompt", sent = true) {
-  if (!hiddenPromptChar.test(text)) return modelText(text,label);
-  const json = `"${text.replace(jsonPromptChar,char => {
+function quotedText(text: string) {
+  return `"${text.replace(jsonPromptChar,char => {
     switch (char) {
       case '"': return '\\"';
       case "\\": return "\\\\";
@@ -390,12 +409,16 @@ function modelPrompt(text: string, label = "Exact model prompt", sent = true) {
     for (let i = 0; i < char.length; i++) escaped += `\\u${char.charCodeAt(i).toString(16).padStart(4,"0")}`;
     return escaped;
   })}"`;
+}
+
+function modelPrompt(text: string, label = "Exact model prompt", sent = true) {
+  if (!hiddenPromptChar.test(text)) return modelText(text,label);
   const view = el("div");
   view.append(
     el("p",sent
       ? "Shown as a JSON string so hidden characters are visible as Unicode escapes. TukTuk sends the original text, not this representation."
       : "Shown as a JSON string so hidden characters are visible as Unicode escapes.","model-prompt-note"),
-    modelText(json,`${label} as a JSON string`),
+    modelText(quotedText(text),`${label} as a JSON string`),
   );
   return view;
 }
@@ -422,22 +445,305 @@ function modelEvidence(account: ModelAccount, name?: string) {
   return list;
 }
 
-function agentScope({turn,maxTurns,tools}: AgentPreview) {
+function agentScope({turn,maxTurns,tools,reviewFinal}: AgentPreview) {
   const scope = el("dl","","model-evidence");
   evidenceField(scope,"Current turn",el("strong",`${turn} of ${maxTurns}`));
   evidenceField(scope,"Total turn budget",el("strong",String(maxTurns)));
-  const toolList = el("ul","","agent-tools");
-  toolList.setAttribute("role","list");
-  for (const tool of tools) {
-    const item = el("li");
-    item.append(el("code",tool));
-    toolList.append(item);
-  }
-  evidenceField(scope,"Allowed local tools",toolList,true);
+  if (reviewFinal) evidenceField(scope,"Final answer review",el("strong","Required"));
+  evidenceField(scope,tools.some(tool => Object.hasOwn(workspaceTools,tool)) ? "Tools requested by the plan" : "Allowed local tools",codeList(tools,"agent-tools"),true);
   return scope;
 }
 
-function agentObservation({tool,input,result}: Observation) {
+function codeList(values: readonly string[], className: string) {
+  const list = el("ul","",className);
+  list.setAttribute("role","list");
+  for (const value of values) {
+    const item = el("li");
+    item.append(literalCode(value));
+    list.append(item);
+  }
+  return list;
+}
+
+function checkEvidence(list: HTMLDListElement, check: WorkspaceCheck) {
+  evidenceField(list,"Checker executable",literalCode(check.path),true);
+  const args = `[${(check.args ?? []).map(quotedText).join(", ")}]`;
+  evidenceField(list,"Fixed arguments (JSON array)",modelText(args,"Exact checker arguments as a JSON array"),true);
+  evidenceField(list,"Executable SHA-256",el("code",check.sha256),true);
+}
+
+function workspaceScope(grant: WorkspaceGrant) {
+  const section = el("section","","workspace-grant");
+  const scope = el("dl","","model-evidence");
+  evidenceField(scope,"Workspace ID",el("code",grant.id),true);
+  evidenceField(scope,"Allowed workspace files",codeList(grant.files,"workspace-files"),true);
+  evidenceField(scope,"Allowed workspace tools",codeList(grant.tools,"agent-tools"),true);
+  if (grant.check) checkEvidence(scope,grant.check);
+  section.append(el("h5","Current workspace grant · local model only"),scope);
+  return section;
+}
+
+function workspaceEvidence(workspace: string, proposal: WorkspaceProposal) {
+  const section = el("div","","workspace-evidence");
+  const evidence = el("dl","","model-evidence");
+  evidenceField(evidence,"Workspace ID",el("code",workspace));
+  evidenceField(evidence,"Relative file path",literalCode(proposal.path));
+  evidenceField(evidence,"File SHA-256",el("code",proposal.sha256),true);
+  if (proposal.check) checkEvidence(evidence,proposal.check);
+  section.append(evidence);
+  if (!proposal.check) {
+    const change = el("div","","workspace-replacement");
+    for (const [label,value,kind] of [
+      ["Exact old text",proposal.old ?? "","old"],
+      ["Exact replacement text",proposal.new ?? "","new"],
+    ] as const) {
+      const part = el("div","",`workspace-${kind}`);
+      part.append(el("h5",label));
+      if (kind==="new" && !value) {
+        part.append(el("p","Empty replacement — deletes the matched text.","model-guidance"));
+      } else {
+        part.append(modelPrompt(value,label,false));
+      }
+      change.append(part);
+    }
+    section.append(change,recordedText("Inspect replacement as escaped strings",() =>
+      modelText(`Old: ${quotedText(proposal.old ?? "")}\nNew: ${quotedText(proposal.new ?? "")}`,"Exact old and replacement strings")));
+  }
+  return section;
+}
+
+interface AgentReviewAttempt {
+  phase: AgentReviewPhase;
+  seq: number;
+  commandId: string;
+  decision: AgentReviewDecision | "approve";
+  feedback?: string;
+  status: "busy" | "uncertain" | "recorded" | "refused";
+  error?: string;
+}
+const agentReviewAttempts = new Map<string,AgentReviewAttempt>();
+const feedbackLimit = 2048;
+const feedbackEncoder = new TextEncoder();
+
+function feedbackProblem(text: string) {
+  if (text.length > feedbackLimit || feedbackEncoder.encode(text).length > feedbackLimit) {
+    return "Feedback must be at most 2048 UTF-8 bytes.";
+  }
+  if (/\0|\p{Cs}/u.test(text)) return "Feedback must be valid UTF-8 without NUL characters.";
+  if (/^\p{White_Space}*$/u.test(text)) return "Enter nonblank feedback before returning this review.";
+  return "";
+}
+
+function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint: AgentReviewPhase | "apply"): ModelCard {
+  const answer = checkpoint==="answer";
+  const awaiting = checkpoint!=="apply";
+  const panel = el("section","",`task-model agent-review ${answer ? "answer-review" : "workspace-review"}`);
+  const agent = model.agent;
+  const draft = agent?.draft;
+  const proposal = agent?.proposal;
+  const title = proposal?.check ? "check" : "edit";
+  const heading = el("h4",answer ? "Review final answer" : awaiting ? `Review workspace ${title}` : "Workspace operation in progress");
+  heading.id = answer ? answerHeading(task.id) : workspaceHeading(task.id);
+  const focus = <T extends HTMLElement>(node: T, part: string) => {
+    node.dataset.focusKey = `${heading.id}-${model.seq}-${part}`;
+    node.dataset.taskId = task.id;
+    return node;
+  };
+  focus(heading,"heading").tabIndex = -1;
+  panel.setAttribute("aria-labelledby",heading.id);
+  if (!awaiting) panel.classList.add("agent-progress");
+  const account = el("p","","model-reference");
+  account.append(literalCode(model.account)," / ",literalCode(model.model));
+  panel.append(heading,account);
+  if (awaiting && safeSequence(model.seq)) {
+    panel.append(el("p",`${answer ? "Draft" : "Proposal"} #${model.seq}`,"review-reference"));
+  }
+  if (!answer && agent?.workspace && proposal) panel.append(workspaceEvidence(agent.workspace,proposal));
+  if (agent) {
+    const budget = el("dl","","model-evidence");
+    if (answer) evidenceField(budget,"Destination",el("span","Task output for the workflow"));
+    evidenceField(budget,answer ? "Drafted on model turn" : "Proposed on model turn",el("strong",`${agent.turn} of ${agent.maxTurns}`));
+    evidenceField(budget,"Remaining model turns",el("strong",String(agent.maxTurns-agent.turn)));
+    panel.append(budget);
+  }
+  if (answer && draft!==undefined) {
+    panel.append(el("h5","Exact answer draft"),modelPrompt(draft,"Exact answer draft",false));
+  }
+  const history = agent && agentHistory(agent);
+  if (history) panel.append(history);
+  if (checkpoint==="apply") {
+    panel.append(el("p","Approval was recorded. Wait for the workspace result in the timeline.","model-guidance"));
+    return {panel};
+  }
+  const phase = checkpoint;
+  if (!agent || (answer ? draft===undefined : !agent.workspace || !proposal)) {
+    panel.append(el("p",`Exact ${answer ? "draft" : "proposal"} unavailable. No decision can be submitted.`,"model-guidance"));
+    return {panel};
+  }
+  const description = answer
+    ? "Accept to publish this exact draft as task output and continue the workflow. Reject to stop the agent without publishing it."
+    : proposal?.check
+      ? "Approve to run the pinned checker once with this reviewed file on stdin, only if both SHA-256 digests still match. The agent can then use its remaining authorized turns. Reject to stop the agent without running the check."
+      : "Approve to apply this exact replacement once, only if the file still matches the reviewed SHA-256. The agent can then use its remaining authorized turns. Reject to stop the agent without changing the file.";
+  const hasTurns = agent.turn < agent.maxTurns;
+  const status = el("p","","review-status");
+  status.setAttribute("role","status");
+  const error = el("p","",answer ? "agent-review-error" : "agent-review-error workspace-error");
+  error.setAttribute("role","alert");
+  const actions = el("footer");
+  const primary = answer ? "accept" : "approve";
+  const approveLabel = answer ? "Accept draft" : proposal?.check ? "Approve and run check" : "Approve exact replacement";
+  const rejectLabel = answer ? "Reject draft and stop agent" : proposal?.check ? "Reject check and stop agent" : "Reject edit and stop agent";
+  const approve = focus(el("button",approveLabel,"primary"),primary);
+  const reject = focus(el("button",rejectLabel,"danger"),"reject");
+  const revise = focus(el("button","Revise with feedback"),"revise");
+  const reload = focus(el("button","Refresh task"),"reload");
+  const editor = el("div","","agent-feedback review-editor");
+  editor.id = `${heading.id}-editor`;
+  editor.hidden = true;
+  revise.setAttribute("aria-controls",editor.id);
+  const feedback = focus(el("textarea"),"feedback");
+  feedback.rows = 5;
+  feedback.spellcheck = false;
+  feedback.autocapitalize = "off";
+  const label = el("label","Revision feedback");
+  label.append(feedback);
+  const guidance = el("p",`Up to 2048 UTF-8 bytes. Feedback is recorded in the private run history. ${
+    answer ? "The draft will not be published." : "The operation will not run."
+  } A new model request requires separate authorization.`,"model-guidance");
+  guidance.id = `${heading.id}-feedback-help`;
+  const validation = el("p","","agent-review-error");
+  validation.id = `${heading.id}-feedback-error`;
+  validation.setAttribute("aria-live","polite");
+  feedback.setAttribute("aria-describedby",`${guidance.id} ${validation.id}`);
+  const editorActions = el("footer");
+  const back = focus(el("button","Back to review"),"back");
+  const send = focus(el("button","Return with feedback","primary"),"return");
+  for (const button of [approve,reject,revise,reload,back,send]) button.type = "button";
+  actions.append(reload,revise,reject,approve);
+  editorActions.append(back,send);
+  editor.append(label,guidance,validation,editorActions);
+  panel.append(el("p",description,"model-guidance"));
+  if (!hasTurns) panel.append(el("p","No model turns remain. Revision is unavailable.","model-guidance"));
+  panel.append(status,error,editor,actions);
+  const key = modelKey(run.id,task.id);
+  let invalidFeedback = feedbackProblem("");
+  const attemptForReview = () => {
+    const attempt = agentReviewAttempts.get(key);
+    return attempt?.phase===phase && attempt.seq===model.seq ? attempt : undefined;
+  };
+
+  function update() {
+    const attempt = attemptForReview();
+    const busy = agentReviewAttempts.get(key)?.status==="busy";
+    const uncertain = attempt?.status==="uncertain" ? attempt : undefined;
+    const recorded = attempt?.status==="recorded";
+    const blocked = !safeSequence(model.seq) || !modelIsCurrent(run.id,task.id,model,phase) || busy || recorded;
+    const locked = busy || !!uncertain || recorded;
+    if (locked && attempt?.feedback!==undefined) {
+      editor.hidden = false;
+      if (feedback.value!==attempt.feedback) {
+        feedback.value = attempt.feedback;
+        invalidFeedback = feedbackProblem(attempt.feedback);
+      }
+    }
+    feedback.readOnly = locked;
+    revise.setAttribute("aria-expanded",String(!editor.hidden));
+    approve.hidden = reject.hidden = revise.hidden = !editor.hidden;
+    approve.setAttribute("aria-disabled",String(blocked || (!!uncertain && uncertain.decision!==primary)));
+    reject.setAttribute("aria-disabled",String(blocked || (!!uncertain && uncertain.decision!=="reject")));
+    revise.setAttribute("aria-disabled",String(blocked || !!uncertain || !hasTurns));
+    back.setAttribute("aria-disabled",String(locked));
+    send.setAttribute("aria-disabled",String(blocked || !hasTurns || !!invalidFeedback || (!!uncertain && uncertain.decision!=="revise")));
+    approve.textContent = uncertain?.decision===primary ? `Resend same ${answer ? "acceptance" : "approval"}` : approveLabel;
+    reject.textContent = uncertain?.decision==="reject" ? "Resend same rejection" : rejectLabel;
+    send.textContent = uncertain?.decision==="revise" ? "Resend same feedback" : "Return with feedback";
+    reload.hidden = state.runRead!=="unavailable" && !uncertain && !recorded;
+    reload.disabled = busy;
+    actions.hidden = editor.hidden===false && reload.hidden;
+    const message = busy ? `Submitting ${answer ? "answer review" : "workspace decision"}…`
+      : state.runRead==="loading" ? `Checking the current ${answer ? "review" : "proposal"}…`
+      : recorded ? "Decision accepted. Refresh to see the recorded outcome."
+      : state.runRead==="unavailable" ? `Current ${answer ? "review" : "proposal"} unavailable. Refresh before deciding.`
+      : uncertain ? `The previous submission was not confirmed. You can resend only the same decision with the original command ID${uncertain.decision==="revise" ? " and feedback" : ""}.`
+      : !safeSequence(model.seq) ? `The ${answer ? "draft" : "proposal"} sequence cannot be represented exactly. Decisions are disabled.` : "";
+    if (status.textContent!==message) status.textContent = message;
+    const problem = attempt?.error ?? "";
+    if (error.textContent!==problem) error.textContent = problem;
+  }
+
+  async function submit(decision: AgentReviewAttempt["decision"]) {
+    const prior = attemptForReview();
+    if (!safeSequence(model.seq) || !modelIsCurrent(run.id,task.id,model,phase) ||
+        agentReviewAttempts.get(key)?.status==="busy" || prior?.status==="recorded") return;
+    const retry = prior?.status==="uncertain" ? prior : undefined;
+    if (retry && retry.decision!==decision) return;
+    if (decision==="revise" ? editor.hidden : !editor.hidden) return;
+    const text = decision==="revise" ? retry?.feedback ?? feedback.value : undefined;
+    if (text!==undefined && (!hasTurns || feedbackProblem(text))) return;
+    const attempt: AgentReviewAttempt = {
+      phase,seq:model.seq,decision,feedback:text,commandId:retry?.commandId ?? crypto.randomUUID(),status:"busy",
+    };
+    agentReviewAttempts.set(key,attempt);
+    update();
+    try {
+      const reloaded = decision==="approve" || (decision==="reject" && phase==="workspace")
+        ? await decideWorkspace(run.id,task.id,model,decision,attempt.commandId)
+        : await reviewAgent(run.id,task.id,model,phase,decision,attempt.commandId,attempt.feedback);
+      attempt.status = "recorded";
+      if (!reloaded) attempt.error = "The console could not reload the run.";
+    } catch (err) {
+      attempt.status = retry || err instanceof UnconfirmedWorkspace || err instanceof UnconfirmedAgentReview ? "uncertain" : "refused";
+      attempt.error = err instanceof Error ? err.message : "Could not submit the decision.";
+    } finally {
+      if (state.current?.id===run.id && state.runRead==="ready" &&
+          !state.current.tasks.some(view => view.id===task.id && view.phase===phase && view.model?.seq===model.seq)) {
+        agentReviewAttempts.delete(key);
+        if (attempt.status==="refused") notice(Error(attempt.error));
+      }
+      get<RunDetail>("run-detail").updateModelControls();
+    }
+  }
+
+  approve.onclick = () => submit(primary);
+  reject.onclick = () => submit("reject");
+  revise.onclick = () => {
+    if (revise.getAttribute("aria-disabled")==="true") return;
+    editor.hidden = false;
+    update();
+    feedback.focus();
+  };
+  back.onclick = () => {
+    if (back.getAttribute("aria-disabled")==="true") return;
+    editor.hidden = true;
+    update();
+    revise.focus();
+  };
+  feedback.oninput = () => {
+    invalidFeedback = feedbackProblem(feedback.value);
+    feedback.setAttribute("aria-invalid",String(!!invalidFeedback));
+    if (validation.textContent!==invalidFeedback) validation.textContent = invalidFeedback;
+    const attempt = attemptForReview();
+    if (attempt?.status==="refused" && attempt.decision==="revise") attempt.error = undefined;
+    update();
+  };
+  send.onclick = () => submit("revise");
+  reload.onclick = () => { void select(run.id).catch(notice); };
+  return {panel,update,review:{model,phase}};
+}
+
+function agentObservation({tool,input,result,feedback}: Observation) {
+  if (feedback!==undefined) {
+    const evidence = el("dl","","agent-observation agent-revision");
+    if (tool==="answer") {
+      evidenceField(evidence,"Answer draft (not accepted)",modelPrompt(input,"Exact returned answer draft",false),true);
+    } else {
+      evidenceField(evidence,"Workspace tool (not applied)",literalCode(tool),true);
+      evidenceField(evidence,"Proposed tool input",modelPrompt(input,"Exact proposed tool input",false),true);
+    }
+    evidenceField(evidence,"Submitted feedback",modelPrompt(feedback,"Exact submitted feedback",false),true);
+    return evidence;
+  }
   const evidence = el("dl","","agent-observation");
   evidenceField(evidence,"Tool",el("code",tool),true);
   evidenceField(evidence,"Input",modelPrompt(input,"Exact tool input",false),true);
@@ -454,7 +760,8 @@ function agentHistory({history}: AgentPreview) {
     item.append(agentObservation(observation));
     list.append(item);
   }
-  section.append(el("h5","Recorded tool observations"),list);
+  const title = history.some(observation => observation.feedback!==undefined) ? "Recorded agent history" : "Recorded tool observations";
+  section.append(el("h5",title),list);
   return section;
 }
 
@@ -464,6 +771,7 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   const panel = el("section","","task-model");
   const agent = model.agent;
   const awaiting = task.phase==="model";
+  const requestedWorkspaceTools = agent?.tools.filter(tool => Object.hasOwn(workspaceTools,tool)) ?? [];
   if (!awaiting) panel.classList.add("agent-progress");
   const heading = el("h4",agent
     ? (awaiting ? (model.binding ? "Agent continuation" : "Bounded agent request") : "Agent in progress")
@@ -516,9 +824,13 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
     const unconfirmed = attempt?.seq===model.seq && !attempt.busy ? attempt : undefined;
     const binding = model.binding ?? unconfirmed?.binding;
     const account = catalog.accounts?.find(account => account.account===model.account);
+    const grant = requestedWorkspaceTools.length ? workspaceGrant(account,model.model) : undefined;
+    const missing = grant ? requestedWorkspaceTools.filter(tool => !grant.tools.includes(tool) || (tool==="run_check" && !grant.check)) : [];
     if (account!==visibleAccount) {
       visibleAccount = account;
-      preview.replaceChildren(...(account ? [modelEvidence(account,model.model)] : []));
+      preview.replaceChildren();
+      if (account) preview.append(modelEvidence(account,model.model));
+      if (grant) preview.append(workspaceScope(grant));
     }
     approvedAccount = undefined;
     let guidance: string;
@@ -528,16 +840,24 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
     else if (catalog.busy) guidance = "Waiting for the model catalog.";
     else if (!catalog.accounts) guidance = catalog.error || "Load the catalog to verify the account, model, destination and billing.";
     else if (!account) guidance = "The configured account was not found. No other account will be used.";
+    else if (requestedWorkspaceTools.length && account.mode!=="local") guidance = "Workspace tools are allowed only on local model accounts. No workspace data can be sent to this account.";
     else if (account.status==="sign-in-required" || account.status==="consent-required") {
       guidance = `${modelStatuses[account.status]}. Open Model accounts to sign in with ChatGPT, then refresh the catalog.`;
     }
     else if (account.status!=="ready") guidance = `${modelStatuses[account.status]}. Check Model accounts, then refresh the catalog.`;
     else if (!account.models.includes(model.model)) guidance = "This model is not in the account’s allowed catalog.";
+    else if (requestedWorkspaceTools.length && !grant) guidance = "This exact model has no workspace grant. Authorization is disabled.";
+    else if (missing.length) {
+      guidance = `Not granted for this model and profile: ${missing.join(", ")}. Authorization is disabled.`;
+    }
+    else if (agent?.workspace && agent.workspace!==grant?.id) guidance = "The original workspace grant changed. Restore it before continuing.";
+    else if (unconfirmed && unconfirmed.workspace!==grant?.id) guidance = "The workspace grant changed. Restore the original access before retrying.";
     else if (binding && binding!==account.binding) guidance = "The original account access changed. Restore it before retrying; a different identity cannot be used.";
     else {
       approvedAccount = account;
       guidance = unconfirmed
         ? "The prior submission was not confirmed. Check the task first. If the model already ran, another attempt may bill you twice."
+        : grant ? "Review the current workspace grant, model destination, exact prompt and turn budget before authorizing."
         : agent ? "Review the account, tools, exact prompt and turn budget before authorizing."
         : "Review the exact request before authorizing one model call.";
     }
@@ -691,12 +1011,47 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           if (p.actor) detail.push(`Authorized by ${p.actor} · Proposal #${p.model.seq}`);
           return ["Agent turn intent recorded",detail];
         }
-        case "agent.observed":
-          return ["Agent tool observation recorded",`Turn ${p.turn} · Intent #${p.intentSeq}`];
+        case "agent.proposed":
+          return [`Workspace ${p.proposal.check ? "check" : "edit"} proposed`, `Turn ${p.turn} · Workspace: ${p.workspace}`];
+        case "agent.approved":
+        case "agent.rejected": {
+          const approved = p.kind==="agent.approved";
+          const detail = [`${approved ? "Approved" : "Rejected"} by ${p.actor}`];
+          if (safeSequence(p.approvalSeq)) detail.push(`Proposal #${p.approvalSeq}`);
+          if (cleanup) detail.push(cleanup);
+          return [approved ? "Workspace operation approved" : "Workspace operation rejected",detail];
+        }
+        case "agent.observed": {
+          const {tool} = p.observation;
+          const title = tool==="edit_file" ? "Workspace edit applied"
+            : tool==="run_check" ? `Workspace ${p.observation.result==="check passed" ? "check passed" : "check failed"}`
+            : "Agent tool observation recorded";
+          const source = p.intentSeq ? ` · Intent #${p.intentSeq}` : "";
+          return [title,`Turn ${p.turn}${source}`];
+        }
         case "agent.completed":
           return ["Agent final answer recorded",`Turn ${p.turn} · Intent #${p.intentSeq} · ${p.from.stepId} → ${p.to.stepId}`];
-        case "agent.failed":
-          return ["Agent stopped",[`Turn ${p.turn}`,p.error]];
+        case "agent.drafted":
+          return ["Agent answer draft ready for review",`Turn ${p.turn} · Intent #${p.intentSeq} · Not published`];
+        case "agent.accepted":
+        case "agent.declined":
+        case "agent.revised": {
+          const detail = [`Turn ${p.turn} · Decision by ${p.actor}`];
+          if (safeSequence(p.approvalSeq)) detail.push(`Review #${p.approvalSeq}`);
+          if (cleanup) detail.push(cleanup);
+          if (p.kind==="agent.accepted") {
+            detail.push(`${p.from.stepId} → ${p.to.stepId}`);
+            return ["Agent final answer accepted",detail];
+          }
+          if (p.kind==="agent.declined") return ["Agent answer draft rejected",detail];
+          detail.push("Another model request requires separate authorization.");
+          return [p.from.phase==="answer" ? "Answer draft returned without publishing" : "Workspace proposal returned without applying",detail];
+        }
+        case "agent.failed": {
+          const title = p.modelFailure==="workspace_unconfirmed" ? "Workspace outcome uncertain"
+            : p.modelFailure==="workspace_denied" ? "Workspace access stopped" : "Agent stopped";
+          return [title,[`Turn ${p.turn}`,p.error]];
+        }
         case "agent.paused":
           return ["Agent paused",[`Turn ${p.turn}`,p.error]];
         case "agent.uncertain":
@@ -718,9 +1073,14 @@ function eventTone(entry: Entry) {
       if (p.kind==="signal.received") return "waiting";
       if (p.kind==="approval.decided" && p.decision==="reject") return "rejected";
       if (p.kind==="review.decided" && p.decision==="reject") return "rejected";
+      if (p.kind==="agent.rejected" || p.kind==="agent.declined") return "rejected";
+      if (p.kind==="agent.approved") return "waiting";
+      if (p.kind==="agent.accepted") return "completed";
+      if (p.kind==="agent.proposed" || p.kind==="agent.drafted" || p.kind==="agent.revised") return "pending";
       if (p.kind==="failed") return "failed";
       if (p.kind==="effect.resolved") return p.resolution==="applied" ? "completed" : "failed";
       if (p.kind==="effect.accepted") return "completed";
+      if (p.kind==="agent.observed" && p.observation.tool==="run_check" && p.observation.result==="check failed") return "failed";
       if (p.kind==="model.completed" || p.kind==="agent.completed" || p.kind==="agent.observed") return "completed";
       if (p.kind==="agent.failed") return "failed";
       if (p.kind==="model.requested" || p.kind==="model.paused" || p.kind==="model.uncertain"
@@ -862,7 +1222,10 @@ class RunDetail extends HTMLElement {
     const focus = this.#runId===run.id && focused instanceof HTMLElement && this.contains(focused) ? focused.dataset : undefined;
     const editorSelection = focus && focused instanceof HTMLTextAreaElement
       ? {start:focused.selectionStart,end:focused.selectionEnd,direction:focused.selectionDirection,scroll:focused.scrollTop} : undefined;
-    if (this.#runId!==run.id) this.#cards.clear();
+    if (this.#runId!==run.id) {
+      this.#cards.clear();
+      this.#models.clear();
+    }
     this.#runId = run.id;
     const head = el("div","","heading");
     head.append(el("h1",run.planId),runBadge(run,run));
@@ -881,6 +1244,9 @@ class RunDetail extends HTMLElement {
       const key = modelKey(run.id,taskId);
       const attempt = modelAttempts.get(key);
       if (attempt && !attempt.busy && attempt.seq!==task.model?.seq) modelAttempts.delete(key);
+      const reviewAttempt = agentReviewAttempts.get(key);
+      if (reviewAttempt && reviewAttempt.status!=="busy" &&
+          (task.phase!==reviewAttempt.phase || reviewAttempt.seq!==task.model?.seq)) agentReviewAttempts.delete(key);
       const awaitingModel = task.state==="waiting" && task.phase==="model";
       if (task.model && (awaitingModel || (task.model.agent && (task.phase==="infer" || task.phase==="agent")))) {
         const card = modelCard(run,task,task.model);
@@ -888,6 +1254,18 @@ class RunDetail extends HTMLElement {
         models.set(taskId,card);
         if (awaitingModel && safeSequence(task.model.seq)) {
           open.set(task.model.seq,{taskId,heading:modelHeading(taskId),label:task.model.agent ? "Open agent request" : "Open model request"});
+        }
+      }
+      if (task.model && (task.phase==="workspace" || task.phase==="apply" || task.phase==="answer")) {
+        const previous = this.#models.get(taskId);
+        const card = previous?.review?.phase===task.phase && sameModel(previous.review.model,task.model)
+          ? previous : agentReviewCard(run,task,task.model,task.phase);
+        card.update?.();
+        models.set(taskId,card);
+        if (task.phase!=="apply" && safeSequence(task.model.seq)) {
+          open.set(task.model.seq,task.phase==="answer"
+            ? {taskId,heading:answerHeading(taskId),label:"Open answer review"}
+            : {taskId,heading:workspaceHeading(taskId),label:"Open workspace review"});
         }
       }
       const review = pendingReview(task);
@@ -936,11 +1314,14 @@ class RunDetail extends HTMLElement {
         ? transition.review : undefined;
       const modelEvent = transition?.kind==="model.requested" || transition?.kind==="model.paused" || transition?.kind==="model.uncertain"
         || transition?.kind==="agent.requested" || transition?.kind==="agent.paused" || transition?.kind==="agent.uncertain";
+      const workspaceEvent = transition?.kind==="agent.proposed" ? transition : undefined;
+      const draftEvent = transition?.kind==="agent.drafted" ? transition : undefined;
       const linkSeq = transition?.kind==="effect.uncertain" ? transition.intentSeq
-        : modelEvent || proposal || entry.type==="approval.requested" || transition?.kind==="approval.requested" ? entry.seq : undefined;
+        : modelEvent || workspaceEvent || draftEvent || transition?.kind==="agent.revised" || proposal
+          || entry.type==="approval.requested" || transition?.kind==="approval.requested" ? entry.seq : undefined;
       const active = linkSeq===undefined ? undefined : open.get(linkSeq);
       if (active) {
-        const link = el("a",active.label,"event-link");
+        const link = el("a",transition?.kind==="agent.revised" ? "Open agent continuation" : active.label,"event-link");
         link.href = `#${active.heading}`;
         link.dataset.focusKey = `review-link-${entry.seq}`;
         link.dataset.taskId = active.taskId;
@@ -951,6 +1332,12 @@ class RunDetail extends HTMLElement {
         row.append(link);
       } else if (proposal) {
         row.append(historicalReview(proposal));
+      } else if (workspaceEvent) {
+        row.append(recordedText("View exact workspace proposal",() => workspaceEvidence(workspaceEvent.workspace,workspaceEvent.proposal)));
+      } else if (draftEvent) {
+        row.append(recordedText("View exact draft",() => modelPrompt(draftEvent.output,"Exact answer draft",false)));
+      } else if (transition?.kind==="agent.accepted") {
+        agentOutputs.add(taskId);
       } else if (transition?.kind==="model.completed") {
         agentOutputs.delete(taskId);
         row.append(recordedText("View recorded output",() => modelText(transition.output,"Recorded model output")));
@@ -965,6 +1352,7 @@ class RunDetail extends HTMLElement {
       } else if (prompt !== undefined) {
         row.append(transition?.kind==="model.requested" || transition?.kind==="agent.requested" ? modelPrompt(prompt) : el("p",prompt));
       }
+      if (transition?.kind==="agent.revised") row.append(agentObservation(transition.observation));
       timeline.append(row);
     }
     execution.append(taskTree(run,cards,models,agentOutputs));
@@ -984,6 +1372,8 @@ class RunDetail extends HTMLElement {
       } else {
         const id = focus.taskId;
         const heading = focus.focusKey.startsWith(`${reviewHeading(id)}-`) && cards.has(id) ? reviewHeading(id)
+          : focus.focusKey.startsWith(`${workspaceHeading(id)}-`) && run.tasks.some(task => task.id===id && (task.phase==="workspace" || task.phase==="apply")) ? workspaceHeading(id)
+          : focus.focusKey.startsWith(`${answerHeading(id)}-`) && models.get(id)?.review?.phase==="answer" ? answerHeading(id)
           : focus.focusKey.startsWith(`${modelHeading(id)}-`) && models.has(id) ? modelHeading(id) : taskHeading(id);
         document.getElementById(heading)?.focus({preventScroll:true});
       }
@@ -1079,6 +1469,8 @@ function renderModelCatalog() {
         const item = el("li");
         appendModelName(item,account,name);
         models.append(item);
+        const grant = workspaceGrant(account,name);
+        if (grant) item.append(recordedText("Workspace grant",() => workspaceScope(grant)));
       }
       row.append(models);
     }
@@ -1181,7 +1573,8 @@ function updateModelConfirmation() {
 
 function confirmModel(run: Run, task: Task, model: ModelProposal, account: ModelAccount) {
   const previous = modelAttempts.get(modelKey(run.id,task.id));
-  const retry = Boolean(model.binding || previous?.seq===model.seq);
+  const fromReview = run.events.some(entry => entry.seq===model.seq && entry.type==="task.transition" && entry.payload.kind==="agent.revised");
+  const retry = previous?.seq===model.seq || (!!model.binding && !fromReview);
   modelConfirmation = {runId:run.id,taskId:task.id,model,account};
   modelConfirmationFailed = false;
   const agent = model.agent;
@@ -1192,10 +1585,20 @@ function confirmModel(run: Run, task: Task, model: ModelProposal, account: Model
   if (agent) {
     const remaining = agent.maxTurns - agent.turn + 1;
     const calls = `${remaining} model ${remaining===1 ? "call" : "calls"}`;
-    title.textContent = retry ? "Authorize agent continuation?" : "Authorize bounded agent?";
-    description.textContent = `Authorize up to ${calls} using only the account and model below. TukTuk starts with the exact prompt shown. The model can use only the listed local tools; later prompts include the recorded tool input and results. The agent stops when it gives a final answer, reaches its turn limit, is cancelled, or cannot continue.`;
+    title.textContent = retry || fromReview ? "Authorize agent continuation?" : "Authorize bounded agent?";
+    const grant = agent.tools.some(tool => Object.hasOwn(workspaceTools,tool)) ? workspaceGrant(account,model.model) : undefined;
+    const hasFeedback = agent.history.some(observation => observation.feedback!==undefined);
+    const disclosure = hasFeedback
+      ? " This authorization sends the returned drafts or workspace requests and their recorded operator feedback as part of the shown prompt."
+      : "";
+    const finish = agent.reviewFinal
+      ? " A final answer is held for review; the workflow continues only if you accept it."
+      : " The agent stops when it gives a final answer, reaches its turn limit, is cancelled, or cannot continue.";
+    description.textContent = `Authorize up to ${calls} using only the account and model below. TukTuk starts with the exact prompt shown. The model can use only the listed tools; later prompts include recorded tool input and results.${disclosure}${grant ? " Workspace access is limited to the grant shown. An edit or check pauses the agent for a separate decision." : ""}${finish}`;
     const promptTitle = agentPromptTitle(agent.turn);
-    evidence.replaceChildren(modelEvidence(account,model.model),agentScope(agent),el("h3",promptTitle),modelPrompt(model.prompt,promptTitle));
+    evidence.replaceChildren(modelEvidence(account,model.model),agentScope(agent),...(grant ? [workspaceScope(grant)] : []),el("h3",promptTitle),modelPrompt(model.prompt,promptTitle));
+    const history = hasFeedback && agentHistory(agent);
+    if (history) evidence.append(history);
     warning.textContent = model.warning || (retry
       ? "The previous authorization may have taken effect. Check the task before authorizing continuation. Model calls that already ran may have incurred usage or charges."
       : "");
@@ -1226,6 +1629,12 @@ modelConfirm.onclose = () => {
   get("#model-confirm-evidence").replaceChildren();
   if (state.current?.id!==previous?.runId || !previous) return;
   const detail = get("run-detail");
+  const proposal = document.getElementById(workspaceHeading(previous.taskId)) ?? document.getElementById(answerHeading(previous.taskId));
+  if (proposal) {
+    proposal.focus({preventScroll:true});
+    proposal.scrollIntoView({block:"start"});
+    return;
+  }
   const heading = modelHeading(previous.taskId);
   const button = focusByKey(detail,`${heading}-review`);
   if (button && !button.matches(":disabled")) button.focus({preventScroll:true});
@@ -1239,8 +1648,9 @@ modelConfirmSubmit.onclick = async () => {
   const previous = modelAttempts.get(key);
   if (previous?.busy) return;
   // A lost browser response for the same proposal reuses its command, not a new dispatch.
-  const attempt = previous?.seq===model.seq ? previous : {seq:model.seq,binding:account.binding,commandId:crypto.randomUUID(),busy:false};
-  if (attempt.binding!==account.binding || (model.binding && model.binding!==account.binding)) {
+  const workspace = model.agent?.tools.some(tool => Object.hasOwn(workspaceTools,tool)) ? workspaceGrant(account,model.model)?.id : undefined;
+  const attempt = previous?.seq===model.seq ? previous : {seq:model.seq,binding:account.binding,workspace,commandId:crypto.randomUUID(),busy:false};
+  if (attempt.binding!==account.binding || attempt.workspace!==workspace || (model.binding && model.binding!==account.binding)) {
     modelConfirmationFailed = true;
     modelConfirmError.textContent = "The original account access is no longer current.";
     updateModelConfirmation();
@@ -1254,7 +1664,7 @@ modelConfirmSubmit.onclick = async () => {
   detail.updateModelControls();
   let refreshRequired = false;
   try {
-    refreshRequired = Boolean(await authorizeModel(runId,taskId,model,attempt.binding,attempt.commandId));
+    refreshRequired = Boolean(await authorizeModel(runId,taskId,model,attempt.binding,attempt.commandId,attempt.workspace));
     modelAttempts.delete(key);
     modelConfirm.close();
   } catch (error) {

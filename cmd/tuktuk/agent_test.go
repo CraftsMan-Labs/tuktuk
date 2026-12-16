@@ -24,3 +24,35 @@ func TestAgentConsentUsesRemainingBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentModelConsentDisclosesReviewScope(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		reviewFinal bool
+		feedback    string
+	}{
+		{name: "legacy"},
+		{name: "reviewed answers", reviewFinal: true},
+		{name: "answer revision", reviewFinal: true, feedback: "first feedback"},
+		{name: "workspace revision", feedback: "second feedback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := &engine.ModelPreview{Agent: &agent.Preview{
+				Turn: 2, MaxTurns: 3, ReviewFinal: tc.reviewFinal,
+				History: []agent.Observation{{Feedback: tc.feedback}},
+			}}
+			var out strings.Builder
+			err := confirmModel(strings.NewReader("yes 2\n"), &out, "run", "child", pending, model.Account{Mode: "local"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			shown := out.String()
+			if got := strings.Contains(shown, "pause as drafts for review before the workflow continues"); got != tc.reviewFinal {
+				t.Errorf("final-review disclosure: got %t, want %t", got, tc.reviewFinal)
+			}
+			if got := strings.Contains(shown, "review feedback in the history to this provider"); got != (tc.feedback != "") {
+				t.Errorf("feedback disclosure: got %t, want %t", got, tc.feedback != "")
+			}
+		})
+	}
+}
