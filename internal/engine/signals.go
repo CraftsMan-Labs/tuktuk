@@ -37,6 +37,8 @@ type signalData struct {
 	Actor      string         `json:"actor"`
 	CommandID  string         `json:"commandId"`
 	ReceivedAt time.Time      `json:"receivedAt"`
+	Event      string         `json:"event,omitempty"`
+	ParentID   string         `json:"parentId,omitempty"`
 }
 
 // Only the journal contains the value. Retain enough to recognize retries after
@@ -118,11 +120,14 @@ func (e *Engine) Signal(actor, id string, c SignalRequest) (SignalResult, View, 
 // Sample time and choose the winner under the same lock as the timer. An
 // expired future step must never advance the current step (e.g. an approval).
 func (e *Engine) receive(r *run, task *task, s *signalData, hash string) (SignalResult, bool, error) {
+	target, result, err := r.target(task, s, hash)
+	if result == "duplicate" {
+		return result, false, nil
+	}
 	if r.fault != nil {
 		return "", false, r.fault
 	}
-	target, result, err := r.target(task, s, hash)
-	if err != nil || result == "duplicate" {
+	if err != nil {
 		return result, false, err
 	}
 	s.ReceivedAt = e.now().UTC()
@@ -175,7 +180,7 @@ func (r *run) installReceipt(event store.Event, taskID, step string, s *signalDa
 
 func (r *run) replayReceipt(event store.Event, task *task, t change) error {
 	s := t.Signal
-	if s == nil || s.Actor != policy.Operator || s.Digest != "" || s.ReceivedAt.IsZero() || s.ReceivedAt.Location() != time.UTC {
+	if s == nil || s.Digest != "" || s.ReceivedAt.IsZero() || s.ReceivedAt.Location() != time.UTC || !r.receiptActorAllowed(task, s) {
 		return ErrConflict
 	}
 	expected := task.change("signal.received", task.Checkpoint)

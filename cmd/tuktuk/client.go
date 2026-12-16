@@ -17,13 +17,19 @@ import (
 	"tuktuk/internal/engine"
 	"tuktuk/internal/extensions"
 	"tuktuk/internal/home"
+	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
 )
 
 const usage = `usage: tuktuk serve | web | run <plan-id> <input.json> | decide <run-id> <approval-seq> approve|reject | version
        tuktuk signal <run-id> <signal> <key> <value-json-file> [task-id]
+       tuktuk deliver <source> <event.json>
+       tuktuk inspect-review <run-id> <task-id>
+       tuktuk review <run-id> <task-id> <approval-seq> approve|reject|edit [body.json]
        tuktuk resolve <run-id> <task-id> <intent-seq> <applied|notApplied>
        tuktuk cancel <run-id> [task-id]
+       tuktuk models [login|logout <account>]
+       tuktuk model <run-id> <task-id> <seq> <binding>
        tuktuk export plugin <id> <file.tuk> | import <file.tuk> | plugin enable <id>`
 
 const (
@@ -34,24 +40,42 @@ const (
 
 type client struct{ url, secret string }
 
+func serverURL(root *os.Root) (string, error) {
+	addr, err := home.Read(root, "address", 64)
+	if err != nil {
+		return "", errors.New("server unavailable; start tuktuk serve")
+	}
+	endpoint, err := netip.ParseAddrPort(string(addr))
+	if err != nil || endpoint.Addr().String() != "127.0.0.1" || endpoint.Port() == 0 {
+		return "", errors.New("invalid server address")
+	}
+	return "http://" + endpoint.String(), nil
+}
+
 func clientCommand(root *os.Root, args []string) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	addr, err := home.Read(root, "address", 64)
-	if err != nil {
-		return errors.New("server unavailable; start tuktuk serve")
+	if args[0] == "deliver" {
+		if len(args) != 3 || !plan.ValidID(args[1]) {
+			return errors.New(usage)
+		}
+		return deliver(root, args[1], args[2])
 	}
-	endpoint, err := netip.ParseAddrPort(string(addr))
-	if err != nil || endpoint.Addr().String() != "127.0.0.1" || endpoint.Port() == 0 {
-		return errors.New("invalid server address")
+	url, err := serverURL(root)
+	if err != nil {
+		return err
 	}
 	secret, err := home.Read(root, "secret", 64)
 	if err != nil || len(secret) != 64 {
 		return errors.New("invalid server secret")
 	}
-	c := client{"http://" + endpoint.String(), string(secret)}
+	c := client{url, string(secret)}
 	switch {
+	case args[0] == "models":
+		return c.models(args[1:])
+	case args[0] == "model" && len(args) == 5:
+		return c.model(args[1:], os.Stdin, os.Stderr)
 	case len(args) == 3 && args[0] == "plugin" && args[1] == "enable" && plan.ValidID(args[2]):
 		return c.post("plugins/"+args[2]+"/enable", struct{}{})
 	case len(args) == 4 && args[0] == "export" && args[1] == "plugin" && plan.ValidID(args[2]) && strings.HasSuffix(args[3], ".tuk"):
@@ -119,6 +143,17 @@ func clientCommand(root *os.Root, args []string) error {
 			}
 		}
 		return errors.New("not the active approval request")
+	case args[0] == "review" && (len(args) == 5 || len(args) == 6):
+		return c.review(args[1:])
+	case args[0] == "inspect-review" && len(args) == 3 && plan.ValidID(args[1]) && plan.ValidID(args[2]):
+		r, err := c.activeReview(args[1], args[2])
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Printf("Run: %s\nTask: %s\nStep: %s\nApproval sequence: %d\n"+
+			"Action: %s\nTarget: %s (%s, ttl=%ds)\nPolicy: %s\nPolicy digest: %s\nDigest: %s\nAllow edit: %t\nBody:\n%s\n",
+			args[1], args[2], r.StepID, r.ApprovalSeq, r.Action, r.Target.URL, r.Target.Strategy, r.Target.TTLSeconds, r.PolicyVersion, r.PolicyDigest, r.Digest, r.AllowEdit, r.Body)
+		return err
 	case args[0] == "resolve" && len(args) == 5:
 		id, taskID, resolution := args[1], args[2], args[4]
 		seq, err := strconv.Atoi(args[3])
@@ -158,6 +193,60 @@ func clientCommand(root *os.Root, args []string) error {
 		return c.post("runs/"+id+"/signals", command)
 	}
 	return errors.New(usage)
+}
+
+func (c client) activeReview(runID, taskID string) (*engine.Review, error) {
+	data, err := c.call("GET", "runs/"+runID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var v struct {
+		Tasks []engine.Task `json:"tasks"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return nil, err
+	}
+	for _, task := range v.Tasks {
+		if task.ID == taskID && task.State == "waiting" && task.Phase == "review" && task.Review != nil {
+			return task.Review, nil
+		}
+	}
+	return nil, errors.New("no active review for this task")
+}
+
+func (c client) review(args []string) error {
+	runID, taskID, decision := args[0], args[1], args[3]
+	seq, err := strconv.Atoi(args[2])
+	edit := decision == "edit"
+	if err != nil || seq < 1 || !plan.ValidID(runID) || !plan.ValidID(taskID) ||
+		(!edit && decision != "approve" && decision != "reject") || edit != (len(args) == 5) {
+		return errors.New(usage)
+	}
+	var body jsontext.Value
+	if edit {
+		body, err = readFile(args[4], plan.MaxInput)
+		if err != nil {
+			return err
+		}
+		if body.Kind() != '{' || !body.IsValid() {
+			return errors.New("review body must be a JSON object")
+		}
+	}
+	r, err := c.activeReview(runID, taskID)
+	if err != nil {
+		return err
+	}
+	if r.ApprovalSeq != seq {
+		return errors.New("not the active review sequence")
+	}
+	command := engine.ReviewRequest{
+		TaskID: taskID, StepID: r.StepID, ApprovalSeq: seq, Digest: r.Digest, PolicyDigest: r.PolicyDigest,
+		Decision: decision, CommandID: home.Token(16), Body: body,
+	}
+	if err := printCommandID(command.CommandID); err != nil {
+		return err
+	}
+	return c.post("runs/"+runID+"/review", command)
 }
 
 func printCommandID(id string) error {
@@ -205,15 +294,29 @@ func (c client) call(method, path string, body []byte) ([]byte, error) {
 	timeout := apiTimeout
 	if method == http.MethodPost && (path == "runs" || strings.HasPrefix(path, "runs/")) {
 		timeout = runAdvanceTimeout
+		if strings.HasSuffix(path, "/model") {
+			timeout += time.Minute // Catalog preflight and one bounded inference.
+		}
 	}
-	httpClient := http.Client{Timeout: timeout, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := httpClient.Do(req)
+	resp, err := sendLocal(req, timeout)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if path == "models/logout" && resp.StatusCode == http.StatusBadGateway {
+		return nil, model.ErrRevocation
+	}
 	if resp.StatusCode/100 != 2 {
 		return nil, errors.New(resp.Status)
 	}
 	return io.ReadAll(resp.Body)
+}
+
+func sendLocal(req *http.Request, timeout time.Duration) (*http.Response, error) {
+	c := http.Client{
+		Timeout:       timeout,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return c.Do(req)
 }

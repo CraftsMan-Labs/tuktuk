@@ -70,12 +70,18 @@ func effectIntent(runID, taskID string, s plan.Step, target effect.Target, now t
 func (t *task) effectStart(i *effect.Intent) change {
 	c := t.change("effect.intent", Checkpoint{"waiting", t.StepID, "effect"})
 	c.Effect = i
+	if t.review != nil {
+		c.ApprovalSeq = t.review.ApprovalSeq
+	}
 	return c
 }
 
-func (t *task) effectDenied() change {
+func (t *task) effectDenied(gate *effect.Gate) change {
 	c := t.finish("failed", "failed")
-	c.Error = "effect action not granted"
+	c.Error, c.Gate = "effect action not granted", gate
+	if gate != nil {
+		c.Error = "effect review denied"
+	}
 	return c
 }
 
@@ -117,7 +123,10 @@ func (r *run) expectedEffect(t *task, s plan.Step, c change) (change, bool) {
 			!c.Effect.Target.Valid() || !policy.Check(policy.Operator, "effect:dispatch", s.Action).Allowed {
 			return change{}, false
 		}
-		i := effectIntent(r.ID, t.id, s, c.Effect.Target, c.Effect.CreatedAt)
+		if t.review != nil && c.Effect.Target != t.review.Target {
+			return change{}, false
+		}
+		i := effectIntent(r.ID, t.id, t.approvedStep(s), c.Effect.Target, c.Effect.CreatedAt)
 		return t.effectStart(&i), true
 	case "effect.accepted", "effect.uncertain":
 		// The write may already have been claimed when a stop was committed.
@@ -148,8 +157,12 @@ func (t *task) installEffect(seq int, c change) {
 // already claimed work until it can be reconciled.
 func (e *Engine) dispatchOne(r *run) bool {
 	for _, t := range r.tasks {
-		if t.Phase == "effect" {
-			e.dispatchLocked(r, t, r.plan.Steps[t.StepID])
+		switch t.Phase {
+		case "effect":
+			e.dispatchLocked(r, t, t.approvedStep(r.plan.Steps[t.StepID]))
+			return true
+		case "infer":
+			e.dispatchModelLocked(r, t, r.plan.Steps[t.StepID])
 			return true
 		}
 	}
@@ -161,11 +174,12 @@ func (e *Engine) dispatchOne(r *run) bool {
 		if s.Type != "effect" {
 			continue
 		}
-		target, granted := e.effects[s.Action]
-		if !granted || !policy.Check(policy.Operator, "effect:dispatch", s.Action).Allowed {
-			e.commit(r, t.effectDenied())
+		_, target, gate := e.currentGrant(s.Action)
+		if c, changed := r.reviewCheckpoint(t, s, target, gate); changed {
+			e.commit(r, c)
 			return true
 		}
+		s = t.approvedStep(s)
 		i := effectIntent(r.ID, t.id, s, target, e.now())
 		if e.commit(r, t.effectStart(&i)) == nil {
 			e.dispatchLocked(r, t, s)
@@ -181,10 +195,15 @@ func (e *Engine) dispatchOne(r *run) bool {
 func (e *Engine) dispatchLocked(r *run, t *task, s plan.Step) {
 	accepted := false
 	if !r.blocked(t) && policy.Check(policy.Operator, "effect:dispatch", s.Action).Allowed {
-		i, recovery := *t.effect, t.recoverEffect
-		r.mu.Unlock()
-		accepted = e.effects.Dispatch(i, s.Body, recovery, e.now)
-		r.mu.Lock()
+		registry, target, gate := e.currentGrant(s.Action)
+		// The intent fsync may have raced a grant replacement. Both new and
+		// recovered claims need current authorization before any network I/O.
+		if target == t.effect.Target && t.matchesGrant(target, gate) {
+			i, recovery := *t.effect, t.recoverEffect
+			r.mu.Unlock()
+			accepted = registry.Dispatch(i, s.Body, recovery, e.now)
+			r.mu.Lock()
+		}
 	}
 	e.commit(r, t.effectResult(s, accepted))
 }

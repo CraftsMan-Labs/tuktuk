@@ -16,6 +16,7 @@ import (
 
 const MaxPlan = 256 << 10
 const MaxInput = 64 << 10
+const MaxModelPromptBytes = 16 << 10
 
 type Input map[string]jsontext.Value
 
@@ -34,6 +35,8 @@ type Step struct {
 	OnTrue    string         `json:"onTrue"`
 	OnFalse   string         `json:"onFalse"`
 	Prompt    string         `json:"prompt"`
+	Account   string         `json:"account"`
+	Model     string         `json:"model"`
 	OnApprove string         `json:"onApprove"`
 	Signal    string         `json:"signal"`
 	Key       string         `json:"key"`
@@ -153,6 +156,9 @@ func Parse(data []byte) (*Plan, error) {
 			if valid {
 				valid = s.Body.Format(jsontext.ReorderRawObjects(true)) == nil && len(s.Body) <= MaxInput
 			}
+		case "model":
+			valid = len(members) == 6 && ValidID(s.Account) && ValidModelName(s.Model) &&
+				len(s.Prompt) <= MaxModelPromptBytes && strings.TrimSpace(s.Prompt) != "" && ValidID(s.NextStep)
 		case "signal":
 			pair := [2]string{s.Signal, s.Key}
 			valid = ValidID(s.Signal) && ValidID(s.Key) && ValidID(s.OnSignal) && !signals[pair]
@@ -228,15 +234,20 @@ func (s Step) Next(input Input) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("missing input field %q", s.Field)
 	}
-	if equal(value, s.Equals) {
+	if EqualScalar(value, s.Equals) {
 		return s.OnTrue, nil
 	}
 	return s.OnFalse, nil
 }
 
-func equal(a, b jsontext.Value) bool {
+// EqualScalar compares a valid JSON value to a scalar without rounding numbers.
+func EqualScalar(a, b jsontext.Value) bool {
+	a, b = bytes.TrimSpace(a), bytes.TrimSpace(b)
 	if a.Kind() != b.Kind() {
 		return false
+	}
+	if bytes.Equal(a, b) {
+		return true
 	}
 	switch a.Kind() {
 	case '"':
@@ -247,7 +258,7 @@ func equal(a, b jsontext.Value) bool {
 		y, f := decimal(string(b))
 		return x == y && e.Cmp(f) == 0
 	default:
-		return bytes.Equal(a, b)
+		return false
 	}
 }
 

@@ -10,11 +10,13 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"tuktuk/internal/connector"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
@@ -30,6 +32,9 @@ type api struct {
 }
 
 func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.Handler, *engine.Engine, error) {
+	if _, err := connector.Load(root); err != nil {
+		return nil, nil, err
+	}
 	e, err := engine.Open(root)
 	if err != nil {
 		return nil, nil, err
@@ -39,6 +44,9 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.H
 	mux.Handle("GET /", web.Handler())
 	mux.HandleFunc("POST /api/login", a.login)
 	mux.HandleFunc("GET /api/plans", a.plans)
+	mux.HandleFunc("GET /api/models", a.models)
+	mux.HandleFunc("POST /api/models/login", a.modelLogin)
+	mux.HandleFunc("POST /api/models/logout", a.modelLogout)
 	mux.HandleFunc("GET /api/runs", func(w http.ResponseWriter, r *http.Request) { reply(w, e.List(), nil) })
 	mux.HandleFunc("POST /api/runs", a.start)
 	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +54,8 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.H
 		reply(w, v, err)
 	})
 	mux.HandleFunc("POST /api/runs/{id}/decision", a.decide)
+	mux.HandleFunc("POST /api/runs/{id}/review", a.review)
+	mux.HandleFunc("POST /api/runs/{id}/model", a.runModel)
 	mux.HandleFunc("POST /api/runs/{id}/resolve", a.resolve)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", a.cancel)
 	mux.HandleFunc("POST /api/runs/{id}/signals", a.requireBearer(a.signal))
@@ -79,9 +89,19 @@ func (a *api) secure(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Cache-Control", "no-store")
 		h.Set("Referrer-Policy", "no-referrer")
+		if r.Host != a.host {
+			http.Error(w, "invalid host or origin", http.StatusForbidden)
+			return
+		}
+		// Hook requests never enter the operator router, including paths
+		// ServeMux would redirect into the hook namespace.
+		if isHookPath(r.URL.Path) || isHookPath(path.Clean(r.URL.Path)) {
+			a.hook(w, r)
+			return
+		}
 		origins := r.Header.Values("Origin")
-		if r.Host != a.host || len(origins) > 1 || (len(origins) == 1 && origins[0] != "http://"+a.host) {
-			http.Error(w, "invalid host or origin", 403)
+		if len(origins) > 1 || (len(origins) == 1 && origins[0] != "http://"+a.host) {
+			http.Error(w, "invalid host or origin", http.StatusForbidden)
 			return
 		}
 		bearer := a.hasBearer(r)
@@ -104,7 +124,7 @@ func (a *api) secure(next http.Handler) http.Handler {
 	})
 }
 
-func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -113,6 +133,14 @@ func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
 		} else {
 			http.Error(w, "invalid JSON request", http.StatusBadRequest)
 		}
+		return nil, false
+	}
+	return data, true
+}
+
+func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
+	data, ok := readBody(w, r, limit)
+	if !ok {
 		return false
 	}
 	if len(data) == 0 || json.Unmarshal(data, dst, json.RejectUnknownMembers(true)) != nil {
@@ -126,13 +154,15 @@ func reply(w http.ResponseWriter, v any, err error) {
 	if err != nil {
 		status := 500
 		switch {
-		case errors.Is(err, engine.ErrInvalid):
+		case errors.Is(err, connector.ErrTooLarge):
+			status = 413
+		case errors.Is(err, engine.ErrInvalid), errors.Is(err, connector.ErrInvalid):
 			status = 400
 		case errors.Is(err, engine.ErrMissing):
 			status = 404
 		case errors.Is(err, engine.ErrConflict):
 			status = 409
-		case errors.Is(err, policy.ErrDenied):
+		case errors.Is(err, policy.ErrDenied), errors.Is(err, connector.ErrDenied):
 			status = 403
 		}
 		http.Error(w, http.StatusText(status), status)
@@ -194,6 +224,15 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := a.engine.Decide(policy.Operator, r.PathValue("id"), c)
+	reply(w, v, err)
+}
+
+func (a *api) review(w http.ResponseWriter, r *http.Request) {
+	var c engine.ReviewRequest
+	if !decode(w, r, plan.MaxInput+2048, &c) {
+		return
+	}
+	v, err := a.engine.Review(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
 

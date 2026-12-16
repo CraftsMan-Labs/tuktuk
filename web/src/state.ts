@@ -1,6 +1,14 @@
 export type Status = "running" | "pending" | "completed" | "rejected" | "failed" | "cancelled";
-export interface Summary { id: string; planId: string; status: Status; created: string }
+interface Connector {
+  source: string;
+  adapter: "salesforce" | "github" | "generic";
+  event: string;
+  planId: string;
+  callback?: {event: string; signal: string; key: string};
+}
+export interface Summary { id: string; planId: string; status: Status; created: string; connector?: Connector }
 type Decision = "approve" | "reject";
+export type ReviewDecision = Decision | "edit";
 interface ApprovalDecision {
   approvalSeq: number;
   actor: string;
@@ -11,28 +19,61 @@ export interface Approval { stepId: string; approvalSeq: number; prompt: string 
 type Outcome = "completed" | "rejected" | "failed" | "cancelled";
 export type Join = "allSettled" | "failFast" | "any";
 export type Resolution = "applied" | "notApplied";
+interface EffectTarget { url: string; strategy: "idempotent" | "verify" | "manual"; ttlSeconds: number }
+export interface Review {
+  stepId: string;
+  approvalSeq: number;
+  action: string;
+  target: EffectTarget;
+  body: string;
+  digest: string;
+  policyVersion: string;
+  policyDigest: string;
+  allowEdit: boolean;
+}
 export interface EffectIntent {
   action: string;
-  target: { url: string; strategy: "idempotent" | "verify" | "manual"; ttlSeconds: number };
+  target: EffectTarget;
   digest: string;
   key: string;
   createdAt: string;
 }
+export interface ModelProposal {
+  account: string;
+  model: string;
+  prompt: string;
+  seq: number;
+  binding?: string;
+  warning?: string;
+}
+export interface ModelAccount {
+  account: string;
+  mode: "local" | "api" | "chatgpt";
+  identity: string;
+  url: string;
+  models: string[];
+  labels?: Record<string,string>;
+  binding: string;
+  status: "ready" | "disabled" | "unavailable" | "no-models" | "sign-in-required" | "consent-required";
+}
 interface Checkpoint {
   state: "pending" | "waiting" | "sleeping" | "completing" | Outcome;
   stepId: string;
-  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "reconcile" | "done";
+  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "done";
 }
 export interface Task extends Checkpoint {
   id: string;
   until?: string;
   parentId?: string;
   approval?: Approval;
+  review?: Review;
   children?: string[];
   join?: Join;
   winnerId?: string;
   effect?: EffectIntent;
   intentSeq?: number;
+  model?: ModelProposal;
+  output?: string;
 }
 interface SignalReceipt {
   name: string;
@@ -42,6 +83,8 @@ interface SignalReceipt {
   actor: string;
   commandId: string;
   receivedAt: string;
+  event?: string;
+  parentId?: string;
 }
 type Transition = { version: 1; taskId: string; from: Checkpoint; to: Checkpoint; outcome?: Outcome } & (
   | { kind: "branch" | "completed" | "rejected" }
@@ -55,9 +98,16 @@ type Transition = { version: 1; taskId: string; from: Checkpoint; to: Checkpoint
   | { kind: "parallel.spawn" | "parallel.join"; children: string[]; join: Join; winnerId?: string }
   | { kind: "task.completing"; actor?: string; commandId?: string; children?: string[]; join?: Join; winnerId?: string }
   | { kind: "task.cancelled"; actor?: string }
-  | { kind: "effect.intent"; effect: EffectIntent }
+  | { kind: "review.requested" | "review.invalidated"; review: Review; gate: unknown }
+  | { kind: "review.edited"; review: Review; actor: string; commandId: string; approvalSeq: number; body: unknown }
+  | { kind: "review.decided"; review: Review; actor: string; commandId: string; decision: Decision }
+  | { kind: "effect.intent"; effect: EffectIntent; approvalSeq?: number }
   | { kind: "effect.accepted" | "effect.uncertain"; effect: EffectIntent; intentSeq: number }
   | { kind: "effect.resolved"; effect: EffectIntent; intentSeq: number; actor: string; commandId: string; resolution: Resolution }
+  | { kind: "model.requested"; prompt: string }
+  | { kind: "model.intent"; model: {seq: number; binding: string}; actor: string; commandId: string }
+  | { kind: "model.completed"; intentSeq: number; output: string }
+  | { kind: "model.paused" | "model.uncertain"; intentSeq: number; error: string }
 );
 interface JournalEntry<Type extends string, Payload> {
   seq: number;
@@ -68,6 +118,7 @@ interface JournalEntry<Type extends string, Payload> {
 }
 type CreatedEntry = JournalEntry<"run.created", {
   plan: unknown; input: unknown; actor: string; commandId: string; digest: string; created: string;
+  connector?: Connector;
 }>;
 export type Entry =
   | CreatedEntry
@@ -82,6 +133,20 @@ export interface Run extends Summary {
   task: Task;
   tasks: Task[];
   approval?: Approval;
+}
+
+export const pendingReview = (task: Task) => task.state==="waiting" && task.phase==="review" ? task.review : undefined;
+export const safeSequence = (seq: number) => Number.isSafeInteger(seq) && seq > 0;
+export function modelIsCurrent(runId: string, taskId: string, model: ModelProposal) {
+  if (state.runRead!=="ready" || selectedId!==runId || state.current?.id!==runId) return false;
+  const task = state.current.tasks.find(task => task.id===taskId);
+  const current = task?.model;
+  return task?.state==="waiting" && task.phase==="model" && current?.seq===model.seq && current.account===model.account
+    && current.model===model.model && current.prompt===model.prompt && current.binding===model.binding
+    && current.warning===model.warning;
+}
+export function sameReview(a: Review | undefined, b: Review) {
+  return a?.approvalSeq===b.approvalSeq && a.stepId===b.stepId && a.digest===b.digest && a.policyDigest===b.policyDigest;
 }
 interface Widget { id: string; title: string; text: string }
 interface Layout { theme: "light" | "dark"; inspectorOpen: boolean }
@@ -100,22 +165,42 @@ export async function subscribeUI(render: (widgets: Widget[]) => void) {
   return layout;
 }
 
+type RunRead = "loading" | "ready" | "unavailable";
 export const state = {
   runs: [] as Summary[], current: undefined as Run | undefined,
+  runRead: "loading" as RunRead, onRunRead: () => {},
   onList: () => {}, onRun: () => {}, onConnection: (_online: boolean) => {},
 };
 let stream: EventSource | undefined;
 let selection = 0;
+let selectedId: string | undefined;
 let listVersion = 0;
 
 class HTTPError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+function modelHTTPMessage(status: number, path: string) {
+  if (status===502 && path==="models/logout") {
+    return "Signed out locally, but OpenAI session revocation was not confirmed. Disconnect TukTuk in ChatGPT Settings.";
+  }
+  switch (status) {
+    case 400: case 413: return "The server rejected this model request.";
+    case 401: case 403: return "This operation is not allowed. Check your operator session and model access.";
+    case 404: return "The model account or run was not found.";
+    case 409: return "This model request is no longer current. Check the task and refresh the catalog.";
+    default: return "Model access is unavailable. Check the server configuration and refresh the catalog.";
+  }
+}
+
 export async function request<T>(path: string, body?: string, method = body === undefined ? "GET" : "POST"): Promise<T> {
-  const response = await fetch(`/api/${path}`, {method, body, headers: {"Content-Type":"application/json"}});
+  const headers: Record<string,string> = {"Content-Type":"application/json"};
+  if (path==="models" && method==="GET") headers["X-TukTuk-Discovery"] = "1";
+  const response = await fetch(`/api/${path}`, {method,body,headers});
   if (!response.ok) {
-    const message = response.status === 409 ? "This action is no longer available. Check the current run."
+    const model = path==="models" || path.startsWith("models/") || (method==="POST" && path.endsWith("/model"));
+    const message = model ? modelHTTPMessage(response.status,path)
+      : response.status === 409 ? "This action is no longer available. Check the current run."
       : response.status === 400 || response.status === 413 ? "Check the workflow and JSON input (object, up to 64 KiB)."
       : `Request failed: ${response.status} ${response.statusText}`;
     throw new HTTPError(response.status,message);
@@ -145,12 +230,26 @@ export async function refresh() {
   }
 }
 
+function setRunRead(read: RunRead) {
+  state.runRead = read;
+  state.onRunRead();
+}
+
 export async function select(id: string) {
+  selectedId = id;
   const version = ++selection;
-  const run = await request<Run>(`runs/${id}`);
+  setRunRead("loading");
+  let run: Run;
+  try {
+    run = await request<Run>(`runs/${id}`);
+  } catch (error) {
+    if (version === selection) setRunRead("unavailable");
+    throw error;
+  }
   if (version !== selection) return;
   stream?.close();
   state.current = run;
+  state.runRead = "ready";
   state.onRun();
   state.onList();
   if (run.status !== "pending" && run.status !== "running") return;
@@ -196,6 +295,72 @@ export async function cancelTask(run: Run, taskId: string) {
 
 export async function resolveEffect(run: Run, taskId: string, intentSeq: number, resolution: Resolution) {
   await command(run, "resolve", {taskId,intentSeq,resolution});
+}
+
+export async function reviewEffect(runId: string, taskId: string, review: Review, decision: ReviewDecision, replacement: string) {
+  const {stepId,approvalSeq,digest,policyDigest} = review;
+  if (!safeSequence(approvalSeq)) throw Error("This review sequence cannot be represented exactly.");
+  if (state.runRead!=="ready" || selectedId!==runId || state.current?.id!==runId ||
+      !state.current.tasks.some(task => task.id===taskId && sameReview(pendingReview(task),review))) {
+    throw Error("This review is no longer current. Check the current task.");
+  }
+  let body = JSON.stringify({taskId,stepId,approvalSeq,digest,policyDigest,decision,commandId:crypto.randomUUID()});
+  if (decision==="edit") {
+    if (!review.allowEdit) throw Error("The action policy does not allow edits.");
+    const max = 64 * 1024;
+    if (replacement.length > max || new TextEncoder().encode(replacement).length > max) {
+      throw Error("The replacement JSON must be at most 64 KiB.");
+    }
+    try {
+      if (!/^[\t\n\r ]*\{/.test(replacement)) throw Error();
+      JSON.parse(replacement);
+    } catch { throw Error("Enter a valid JSON object."); }
+    // Validate syntax without reserializing the object: number tokens are part of the proposal.
+    body = `${body.slice(0,-1)},"body":${replacement}}`;
+  }
+  const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
+  try {
+    await request(`runs/${runId}/review`,body);
+  } catch (error) {
+    if (error instanceof HTTPError) {
+      if (error.status===403) throw Error(decision==="edit" ? "This edit is not allowed." : "This review decision is not allowed.");
+      if (error.status===400 || error.status===413) {
+        throw Error(decision==="edit" ? "The server rejected the replacement JSON. Check the object and its size." : "The server rejected this review decision.");
+      }
+    }
+    await reload().catch(() => state.onConnection(false));
+    if (error instanceof HTTPError && error.status===409) throw Error("This review is no longer current. Check the current task.");
+    throw Error("The review submission could not be confirmed. Check the current task before trying again.");
+  }
+  const updated = await Promise.allSettled([reload(),refresh()]);
+  if (updated.some(result => result.status==="rejected")) {
+    state.onConnection(false);
+    throw Error("The review was recorded, but the console could not reload.");
+  }
+}
+
+export class UnconfirmedModel extends Error {}
+
+export async function authorizeModel(runId: string, taskId: string, model: ModelProposal, binding: string, commandId: string) {
+  const {seq} = model;
+  if (!safeSequence(seq) || !modelIsCurrent(runId,taskId,model)) {
+    throw Error("This model proposal is no longer current. Check the task.");
+  }
+  const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
+  let result: Run;
+  try {
+    result = await request<Run>(`runs/${runId}/model`,JSON.stringify({taskId,seq,binding,commandId}));
+  } catch (error) {
+    await reload().catch(() => state.onConnection(false));
+    if (error instanceof HTTPError && [400,401,403,404,409,413].includes(error.status)) throw error;
+    throw new UnconfirmedModel("The request outcome could not be confirmed. Check the current task. If the model already ran, another attempt may bill you twice.");
+  }
+  const updates = await Promise.allSettled([reload(),refresh()]);
+  if (updates.some(update => update.status==="rejected")) {
+    state.onConnection(false);
+    throw Error("The server accepted the authorization, but the console could not reload. Check the current run before deciding again.");
+  }
+  return result.tasks.find(task => task.id===taskId)?.model?.warning;
 }
 
 async function command(run: Run, action: "decision" | "cancel" | "resolve", data: object) {

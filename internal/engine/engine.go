@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"tuktuk/internal/connector"
 	"tuktuk/internal/effect"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
@@ -28,13 +30,13 @@ var (
 type command struct{ actor, id string }
 
 type Engine struct {
-	root    *os.Root
-	mu      sync.RWMutex
-	runs    map[string]*run
-	starts  map[command]*run
-	now     func() time.Time
-	wake    chan struct{}
-	effects effect.Registry
+	root         *os.Root
+	mu           sync.RWMutex
+	runs         map[string]*run
+	starts       map[command]*run
+	failedStarts map[command]error
+	now          func() time.Time
+	wake         chan struct{}
 }
 
 type creation struct {
@@ -44,6 +46,7 @@ type creation struct {
 	CommandID string         `json:"commandId"`
 	Digest    string         `json:"digest"`
 	Created   time.Time      `json:"created"`
+	Connector jsontext.Value `json:"connector,omitzero"`
 }
 
 type transition struct {
@@ -58,10 +61,11 @@ type transition struct {
 }
 
 type Summary struct {
-	ID      string    `json:"id"`
-	PlanID  string    `json:"planId"`
-	Status  string    `json:"status"`
-	Created time.Time `json:"created"`
+	ID        string           `json:"id"`
+	PlanID    string           `json:"planId"`
+	Status    string           `json:"status"`
+	Created   time.Time        `json:"created"`
+	Connector *connector.Route `json:"connector,omitempty"`
 }
 
 type View struct {
@@ -89,6 +93,10 @@ type run struct {
 	receipts       map[string]receipt
 	cancellations  map[command]struct{}
 	resolutions    map[command]struct{}
+	reviewCommands map[command]struct{}
+	modelCommands  map[command]ModelRequest
+	activeModel    *task
+	startCommandID string
 }
 
 func Open(root *os.Root) (*Engine, error) {
@@ -99,15 +107,11 @@ func open(root *os.Root, now func() time.Time) (*Engine, error) {
 	if err := home.Dir(root, "workflows"); err != nil {
 		return nil, err
 	}
-	effects, err := effect.Load(root)
-	if err != nil {
-		return nil, err
-	}
 	logs, err := store.Load(root)
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{root: root, runs: make(map[string]*run), starts: make(map[command]*run), now: now, wake: make(chan struct{}, 1), effects: effects}
+	e := &Engine{root: root, runs: make(map[string]*run), starts: make(map[command]*run), now: now, wake: make(chan struct{}, 1)}
 	for id, events := range logs {
 		if len(events) == 0 || events[0].Type != "run.created" {
 			return nil, errors.New("missing creation event")
@@ -135,6 +139,9 @@ func open(root *os.Root, now func() time.Time) (*Engine, error) {
 			if r.modern {
 				return nil, errors.New("legacy event after task transition")
 			}
+			if r.Connector != nil {
+				return nil, errors.New("legacy event on connector run")
+			}
 			var t transition
 			if err := json.Unmarshal(event.Payload, &t, json.RejectUnknownMembers(true)); err != nil {
 				return nil, err
@@ -146,6 +153,15 @@ func open(root *os.Root, now func() time.Time) (*Engine, error) {
 		e.runs[id] = r
 		e.starts[key] = r
 	}
+	registry, gates, err := effect.LoadGrants(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range e.runs {
+		if err := e.refreshReviews(r, registry, gates); err != nil {
+			return nil, err
+		}
+	}
 	for _, r := range e.runs {
 		if err := e.settle(r); err != nil {
 			return nil, err
@@ -154,14 +170,14 @@ func open(root *os.Root, now func() time.Time) (*Engine, error) {
 	return e, nil
 }
 
-func digest(planID string, input jsontext.Value) (string, error) {
+func digest(scope string, input jsontext.Value) (string, error) {
 	data := input.Clone()
 	// Normalize whitespace and object order without rounding numbers to float64.
 	if err := data.Format(jsontext.ReorderRawObjects(true)); err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	h.Write([]byte(planID + "\x00"))
+	h.Write([]byte(scope + "\x00"))
 	h.Write(data)
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
@@ -175,13 +191,22 @@ func restore(id string, c creation) (*run, error) {
 	if err != nil {
 		return nil, err
 	}
-	hash, err := digest(p.ID, c.Input)
+	scope := p.ID
+	if c.Connector != nil {
+		scope = string(c.Connector)
+	}
+	hash, err := digest(scope, c.Input)
 	if err != nil || hash != c.Digest || c.Actor == "" || !plan.ValidID(c.CommandID) || c.Created.IsZero() {
 		return nil, errors.New("invalid run snapshot")
 	}
+	route, err := restoreConnector(p, c)
+	if err != nil {
+		return nil, err
+	}
 	t := &task{id: id, Checkpoint: executable(p.Start)}
 	return &run{
-		Summary: Summary{id, p.ID, "running", c.Created}, plan: p, input: in, digest: hash,
+		Summary: Summary{ID: id, PlanID: p.ID, Status: "running", Created: c.Created, Connector: route},
+		plan:    p, input: in, digest: hash, startCommandID: c.CommandID,
 		tasks: []*task{t}, byID: map[string]*task{id: t}, changed: make(chan struct{}),
 	}, nil
 }
@@ -194,48 +219,54 @@ func (e *Engine) start(actor, planID, commandID string, input jsontext.Value) (V
 	if err != nil {
 		return View{}, ErrInvalid
 	}
-	key := command{actor, commandID}
-	e.mu.Lock()
-	if old := e.starts[key]; old != nil {
-		e.mu.Unlock()
-		if old.digest != hash {
-			return View{}, ErrConflict
-		}
-		return e.advance(old)
-	}
-	r, err := e.create(key, planID, hash, input)
+	r, _, err := e.getOrCreate(command{actor, commandID}, planID, hash, input, nil)
 	if err != nil {
-		e.mu.Unlock()
 		return View{}, err
 	}
-	e.runs[r.ID] = r
-	e.starts[key] = r
-	e.mu.Unlock()
 	return e.advance(r)
 }
 
-func (e *Engine) create(key command, planID, hash string, input jsontext.Value) (*run, error) {
+func (e *Engine) getOrCreate(key command, planID, hash string, input, metadata jsontext.Value) (*run, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if old := e.starts[key]; old != nil {
+		if old.digest != hash {
+			return nil, false, ErrConflict
+		}
+		return old, false, nil
+	}
+	if err := e.failedStarts[key]; err != nil {
+		return nil, false, err
+	}
 	raw, err := plan.Load(e.root, planID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot load workflow %q: %v", ErrInvalid, planID, err)
+		return nil, false, fmt.Errorf("%w: cannot load workflow %q: %v", ErrInvalid, planID, err)
 	}
-	c := creation{raw, input, key.actor, key.id, hash, e.now().UTC()}
+	c := creation{raw, input, key.actor, key.id, hash, e.now().UTC(), metadata}
 	r, err := restore(home.Token(16), c)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	event, err := store.Append(e.root, r.ID, nil, "run.created", c)
 	if err != nil {
-		return nil, err
+		// An append error may leave a complete creation record. Reopen must
+		// recover it before this command can claim another run ID.
+		if e.failedStarts == nil {
+			e.failedStarts = make(map[command]error)
+		}
+		e.failedStarts[key] = err
+		return nil, false, err
 	}
 	r.events = []store.Event{event}
-	return r, nil
+	e.runs[r.ID], e.starts[key] = r, r
+	return r, true, nil
 }
 
 func (r *run) apply(event store.Event, t transition) error {
 	root := r.tasks[0]
 	s := r.plan.Steps[root.StepID]
-	if t.StepID != root.StepID || (r.Status != "running" && r.Status != "pending") || (r.legacyRejected && event.Type != "run.rejected") {
+	if t.StepID != root.StepID || (r.Status != "running" && r.Status != "pending") || (r.legacyRejected && event.Type != "run.rejected") ||
+		strings.HasPrefix(t.Actor, connectorActorPrefix) {
 		return ErrConflict
 	}
 	switch event.Type {
@@ -293,8 +324,8 @@ func (r *run) apply(event store.Event, t transition) error {
 
 func (e *Engine) lookup(id string) *run { e.mu.RLock(); defer e.mu.RUnlock(); return e.runs[id] }
 
-// Events are immutable. Capture the committed prefix and its wake-up channel
-// under the same lock, so even a slow reader can resume without a missed event.
+// Capture the committed prefix and its wake-up channel under the same lock,
+// so even a slow reader can resume without a missed event.
 func (e *Engine) Snapshot(id string, after int) (View, <-chan struct{}, error) {
 	r := e.lookup(id)
 	if r == nil {
@@ -309,7 +340,10 @@ func (e *Engine) Snapshot(id string, after int) (View, <-chan struct{}, error) {
 }
 
 func (r *run) view(after int) View {
-	v := View{Summary: r.Summary, Tasks: make([]Task, 0, len(r.tasks)), Events: r.events[after:len(r.events):len(r.events)]}
+	v := View{Summary: r.summary(), Tasks: make([]Task, 0, len(r.tasks)), Events: slices.Clone(r.events[after:])}
+	for i := range v.Events {
+		v.Events[i].Payload = v.Events[i].Payload.Clone()
+	}
 	for _, t := range r.tasks {
 		public := Task{ID: t.id, Checkpoint: t.Checkpoint, Children: slices.Clone(t.children), Join: t.join, WinnerID: t.winner}
 		if t.parent != nil {
@@ -321,6 +355,20 @@ func (r *run) view(after int) View {
 		}
 		if t.approval != 0 && !r.blocked(t) {
 			public.Approval = &Approval{t.StepID, t.approval, s.Prompt}
+		}
+		if t.Phase == "review" && !r.blocked(t) {
+			review := t.review.Review
+			public.Review = &review
+		}
+		if t.Phase == "model" && !r.blocked(t) {
+			public.Model = &ModelPreview{
+				Account: s.Account, Model: s.Model, Prompt: s.Prompt, Seq: t.model.seq,
+				Binding: t.model.lockedBinding, Warning: t.model.warning,
+			}
+		}
+		if t.output != nil {
+			text := *t.output
+			public.Output = &text
 		}
 		if t.effect != nil {
 			intent := *t.effect
@@ -339,7 +387,7 @@ func (e *Engine) List() []Summary {
 	out := make([]Summary, 0, len(e.runs))
 	for _, r := range e.runs {
 		r.mu.Lock()
-		out = append(out, r.Summary)
+		out = append(out, r.summary())
 		r.mu.Unlock()
 	}
 	slices.SortFunc(out, func(a, b Summary) int { return cmp.Or(b.Created.Compare(a.Created), cmp.Compare(a.ID, b.ID)) })

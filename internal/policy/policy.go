@@ -12,7 +12,7 @@ type Decision struct{ Allowed bool }
 func Check(actor, operation, resource string) Decision {
 	if actor == Operator && resource != "" {
 		switch operation {
-		case "run:start", "approval:decide", "signal:deliver", "task:cancel", "effect:dispatch", "effect:resolve":
+		case "run:start", "approval:decide", "signal:deliver", "task:cancel", "effect:dispatch", "effect:resolve", "effect:review", "effect:edit", "model:infer":
 			return Decision{Allowed: true}
 		}
 	}

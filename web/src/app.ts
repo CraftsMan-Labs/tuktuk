@@ -1,4 +1,4 @@
-import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, subscribeUI, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution } from "./state.js";
+import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount } from "./state.js";
 
 const get = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
@@ -20,13 +20,18 @@ const taskHeading = (id: string) => `task-heading-${id}`;
 type EffectTask = Task & Required<Pick<Task,"effect"|"intentSeq">>;
 const hasEffect = (task: Task): task is EffectTask => task.effect !== undefined && task.intentSeq !== undefined;
 const effectHeading = (id: string) => `effect-heading-${id}`;
+const reviewHeading = (id: string) => `action-review-${id}`;
+const modelHeading = (id: string) => `model-heading-${id}`;
 const resolutionKey = (task: EffectTask, resolution: Resolution) => `resolve-${task.id}-${task.intentSeq}-${resolution}`;
 const resolutionChoices: Record<Resolution, string> = {applied:"applied",notApplied:"not applied"};
 
 function runBadge(run: Summary, current?: Run) {
   if (run.status==="pending" && current?.id===run.id) {
     if (current.tasks.some(task => task.phase==="reconcile")) return badge("pending","Awaiting effect resolution");
+    if (current.tasks.some(pendingReview)) return badge("pending","Awaiting effect review");
+    if (current.tasks.some(task => task.phase==="model")) return badge("pending","Awaiting model authorization");
     if (current.tasks.some(task => task.approval)) return badge("pending","Awaiting approval");
+    if (current.tasks.some(task => task.phase==="infer")) return badge("running","Model request in progress");
   }
   return badge(run.status);
 }
@@ -39,6 +44,9 @@ function taskBadge(task: Task) {
         case "join": return el("span","Waiting for join","status waiting");
         case "effect": return el("span","Awaiting effect confirmation","status waiting");
         case "reconcile": return badge("pending","Awaiting effect resolution");
+        case "review": return badge("pending","Awaiting effect review");
+        case "model": return badge("pending",task.model?.binding ? "Model outcome uncertain" : "Awaiting model authorization");
+        case "infer": return el("span","Model request in progress","status waiting");
         default: return badge("pending","Awaiting approval");
       }
     case "sleeping": return el("span","Waiting for signal","status waiting");
@@ -57,6 +65,8 @@ function dateTime(iso: string) {
   return time;
 }
 
+const adapterNames = {salesforce:"Salesforce",github:"GitHub",generic:"API"};
+
 class RunList extends HTMLElement {
   render() {
     const {runs, current} = state;
@@ -72,7 +82,8 @@ class RunList extends HTMLElement {
     list.append(heading);
     if (!runs.length) list.append(el("p","No runs yet."));
     for (const run of runs) {
-      compact.add(new Option(`${short(run)} · ${run.planId}`,run.id,false,run.id===current?.id));
+      const source = run.connector ? ` · ${run.connector.source}` : "";
+      compact.add(new Option(`${short(run)} · ${run.planId}${source}`,run.id,false,run.id===current?.id));
       const button = el("button");
       button.dataset.focusKey = run.id;
       button.setAttribute("aria-current", String(run.id===current?.id));
@@ -82,6 +93,7 @@ class RunList extends HTMLElement {
       const sub = el("span");
       sub.append(el("code",short(run)),runBadge(run,current));
       button.append(title,sub);
+      if (run.connector) button.append(el("span",`${adapterNames[run.connector.adapter]} / ${run.connector.source}`,"run-source"));
       list.append(button);
     }
     compact.disabled = !runs.length;
@@ -120,37 +132,194 @@ class ApprovalCard extends HTMLElement {
   }
 }
 
+function evidenceField(list: HTMLDListElement, label: string, value: HTMLElement, wide = false) {
+  const row = el("div","",wide ? "effect-evidence-wide" : "");
+  const term = el("dd");
+  term.append(value);
+  row.append(el("dt",label),term);
+  list.append(row);
+}
+
+function reviewEvidence(review: Review) {
+  const evidence = el("dl","","effect-evidence");
+  evidenceField(evidence,"Action",el("code",review.action));
+  evidenceField(evidence,"Policy version",el("code",review.policyVersion));
+  evidenceField(evidence,"Delivery strategy",el("code",review.target.strategy));
+  if (review.target.strategy==="idempotent") {
+    evidenceField(evidence,"Deduplication window",el("code",`${review.target.ttlSeconds}s`));
+  }
+  evidenceField(evidence,"Destination",el("code",review.target.url),true);
+  evidenceField(evidence,"Request SHA-256",el("code",review.digest),true);
+  evidenceField(evidence,"Policy SHA-256",el("code",review.policyDigest),true);
+  return evidence;
+}
+
+const submittingReviews = new Set<string>();
+interface ReviewCard {
+  panel: HTMLElement;
+  review: Review;
+  update(): void;
+  form?: HTMLFormElement;
+}
+function actionReviewCard(runId: string, taskId: string, review: Review, revisionNotice: string): ReviewCard {
+  const seq = safeSequence(review.approvalSeq) ? review.approvalSeq : undefined;
+  const key = `${runId}/${taskId}/${seq}`;
+  const panel = el("section","","action-review");
+  const heading = el("h4","Review effect before dispatch");
+  heading.id = reviewHeading(taskId);
+  const focus = <T extends HTMLElement>(node: T, part: string) => {
+    node.dataset.focusKey = `${heading.id}-${seq}-${part}`;
+    node.dataset.taskId = taskId;
+    return node;
+  };
+  focus(heading,"heading").tabIndex = -1;
+  panel.setAttribute("aria-labelledby",heading.id);
+  const step = el("p",seq===undefined ? "Review sequence unavailable" : `Review #${seq}`,"review-reference");
+  const bodyTitle = el("h5","Exact request body");
+  bodyTitle.id = `${heading.id}-body`;
+  const body = focus(el("pre",review.body,"review-body"),"body");
+  body.tabIndex = 0;
+  body.setAttribute("aria-labelledby",bodyTitle.id);
+  panel.append(heading,step,reviewEvidence(review),bodyTitle,body,el("p",
+    "Approve to authorize this exact request for the destination above. Reject to stop the task.","review-guidance"));
+  if (revisionNotice) panel.append(el("p",revisionNotice,"review-draft-replaced"));
+
+  const actions = el("footer");
+  const approve = focus(el("button","Approve exact request","primary"),"approve");
+  const reject = focus(el("button","Reject request","danger"),"reject");
+  approve.type = reject.type = "button";
+  actions.append(reject,approve);
+  panel.append(actions);
+
+  const status = el("p","","review-status");
+  status.setAttribute("role","status");
+  const error = el("p");
+  error.setAttribute("role","alert");
+  const reload = focus(el("button","Reload review"),"reload");
+  reload.type = "button";
+
+  const form = review.allowEdit ? el("form","","review-editor") : undefined;
+  const draft = form ? focus(el("textarea"),"draft") : undefined;
+  const edit = form ? focus(el("button","Edit request body"),"edit") : undefined;
+  const save = form ? focus(el("button","Submit edit for review","primary"),"submit-edit") : undefined;
+  const discard = form ? focus(el("button","Discard draft"),"discard") : undefined;
+  const submissions = [approve,reject];
+  if (form && draft && edit && save && discard) {
+    form.hidden = true;
+    const label = el("label","Replacement JSON");
+    const hint = el("p","The action policy runs again on this object. Submitting an edit does not approve it.","review-guidance");
+    hint.id = `${heading.id}-edit-hint`;
+    draft.rows = 7;
+    draft.spellcheck = false;
+    draft.autocapitalize = "off";
+    draft.setAttribute("aria-describedby",hint.id);
+    label.append(draft);
+    edit.type = discard.type = "button";
+    save.type = "submit";
+    const footer = el("footer");
+    footer.append(discard,save);
+    form.append(label,hint,footer);
+    actions.prepend(edit);
+    panel.append(form);
+    submissions.push(save);
+    edit.onclick = () => {
+      if (submittingReviews.has(key)) return;
+      error.textContent = "";
+      draft.value = review.body;
+      actions.hidden = true;
+      form.hidden = false;
+      draft.focus();
+    };
+    discard.onclick = () => {
+      if (submittingReviews.has(key)) return;
+      error.textContent = "";
+      draft.value = "";
+      form.hidden = true;
+      actions.hidden = false;
+      edit.focus();
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!form.hidden) void submit("edit");
+    };
+  }
+  panel.append(status,error,reload);
+
+  function update() {
+    const busy = submittingReviews.has(key);
+    const blocked = busy || seq===undefined || state.runRead!=="ready";
+    for (const button of submissions) button.setAttribute("aria-disabled",String(blocked));
+    edit?.setAttribute("aria-disabled",String(busy));
+    discard?.setAttribute("aria-disabled",String(busy));
+    if (draft) draft.readOnly = busy;
+    reload.hidden = state.runRead!=="unavailable";
+    reload.disabled = busy;
+    const message = seq===undefined ? "This sequence cannot be represented exactly. Submissions are disabled."
+      : busy ? "Submitting review…"
+      : state.runRead==="loading" ? "Checking the current review…"
+      : state.runRead==="unavailable" ? "The current review could not be loaded. Reload before submitting." : "";
+    if (status.textContent!==message) status.textContent = message;
+  }
+  async function submit(decision: ReviewDecision) {
+    if (seq===undefined || state.runRead!=="ready" || submittingReviews.has(key)) return;
+    submittingReviews.add(key);
+    error.textContent = "";
+    update();
+    try {
+      await reviewEffect(runId,taskId,review,decision,draft?.value ?? "");
+    } catch (err) {
+      error.textContent = err instanceof Error ? err.message : "Could not submit the review.";
+    } finally {
+      submittingReviews.delete(key);
+      get<RunDetail>("run-detail").updateReviewControls();
+    }
+  }
+  approve.onclick = () => submit("approve");
+  reject.onclick = () => submit("reject");
+  reload.onclick = () => {
+    heading.focus();
+    return select(runId).catch(notice);
+  };
+  return {panel,review,update,form};
+}
+
+function historicalReview(review: Review) {
+  const details = el("details","","review-history");
+  details.append(el("summary","Inspect exact proposal"));
+  details.ontoggle = () => {
+    if (!details.open || details.childElementCount > 1) return;
+    const body = el("pre",review.body,"review-body");
+    body.tabIndex = 0;
+    body.ariaLabel = "Exact request body";
+    details.append(reviewEvidence(review),body);
+  };
+  return details;
+}
+
 function effectCard(run: Run, task: EffectTask) {
   const {effect,intentSeq} = task;
-  const needsReview = task.phase==="reconcile";
-  const panel = el("section","",needsReview ? "task-effect effect-review" : "task-effect");
-  const heading = el("h4",needsReview ? "Effect outcome uncertain" : "Effect intent recorded");
+  const needsResolution = task.phase==="reconcile";
+  const panel = el("section","",needsResolution ? "task-effect effect-reconciliation" : "task-effect");
+  const heading = el("h4",needsResolution ? "Effect outcome uncertain" : "Effect intent recorded");
   heading.id = effectHeading(task.id);
   heading.tabIndex = -1;
   heading.dataset.focusKey = heading.id;
   heading.dataset.taskId = task.id;
   panel.setAttribute("aria-labelledby",heading.id);
-  panel.append(heading,el("p", needsReview
+  panel.append(heading,el("p", needsResolution
     ? "TukTuk could not confirm the receiver’s outcome. Check the receiver using the evidence below before recording a resolution."
     : "TukTuk has recorded the intent and is waiting for confirmation from the receiver."));
   const evidence = el("dl","","effect-evidence");
-  function field(label: string, value: HTMLElement, wide = false) {
-    const row = el("div","",wide ? "effect-evidence-wide" : "");
-    const term = el("dd");
-    term.append(value);
-    row.append(el("dt",label),term);
-    evidence.append(row);
-  }
-  field("Action",el("code",effect.action));
-  field("Strategy",el("code",effect.target.strategy));
-  field("Journal intent",el("code",`#${intentSeq}`));
-  if (effect.target.strategy==="idempotent") field("Deduplication window",el("code",`${effect.target.ttlSeconds}s`));
-  field("Intent recorded",dateTime(effect.createdAt),true);
-  field("Receiver",el("code",effect.target.url),true);
-  field("Effect key",el("code",effect.key),true);
-  field("Body SHA-256",el("code",effect.digest),true);
+  evidenceField(evidence,"Action",el("code",effect.action));
+  evidenceField(evidence,"Strategy",el("code",effect.target.strategy));
+  evidenceField(evidence,"Journal intent",el("code",`#${intentSeq}`));
+  if (effect.target.strategy==="idempotent") evidenceField(evidence,"Deduplication window",el("code",`${effect.target.ttlSeconds}s`));
+  evidenceField(evidence,"Intent recorded",dateTime(effect.createdAt),true);
+  evidenceField(evidence,"Receiver",el("code",effect.target.url),true);
+  evidenceField(evidence,"Effect key",el("code",effect.key),true);
+  evidenceField(evidence,"Body SHA-256",el("code",effect.digest),true);
   panel.append(evidence);
-  if (needsReview) {
+  if (needsResolution) {
     const footer = el("footer");
     for (const resolution of ["notApplied","applied"] as const) {
       const button = el("button",`Mark ${resolutionChoices[resolution]}`);
@@ -165,10 +334,171 @@ function effectCard(run: Run, task: EffectTask) {
   return panel;
 }
 
+const modelModes = {
+  local: {provider:"Local inference", billing:"Local endpoint, no OpenAI billing"},
+  api: {provider:"OpenAI API key", billing:"Separately billed OpenAI API usage"},
+  chatgpt: {provider:"Sign in with ChatGPT", billing:"ChatGPT plan usage"},
+} satisfies Record<ModelAccount["mode"],{provider: string; billing: string}>;
+const modelStatuses: Record<ModelAccount["status"],string> = {
+  ready:"Ready", unavailable:"Unavailable", disabled:"Disabled by profile", "no-models":"No allowed models available",
+  "sign-in-required":"ChatGPT sign-in required", "consent-required":"ChatGPT plan consent required",
+};
+const catalog = {
+  accounts: undefined as ModelAccount[] | undefined,
+  busy: false,
+  message: "Catalog not loaded. Refresh to contact configured providers.",
+  error: "",
+};
+interface ModelAttempt {
+  seq: number;
+  binding: string;
+  commandId: string;
+  busy: boolean;
+}
+interface ModelCard {
+  panel: HTMLElement;
+  update(): void;
+}
+const modelAttempts = new Map<string,ModelAttempt>();
+const modelKey = (runId: string, taskId: string) => `${runId}:${taskId}`;
+
+function modelText(text: string, label: string) {
+  const pre = el("pre",text,"model-text");
+  pre.tabIndex = 0;
+  pre.ariaLabel = label;
+  return pre;
+}
+
+const hiddenPromptChar = /(?![ \n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}]/u;
+const jsonPromptChar = new RegExp(`${/["\\\n\t]/.source}|${hiddenPromptChar.source}`,"gu");
+
+function modelPrompt(text: string) {
+  if (!hiddenPromptChar.test(text)) return modelText(text,"Exact model prompt");
+  const json = `"${text.replace(jsonPromptChar,char => {
+    switch (char) {
+      case '"': return '\\"';
+      case "\\": return "\\\\";
+      case "\n": return "\\n";
+      case "\t": return "\\t";
+    }
+    let escaped = "";
+    for (let i = 0; i < char.length; i++) escaped += `\\u${char.charCodeAt(i).toString(16).padStart(4,"0")}`;
+    return escaped;
+  })}"`;
+  const view = el("div");
+  view.append(
+    el("p","Shown as a JSON string so hidden characters are visible as Unicode escapes. TukTuk sends the original text, not this representation.","model-prompt-note"),
+    modelText(json,"Exact model prompt as a JSON string"),
+  );
+  return view;
+}
+
+function appendModelName(container: HTMLElement, account: ModelAccount, name: string) {
+  const label = account.labels && Object.hasOwn(account.labels,name) ? account.labels[name] : undefined;
+  if (label && label!==name) container.append(el("span",label));
+  container.append(el("code",name));
+}
+
+function modelEvidence(account: ModelAccount, name?: string) {
+  const {provider,billing} = modelModes[account.mode];
+  const list = el("dl","","model-evidence");
+  if (name!==undefined) {
+    evidenceField(list,"Account",el("code",account.account));
+    const model = el("span","","model-name");
+    appendModelName(model,account,name);
+    evidenceField(list,"Model",model);
+  }
+  evidenceField(list,"Provider",el("strong",provider));
+  evidenceField(list,"Billing",el("span",billing));
+  evidenceField(list,"Identity",el("code",account.identity || "Not verified"));
+  evidenceField(list,"Destination",el("code",`${account.url.replace(/\/+$/,"")}/responses`),true);
+  return list;
+}
+
+function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
+  const panel = el("section","","task-model");
+  const heading = el("h4",model.binding ? "Model outcome uncertain" : "Model request");
+  heading.id = modelHeading(task.id);
+  heading.tabIndex = -1;
+  heading.dataset.focusKey = heading.id;
+  heading.dataset.taskId = task.id;
+  panel.setAttribute("aria-labelledby",heading.id);
+  const pinned = el("p","","model-reference");
+  pinned.append(el("code",model.account)," / ",el("code",model.model));
+  const warning = el("p",model.warning || (model.binding ? "The previous request may have run. Retrying may bill you twice." : ""),"model-warning");
+  warning.hidden = !warning.textContent;
+  const preview = el("div","","model-preview");
+  const status = el("p","","model-guidance");
+  status.setAttribute("role","status");
+  const actions = el("footer");
+  const reload = el("button","Refresh task");
+  const load = el("button","Load model catalog","model-catalog-load");
+  const review = el("button","Review request","primary model-review");
+  for (const button of [reload,load,review]) {
+    button.type = "button";
+    button.dataset.taskId = task.id;
+  }
+  reload.dataset.focusKey = `${heading.id}-reload`;
+  reload.onclick = () => { void select(run.id).catch(notice); };
+  load.dataset.focusKey = `${heading.id}-catalog`;
+  load.onclick = () => { void refreshModelCatalog(); };
+  review.dataset.focusKey = `${heading.id}-review`;
+  review.setAttribute("aria-haspopup","dialog");
+  review.setAttribute("aria-controls","model-confirm");
+  const key = modelKey(run.id,task.id);
+  let visibleAccount: ModelAccount | undefined;
+  let approvedAccount: ModelAccount | undefined;
+  review.onclick = () => {
+    if (approvedAccount && !review.disabled) confirmModel(run,task,model,approvedAccount);
+  };
+  actions.append(reload,load,review);
+  panel.append(heading,pinned,warning,el("h5","Exact prompt"),modelPrompt(model.prompt),preview,status,actions);
+
+  return {panel,update() {
+    const attempt = modelAttempts.get(key);
+    const unconfirmed = attempt?.seq===model.seq && !attempt.busy ? attempt : undefined;
+    const binding = model.binding ?? unconfirmed?.binding;
+    const account = catalog.accounts?.find(account => account.account===model.account);
+    if (account!==visibleAccount) {
+      visibleAccount = account;
+      preview.replaceChildren(...(account ? [modelEvidence(account,model.model)] : []));
+    }
+    approvedAccount = undefined;
+    let guidance: string;
+    if (attempt?.busy) guidance = "Authorization submitted. Waiting for the server.";
+    else if (!safeSequence(model.seq)) guidance = "This proposal sequence cannot be represented exactly.";
+    else if (!modelIsCurrent(run.id,task.id,model)) guidance = "Check the current task before authorizing this request.";
+    else if (catalog.busy) guidance = "Waiting for the model catalog.";
+    else if (!catalog.accounts) guidance = catalog.error || "Load the catalog to verify the account, model, destination and billing.";
+    else if (!account) guidance = "The configured account was not found. No other account will be used.";
+    else if (account.status==="sign-in-required" || account.status==="consent-required") {
+      guidance = `${modelStatuses[account.status]}. Open Model accounts to sign in with ChatGPT, then refresh the catalog.`;
+    }
+    else if (account.status!=="ready") guidance = `${modelStatuses[account.status]}. Check Model accounts, then refresh the catalog.`;
+    else if (!account.models.includes(model.model)) guidance = "This model is not in the account’s allowed catalog.";
+    else if (binding && binding!==account.binding) guidance = "The original account access changed. Restore it before retrying; a different identity cannot be used.";
+    else {
+      approvedAccount = account;
+      guidance = unconfirmed
+        ? "The prior submission was not confirmed. Check the task first. If the model already ran, another attempt may bill you twice."
+        : "Review the exact request before authorizing one model call.";
+    }
+    reload.hidden = state.runRead!=="unavailable";
+    load.textContent = catalog.accounts || catalog.error ? "Refresh model catalog" : "Load model catalog";
+    load.setAttribute("aria-disabled",String(catalog.busy));
+    review.textContent = model.binding || unconfirmed ? "Review retry" : "Review request";
+    review.disabled = !approvedAccount;
+    status.textContent = guidance;
+  }};
+}
+
 function describe(run: Run, entry: Entry): [title: string, detail: string | string[], prompt?: string] {
   const {type,payload:p} = entry;
   switch (type) {
-    case "run.created": return ["Run started", `Submitted by ${p.actor}`];
+    case "run.created":
+      return p.connector
+        ? ["Webhook accepted", [`${adapterNames[p.connector.adapter]} / ${p.connector.source} · ${p.connector.event}`, `Delivery: ${p.commandId}`]]
+        : ["Run started", `Submitted by ${p.actor}`];
     case "step.completed": return ["Branch evaluated", `${p.stepId} → ${p.next}`];
     case "approval.requested": return ["Approval requested", p.stepId, p.prompt];
     case "approval.decided": return [p.decision==="approve"?"Approved":"Rejected",`Decision by ${p.actor}`];
@@ -214,7 +544,11 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           return ["Parallel join resolved",detail];
         }
         case "signal.received": {
-          const {name,key,version,digest,actor,commandId,receivedAt} = p.signal;
+          const {name,key,version,digest,actor,commandId,receivedAt,event,parentId} = p.signal;
+          if (event) return ["Callback received", [
+            `${event} · ${actor}`, `Delivery: ${commandId} · Parent: ${parentId}`,
+            `Signal: ${name} · Key: ${key} · v${version}`, `Received at ${receivedAt}`, `Value digest: ${digest}`,
+          ]];
           return ["Signal received", [
             `Signal: ${name}`, `Key: ${key}`, `Received at ${receivedAt} from ${actor}`,
             `Value digest: ${digest}`, `Command: ${commandId} · v${version}`,
@@ -230,11 +564,28 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           return ["Signal consumed", `Receipt #${p.receiptSeq} · ${p.from.stepId} → ${p.to.stepId}`];
         case "signal.timeout":
           return ["Signal timed out", [`Expired at ${p.expiredAt}`, `${p.from.stepId} → ${p.to.stepId}`]];
-        case "effect.intent":
-          return ["Effect intent recorded",[
+        case "review.requested":
+          return ["Effect review requested", `${p.review.action} · Policy ${p.review.policyVersion}`];
+        case "review.invalidated":
+          return ["Effect review refreshed", `${p.review.action} · The previous review is no longer valid.`];
+        case "review.edited":
+          return ["Effect proposal edited", `${p.review.action} · Edited by ${p.actor} · Fresh approval required`];
+        case "review.decided": {
+          const seq = p.review.approvalSeq;
+          const decision = p.decision==="approve" ? "approved" : "rejected";
+          const detail = [`${p.review.action} · ${decision} by ${p.actor}`];
+          if (safeSequence(seq)) detail.push(`Proposal #${seq}`);
+          if (cleanup) detail.push(cleanup);
+          return [`Effect ${decision}`,detail];
+        }
+        case "effect.intent": {
+          const detail = [
             `${p.effect.action} · ${p.effect.target.strategy} · Intent #${entry.seq}`,
             `Receiver: ${p.effect.target.url} · Recorded at ${p.effect.createdAt}`,
-          ]];
+          ];
+          if (p.approvalSeq!==undefined && safeSequence(p.approvalSeq)) detail.push(`Authorized by effect review #${p.approvalSeq}`);
+          return ["Effect intent recorded",detail];
+        }
         case "effect.accepted": {
           const detail = [`${p.effect.action} · Intent #${p.intentSeq}`];
           if (p.from.stepId!==p.to.stepId) detail.push(`${p.from.stepId} → ${p.to.stepId}`);
@@ -255,6 +606,16 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           if (cleanup) detail.push(cleanup);
           return [`Effect marked ${resolutionChoices[p.resolution]}`,detail];
         }
+        case "model.requested":
+          return ["Model authorization requested",p.from.stepId,p.prompt];
+        case "model.intent":
+          return ["Model intent recorded",`Authorized by ${p.actor} · Proposal #${p.model.seq}`];
+        case "model.completed":
+          return ["Model output recorded",`Intent #${p.intentSeq} · ${p.from.stepId} → ${p.to.stepId}`];
+        case "model.paused":
+          return ["Model request paused",p.error];
+        case "model.uncertain":
+          return ["Model outcome uncertain",[`Intent #${p.intentSeq}`,p.error]];
       }
   }
 }
@@ -271,10 +632,13 @@ function eventTone(entry: Entry) {
       if (p.kind==="signal.timeout") return "pending";
       if (p.kind==="signal.received") return "waiting";
       if (p.kind==="approval.decided" && p.decision==="reject") return "rejected";
+      if (p.kind==="review.decided" && p.decision==="reject") return "rejected";
       if (p.kind==="failed") return "failed";
       if (p.kind==="effect.resolved") return p.resolution==="applied" ? "completed" : "failed";
       if (p.kind==="effect.accepted") return "completed";
-      if (p.to.state==="waiting") return p.to.phase==="approval" || p.to.phase==="reconcile" ? "pending" : "waiting";
+      if (p.kind==="model.completed") return "completed";
+      if (p.kind==="model.requested" || p.kind==="model.paused" || p.kind==="model.uncertain") return "pending";
+      if (p.to.state==="waiting") return p.to.phase==="approval" || p.to.phase==="review" || p.to.phase==="reconcile" ? "pending" : "waiting";
       return p.to.state==="pending" ? "" : p.to.state;
     }
     default: return "";
@@ -289,7 +653,7 @@ function sectionHeading(title: string, note: string, id: string) {
   return heading;
 }
 
-function taskTree(run: Run, reviews: Map<number,Task>) {
+function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: ReadonlyMap<string,ModelCard>) {
   const tasks = new Map(run.tasks.map(task => [task.id,task]));
   const owned = new Map<string,Task[]>();
   for (const task of run.tasks) {
@@ -298,8 +662,6 @@ function taskTree(run: Run, reviews: Map<number,Task>) {
       if (children) children.push(task);
       else owned.set(task.parentId,[task]);
     }
-    if (task.approval) reviews.set(task.approval.approvalSeq,task);
-    if (hasEffect(task) && task.phase==="reconcile") reviews.set(task.intentSeq,task);
   }
   function renderTask(task: Task, depth: number): HTMLLIElement {
     const item = el("li","","task-node");
@@ -347,7 +709,19 @@ function taskTree(run: Run, reviews: Map<number,Task>) {
       approval.render(run,task,task.approval);
       card.append(approval);
     }
+    const review = cards.get(task.id);
+    if (review) card.append(review.panel);
     if (hasEffect(task)) card.append(effectCard(run,task));
+    const model = models.get(task.id);
+    if (model) card.append(model.panel);
+    if (task.output!==undefined) {
+      const output = el("section","","model-output");
+      const label = el("h4","Model output");
+      label.id = `model-output-${task.id}`;
+      output.setAttribute("aria-labelledby",label.id);
+      output.append(label,task.output==="" ? el("p","The model returned no text.") : modelText(task.output,"Recorded model output"));
+      card.append(output);
+    }
     if (!terminal(task)) {
       const actions = el("div","","task-actions");
       const cancel = el("button","Cancel task","task-cancel danger");
@@ -376,24 +750,83 @@ function taskTree(run: Run, reviews: Map<number,Task>) {
 
 class RunDetail extends HTMLElement {
   #runId?: string;
+  #cards = new Map<string,ReviewCard>();
+  #models = new Map<string,ModelCard>();
+
+  updateReviewControls() {
+    for (const card of this.#cards.values()) card.update();
+  }
+
+  updateModelControls() {
+    for (const card of this.#models.values()) card.update();
+  }
 
   render(run?: Run) {
     if (!run) {
       this.#runId = undefined;
+      this.#cards.clear();
+      this.#models.clear();
       this.replaceChildren(el("small","WORKFLOWS"),el("h1","No runs yet"),el("p","Choose New run to submit a workflow and inspect its decisions here."));
       return;
     }
     const focused = document.activeElement;
     const focus = this.#runId===run.id && focused instanceof HTMLElement && this.contains(focused) ? focused.dataset : undefined;
+    const editorSelection = focus && focused instanceof HTMLTextAreaElement
+      ? {start:focused.selectionStart,end:focused.selectionEnd,direction:focused.selectionDirection,scroll:focused.scrollTop} : undefined;
+    if (this.#runId!==run.id) this.#cards.clear();
     this.#runId = run.id;
     const head = el("div","","heading");
     head.append(el("h1",run.planId),runBadge(run,run));
+    if (run.connector) {
+      const {adapter,source,event} = run.connector;
+      const line = el("div","","trigger");
+      line.append(el("strong",adapterNames[adapter]),el("code",source),el("code",event));
+      head.append(line);
+    }
 
-    const reviews = new Map<number,Task>();
+    const cards = new Map<string,ReviewCard>();
+    const models = new Map<string,ModelCard>();
+    const open = new Map<number,{taskId: string; heading: string; label: string}>();
+    for (const task of run.tasks) {
+      const taskId = task.id;
+      const key = modelKey(run.id,taskId);
+      const attempt = modelAttempts.get(key);
+      if (attempt && !attempt.busy && attempt.seq!==task.model?.seq) modelAttempts.delete(key);
+      if (task.state==="waiting" && task.phase==="model" && task.model) {
+        const card = modelCard(run,task,task.model);
+        card.update();
+        models.set(taskId,card);
+        if (safeSequence(task.model.seq)) {
+          open.set(task.model.seq,{taskId,heading:modelHeading(taskId),label:"Open model request"});
+        }
+      }
+      const review = pendingReview(task);
+      if (review) {
+        const previous = this.#cards.get(taskId);
+        const revisionNotice = previous?.form?.hidden===false
+          ? "The proposal changed. Your previous editor was closed; inspect this request before submitting again."
+          : previous ? "The proposal changed. Inspect this request again before deciding." : "";
+        const card = previous && sameReview(previous.review,review)
+          ? previous : actionReviewCard(run.id,taskId,review,revisionNotice);
+        card.update();
+        cards.set(taskId,card);
+        if (safeSequence(review.approvalSeq)) {
+          open.set(review.approvalSeq,{taskId,heading:reviewHeading(taskId),label:"Open effect review"});
+        }
+      }
+      if (task.approval) {
+        open.set(task.approval.approvalSeq,{taskId,heading:taskHeading(taskId),label:"Open task approval"});
+      }
+      if (hasEffect(task) && task.phase==="reconcile") {
+        open.set(task.intentSeq,{taskId,heading:effectHeading(taskId),label:"Review effect outcome"});
+      }
+    }
+    this.#cards = cards;
+    this.#models = models;
     const execution = el("section","","execution");
     execution.setAttribute("aria-labelledby","task-hierarchy");
     const settled = run.tasks.reduce((count,task) => count+Number(terminal(task)),0);
-    execution.append(sectionHeading("Task hierarchy",`${settled} / ${run.tasks.length} settled`,"task-hierarchy"),taskTree(run,reviews));
+    execution.append(sectionHeading("Task hierarchy",`${settled} / ${run.tasks.length} settled`,"task-hierarchy"),taskTree(run,cards,models));
 
     const timeline = el("ol","","timeline");
     timeline.setAttribute("role","list");
@@ -407,24 +840,34 @@ class RunDetail extends HTMLElement {
       summary.append(el("b",title),el("span",taskName(run,taskId),"event-task"));
       row.append(seq,summary);
       for (const line of typeof detail==="string" ? [detail] : detail) row.append(el("p",line));
-      const intentSeq = entry.type==="task.transition" && entry.payload.kind==="effect.uncertain" ? entry.payload.intentSeq : undefined;
-      const uncertain = intentSeq !== undefined;
-      const approval = entry.type==="approval.requested" ||
-        (entry.type==="task.transition" && entry.payload.kind==="approval.requested");
-      const active = uncertain ? reviews.get(intentSeq) : approval ? reviews.get(entry.seq) : undefined;
+      const transition = entry.type==="task.transition" ? entry.payload : undefined;
+      const proposal = transition?.kind==="review.requested" || transition?.kind==="review.edited" || transition?.kind==="review.invalidated"
+        ? transition.review : undefined;
+      const modelEvent = transition?.kind==="model.requested" || transition?.kind==="model.paused" || transition?.kind==="model.uncertain";
+      const linkSeq = transition?.kind==="effect.uncertain" ? transition.intentSeq
+        : modelEvent || proposal || entry.type==="approval.requested" || transition?.kind==="approval.requested" ? entry.seq : undefined;
+      const active = linkSeq===undefined ? undefined : open.get(linkSeq);
       if (active) {
-        const link = el("a",uncertain ? "Review effect outcome" : "Open task approval","event-link");
-        const heading = uncertain ? effectHeading(active.id) : taskHeading(active.id);
-        link.href = `#${heading}`;
+        const link = el("a",active.label,"event-link");
+        link.href = `#${active.heading}`;
         link.dataset.focusKey = `review-link-${entry.seq}`;
-        link.dataset.taskId = active.id;
+        link.dataset.taskId = active.taskId;
         link.onclick = event => {
           event.preventDefault();
-          document.getElementById(heading)?.focus();
+          document.getElementById(active.heading)?.focus();
         };
         row.append(link);
+      } else if (proposal) {
+        row.append(historicalReview(proposal));
+      } else if (transition?.kind==="model.completed") {
+        const result = el("details","","model-output-history");
+        result.append(el("summary","View recorded output"));
+        result.ontoggle = () => {
+          if (result.open && result.childElementCount===1) result.append(modelText(transition.output,"Recorded model output"));
+        };
+        row.append(result);
       } else if (prompt !== undefined) {
-        row.append(el("p",prompt));
+        row.append(transition?.kind==="model.requested" ? modelPrompt(prompt) : el("p",prompt));
       }
       timeline.append(row);
     }
@@ -432,7 +875,22 @@ class RunDetail extends HTMLElement {
     journal.setAttribute("aria-labelledby","event-timeline");
     journal.append(sectionHeading("Event timeline",`${run.events.length} committed`,"event-timeline"),timeline);
     this.replaceChildren(el("small",`RUN  /  ${short(run)}`),head,execution,journal);
-    if (focus?.focusKey && focus.taskId) restoreTaskFocus(this,focus.focusKey,focus.taskId);
+    if (focus?.focusKey && focus.taskId) {
+      const next = focusByKey(this,focus.focusKey);
+      if (next && !next.matches(":disabled")) {
+        next.focus({preventScroll:true});
+        if (next===focused && next instanceof HTMLTextAreaElement && editorSelection) {
+          const {start,end,direction,scroll} = editorSelection;
+          next.setSelectionRange(start,end,direction);
+          next.scrollTop = scroll;
+        }
+      } else {
+        const id = focus.taskId;
+        const heading = focus.focusKey.startsWith(`${reviewHeading(id)}-`) && cards.has(id) ? reviewHeading(id)
+          : focus.focusKey.startsWith(`${modelHeading(id)}-`) && models.has(id) ? modelHeading(id) : taskHeading(id);
+        document.getElementById(heading)?.focus({preventScroll:true});
+      }
+    }
   }
 }
 
@@ -446,9 +904,15 @@ class RunInspector extends HTMLElement {
     if (!run) return;
     const data = run.events[0].payload;
     const meta = el("dl");
-    for (const [name,value] of [["Run ID",run.id],["Started",new Date(run.created).toLocaleString()],["Operator",data.actor]]) {
-      meta.append(el("dt",name),el("dd",value));
-    }
+    const field = (name: string, value: string) => meta.append(el("dt",name),el("dd",value));
+    field("Run ID",run.id);
+    field("Started",new Date(run.created).toLocaleString());
+    if (data.connector) {
+      field("Source",data.connector.source);
+      field("Event",data.connector.event);
+      field("Delivery ID",data.commandId);
+      if (data.connector.callback) field("Callback event",data.connector.callback.event);
+    } else field("Operator",data.actor);
     const plan = el("details");
     plan.append(el("summary","Pinned workflow"),el("pre",JSON.stringify(data.plan,null,2)));
     this.append(meta,el("h3","Input"),el("pre",JSON.stringify(data.input,null,2)),plan);
@@ -460,14 +924,246 @@ customElements.define("run-detail",RunDetail);
 customElements.define("run-inspector",RunInspector);
 
 state.onList = () => get<RunList>("run-list").render();
+state.onRunRead = () => {
+  const detail = get<RunDetail>("run-detail");
+  detail.updateReviewControls();
+  detail.updateModelControls();
+  updateModelConfirmation();
+};
 state.onRun = () => {
   get("#notice").textContent = "";
   get<RunDetail>("run-detail").render(state.current);
   get<RunInspector>("run-inspector").render(state.current);
+  updateModelConfirmation();
 };
 state.onConnection = online => { get("#connection").textContent = online ? "Local server" : "Reconnecting"; };
 
-const dialog = get<HTMLDialogElement>("dialog");
+const accountDialog = get<HTMLDialogElement>("#model-accounts-dialog");
+const catalogRefresh = get<HTMLButtonElement>("#model-catalog-refresh");
+const modelLoginLink = get<HTMLAnchorElement>("#model-login-link");
+get("#model-accounts").onclick = () => accountDialog.showModal();
+get("#model-accounts-close").onclick = () => accountDialog.close();
+catalogRefresh.onclick = () => { void refreshModelCatalog(); };
+accountDialog.onclose = () => {
+  if (modelLoginLink.hasAttribute("href")) clearModelLogin();
+};
+modelLoginLink.onclick = () => {
+  // Let the browser follow the link before forgetting the one-time URL.
+  setTimeout(() => {
+    clearModelLogin();
+    if (accountDialog.open) catalogRefresh.focus({preventScroll:true});
+  },0);
+};
+
+function clearModelLogin() {
+  modelLoginLink.removeAttribute("href");
+  get("#model-login-next").hidden = true;
+}
+
+function renderModelCatalog() {
+  catalogRefresh.setAttribute("aria-disabled",String(catalog.busy));
+  get("#model-catalog-status").textContent = catalog.message;
+  get("#model-catalog-error").textContent = catalog.error;
+  const list = get("#model-account-list");
+  list.replaceChildren();
+  for (const account of catalog.accounts ?? []) {
+    const row = el("li","","model-account");
+    row.dataset.account = account.account;
+    const line = el("div","","model-account-title");
+    const title = el("h3",account.account);
+    const status = el("span",modelStatuses[account.status],`model-account-status model-${account.status}`);
+    line.append(title,status);
+    row.append(line,modelEvidence(account));
+    if (account.models.length) {
+      const models = el("ul","","model-slugs");
+      models.setAttribute("aria-label",`Allowed models: ${account.account}`);
+      models.setAttribute("role","list");
+      for (const name of account.models) {
+        const item = el("li");
+        appendModelName(item,account,name);
+        models.append(item);
+      }
+      row.append(models);
+    }
+    if (account.mode==="chatgpt" && account.status!=="disabled") {
+      const actions = el("div","","model-account-actions");
+      for (const [action,label] of [["login","Sign in with ChatGPT"],["logout","Sign out of ChatGPT"]] as const) {
+        const button = el("button",label);
+        button.type = "button";
+        button.dataset.modelAction = action;
+        button.ariaLabel = `${label}: ${account.account}`;
+        button.onclick = () => { void changeModelAccount(account,action); };
+        actions.append(button);
+      }
+      row.append(actions);
+    }
+    list.append(row);
+  }
+  get<RunDetail>("run-detail").updateModelControls();
+  updateModelConfirmation();
+}
+
+async function refreshModelCatalog() {
+  if (catalog.busy) return;
+  clearModelLogin();
+  catalog.accounts = undefined;
+  catalog.busy = true;
+  catalog.message = "Refreshing configured accounts…";
+  catalog.error = "";
+  renderModelCatalog();
+  try {
+    const accounts = await request<ModelAccount[]>("models");
+    catalog.accounts = accounts;
+    catalog.message = accounts.length
+      ? `${accounts.length} configured ${accounts.length===1 ? "account" : "accounts"}`
+      : "No model accounts are configured on this server.";
+  } catch (error) {
+    catalog.message = "Catalog not available.";
+    catalog.error = error instanceof Error ? error.message : "Could not load model accounts.";
+  } finally {
+    catalog.busy = false;
+    renderModelCatalog();
+  }
+}
+
+async function changeModelAccount(account: ModelAccount, action: "login" | "logout") {
+  if (catalog.busy || !catalog.accounts?.includes(account)) return;
+  const login = action==="login";
+  const body = JSON.stringify({account:account.account});
+  clearModelLogin();
+  catalog.accounts = undefined;
+  catalog.busy = true;
+  catalog.message = login ? "Preparing ChatGPT sign-in…" : "Signing out of ChatGPT…";
+  catalog.error = "";
+  renderModelCatalog();
+  catalogRefresh.focus();
+  try {
+    if (login) {
+      const result = await request<{url: string}>("models/login",body);
+      const url = new URL(result.url);
+      if (url.origin!=="https://auth.openai.com" || url.pathname!=="/api/accounts/authorize" || url.username || url.password) {
+        throw Error("The server returned an unexpected ChatGPT sign-in address.");
+      }
+      catalog.message = "Refresh the catalog after completing ChatGPT sign-in.";
+      if (accountDialog.open) {
+        modelLoginLink.href = url.href;
+        get("#model-login-next").hidden = false;
+        modelLoginLink.focus();
+      }
+    } else {
+      await request("models/logout",body);
+      catalog.message = "Signed out. Refresh the catalog to check account access.";
+    }
+  } catch (error) {
+    catalog.message = "Account access has not been verified. Refresh the catalog.";
+    catalog.error = error instanceof Error ? error.message : "Could not change the ChatGPT account.";
+  } finally {
+    catalog.busy = false;
+    renderModelCatalog();
+  }
+}
+
+const modelConfirm = get<HTMLDialogElement>("#model-confirm");
+const modelConfirmBack = get<HTMLButtonElement>("#model-confirm-back");
+const modelConfirmSubmit = get<HTMLButtonElement>("#model-confirm-submit");
+const modelConfirmError = get("#model-confirm-error");
+let modelConfirmation: {runId: string; taskId: string; model: ModelProposal; account: ModelAccount} | undefined;
+let modelSubmitting = false;
+let modelConfirmationFailed = false;
+
+function updateModelConfirmation() {
+  if (!modelConfirm.open || !modelConfirmation) return;
+  const {runId,taskId,model,account} = modelConfirmation;
+  const current = Boolean(catalog.accounts?.includes(account)) && modelIsCurrent(runId,taskId,model);
+  modelConfirmSubmit.disabled = modelSubmitting || modelConfirmationFailed || !current;
+  if (!current && !modelSubmitting && !modelConfirmationFailed && state.runRead==="ready") {
+    modelConfirmError.textContent = "The proposal or account changed. Return to the task to review the current request.";
+    modelConfirmationFailed = true;
+  }
+}
+
+function confirmModel(run: Run, task: Task, model: ModelProposal, account: ModelAccount) {
+  const previous = modelAttempts.get(modelKey(run.id,task.id));
+  const retry = Boolean(model.binding || previous?.seq===model.seq);
+  modelConfirmation = {runId:run.id,taskId:task.id,model,account};
+  modelConfirmationFailed = false;
+  get("#model-confirm-title").textContent = retry ? "Authorize another attempt?" : "Authorize model request?";
+  get("#model-confirm-evidence").replaceChildren(
+    modelEvidence(account,model.model),el("h3","Exact prompt"),modelPrompt(model.prompt),
+  );
+  const warning = get("#model-confirm-warning");
+  warning.hidden = !retry;
+  warning.textContent = retry
+    ? "The previous request may have run. Another attempt may bill you twice. TukTuk will only use the original account access."
+    : "";
+  modelConfirmError.textContent = "";
+  modelConfirmSubmit.textContent = retry ? "Authorize retry" : "Authorize one request";
+  modelConfirmSubmit.className = retry ? "danger-solid" : "primary";
+  modelConfirm.showModal();
+  updateModelConfirmation();
+}
+
+modelConfirmBack.onclick = () => modelConfirm.close();
+modelConfirm.oncancel = event => {
+  if (modelSubmitting) event.preventDefault();
+};
+modelConfirm.onclose = () => {
+  const previous = modelConfirmation;
+  modelConfirmation = undefined;
+  get("#model-confirm-evidence").replaceChildren();
+  if (state.current?.id!==previous?.runId || !previous) return;
+  const detail = get("run-detail");
+  const heading = modelHeading(previous.taskId);
+  const button = focusByKey(detail,`${heading}-review`);
+  if (button && !button.matches(":disabled")) button.focus({preventScroll:true});
+  else restoreTaskFocus(detail,heading,previous.taskId);
+};
+modelConfirmSubmit.onclick = async () => {
+  updateModelConfirmation();
+  if (!modelConfirmation || modelConfirmSubmit.disabled) return;
+  const {runId,taskId,model,account} = modelConfirmation;
+  const key = modelKey(runId,taskId);
+  const previous = modelAttempts.get(key);
+  if (previous?.busy) return;
+  // A lost browser response for the same proposal reuses its command, not a new dispatch.
+  const attempt = previous?.seq===model.seq ? previous : {seq:model.seq,binding:account.binding,commandId:crypto.randomUUID(),busy:false};
+  if (attempt.binding!==account.binding || (model.binding && model.binding!==account.binding)) {
+    modelConfirmationFailed = true;
+    modelConfirmError.textContent = "The original account access is no longer current.";
+    updateModelConfirmation();
+    return;
+  }
+  attempt.busy = modelSubmitting = modelConfirmBack.disabled = true;
+  modelAttempts.set(key,attempt);
+  modelConfirmSubmit.textContent = "Waiting for server…";
+  updateModelConfirmation();
+  const detail = get<RunDetail>("run-detail");
+  detail.updateModelControls();
+  let refreshRequired = false;
+  try {
+    refreshRequired = Boolean(await authorizeModel(runId,taskId,model,attempt.binding,attempt.commandId));
+    modelAttempts.delete(key);
+    modelConfirm.close();
+  } catch (error) {
+    if (!(error instanceof UnconfirmedModel)) modelAttempts.delete(key);
+    refreshRequired = true;
+    modelConfirmationFailed = true;
+    modelConfirmError.textContent = error instanceof Error ? error.message : "Could not confirm the model request.";
+  } finally {
+    attempt.busy = modelSubmitting = modelConfirmBack.disabled = false;
+    if (refreshRequired && catalog.accounts?.includes(account)) {
+      catalog.accounts = undefined;
+      catalog.message = "Previous catalog cleared. Refresh to verify current account access.";
+      renderModelCatalog();
+    } else {
+      detail.updateModelControls();
+      updateModelConfirmation();
+    }
+    if (modelConfirm.open) modelConfirmBack.focus();
+  }
+};
+
+const dialog = get<HTMLDialogElement>("#start-dialog");
 const cancelDialog = el("dialog","","cancel-dialog");
 cancelDialog.setAttribute("aria-labelledby","cancel-task-title");
 cancelDialog.setAttribute("aria-describedby","cancel-task-description");
@@ -697,7 +1393,9 @@ async function init() {
     get("#workspace").hidden = false;
     if (state.runs.length) await select(state.runs[0].id);
     else state.onRun();
-    setInterval(() => refresh().catch(() => state.onConnection(false)),4000);
+    setInterval(() => refresh().then(() => {
+      if (!state.current && state.runs.length) return select(state.runs[0].id);
+    }).catch(() => state.onConnection(false)),4000);
   } catch {
     login.hidden = false;
     get("#code").focus();

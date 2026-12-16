@@ -36,7 +36,7 @@ func createEffectRun(t *testing.T, e *Engine, workflow string) *run {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := e.create(command{policy.Operator, "start"}, "effects", hash, input)
+	r, _, err := e.getOrCreate(command{policy.Operator, "start"}, "effects", hash, input, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

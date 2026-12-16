@@ -79,11 +79,10 @@ func TestEarlyBeforeBranch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := e.create(command{operator, "start"}, "flow", hash, input)
+		r, _, err := e.getOrCreate(command{operator, "start"}, "flow", hash, input, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.runs[r.ID] = r
 		c := delivery(r.ID)
 		result, v, err := e.Signal(operator, r.ID, c)
 		if err != nil || result != "delivered" || v.Task.StepID != "branch" {

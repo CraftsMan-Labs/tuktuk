@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"time"
 
@@ -21,12 +22,15 @@ type Task struct {
 	Checkpoint
 	Until     string         `json:"until,omitempty"`
 	ParentID  string         `json:"parentId,omitempty"`
+	Review    *Review        `json:"review,omitempty"`
 	Approval  *Approval      `json:"approval,omitempty"`
 	Children  []string       `json:"children,omitempty"`
 	Join      string         `json:"join,omitempty"`
 	WinnerID  string         `json:"winnerId,omitempty"`
 	Effect    *effect.Intent `json:"effect,omitempty"`
 	IntentSeq int            `json:"intentSeq,omitzero"`
+	Model     *ModelPreview  `json:"model,omitempty"`
+	Output    *string        `json:"output,omitempty"`
 }
 
 type task struct {
@@ -44,6 +48,9 @@ type task struct {
 	effect        *effect.Intent
 	intentSeq     int
 	recoverEffect bool
+	review        *reviewState
+	model         *modelState
+	output        *string
 }
 type Approval struct {
 	StepID      string `json:"stepId"`
@@ -73,6 +80,12 @@ type change struct {
 	Effect      *effect.Intent `json:"effect,omitempty"`
 	IntentSeq   int            `json:"intentSeq,omitzero"`
 	Resolution  string         `json:"resolution,omitempty"`
+	Review      *Review        `json:"review,omitempty"`
+	Gate        *effect.Gate   `json:"gate,omitempty"`
+	Body        jsontext.Value `json:"body,omitzero"`
+	Model       *modelAttempt  `json:"model,omitempty"`
+	Output      *string        `json:"output,omitempty"`
+	ModelReason modelFailure   `json:"modelFailure,omitempty"`
 }
 
 func executable(step string) Checkpoint { return Checkpoint{"pending", step, "execute"} }
@@ -118,6 +131,10 @@ func (r *run) execute(t *task, expiredAt *time.Time) (change, bool) {
 		return r.signalStep(t, s, expiredAt)
 	case "parallel":
 		return t.spawn(s), true
+	case "model":
+		c := t.change("model.requested", Checkpoint{"waiting", s.ID, "model"})
+		c.Prompt = s.Prompt
+		return c, true
 	case "end":
 		kind := "completed"
 		if t.hasLiveChildren() {
@@ -155,6 +172,9 @@ func (r *run) replay(event store.Event) error {
 		t.recoverEffect = true
 	}
 	r.install(event, expected)
+	if expected.Kind == "model.intent" {
+		t.model.recovered = true
+	}
 	return nil
 }
 
@@ -166,12 +186,18 @@ func (r *run) expected(t *task, c change) (change, bool) {
 	switch c.Kind {
 	case "effect.intent", "effect.accepted", "effect.uncertain", "effect.resolved":
 		return r.expectedEffect(t, s, c)
+	case "model.intent", "model.completed", "model.paused", "model.uncertain":
+		return r.expectedModel(t, s, c)
 	}
 	if expected, ok := r.control(t); ok {
 		return expected, true
 	}
 	if r.blocked(t) || t.terminal != 0 {
 		return change{}, false
+	}
+	switch c.Kind {
+	case "review.requested", "review.edited", "review.decided", "review.invalidated":
+		return r.expectedReview(t, s, c)
 	}
 	switch {
 	case t.approval != 0:
@@ -182,9 +208,15 @@ func (r *run) expected(t *task, c change) (change, bool) {
 	case t.State == "pending" && s.Type == "branch":
 		next, err := s.Next(r.input)
 		return t.branch(next, err), true
-	case t.State == "pending" && s.Type == "effect":
-		// An absent private grant is a historical fact, not today's config.
-		return t.effectDenied(), true
+	case s.Type == "effect" && (t.State == "pending" || t.Phase == "review"):
+		// Revocation is a historical fact, not today's config. A recorded
+		// gate denial can additionally be checked against the historical gate.
+		if c.Gate != nil {
+			if _, err := c.Gate.Apply(t.reviewBody(s, *c.Gate)); err == nil {
+				return change{}, false
+			}
+		}
+		return t.effectDenied(c.Gate), true
 	default:
 		if c.ExpiredAt != nil && (c.ExpiredAt.IsZero() || c.ExpiredAt.Location() != time.UTC || !expired(s, *c.ExpiredAt)) {
 			return change{}, false
@@ -198,6 +230,8 @@ func (r *run) install(event store.Event, c change) {
 	t.Checkpoint = c.To
 	t.approval = 0
 	t.installEffect(event.Seq, c)
+	r.installReview(t, c)
+	r.installModel(t, event.Seq, c)
 	if c.Kind == "effect.resolved" {
 		if r.resolutions == nil {
 			r.resolutions = make(map[command]struct{})
@@ -233,6 +267,10 @@ func (r *run) install(event store.Event, c change) {
 		t.terminal = event.Seq
 		t.stopping = false
 	}
+	if active := r.activeModel; active != nil && active.model.cancel != nil && r.blocked(active) {
+		active.model.cancel()
+		active.model.cancel = nil
+	}
 	r.modern = true
 	r.events = append(r.events, event)
 	r.updateStatus()
@@ -244,7 +282,7 @@ func (r *run) updateStatus() {
 		return
 	}
 	for _, t := range r.tasks {
-		if t.Phase == "reconcile" || (t.approval != 0 && !r.blocked(t)) {
+		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model") && !r.blocked(t)) {
 			r.Status = "pending"
 			return
 		}

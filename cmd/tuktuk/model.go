@@ -1,0 +1,139 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+
+	"tuktuk/internal/engine"
+	"tuktuk/internal/home"
+	"tuktuk/internal/model"
+	"tuktuk/internal/plan"
+)
+
+func (c client) models(args []string) error {
+	if len(args) == 0 {
+		data, err := c.call(http.MethodGet, "models", nil)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Println(string(data))
+		return err
+	}
+	if len(args) != 2 || (args[0] != "login" && args[0] != "logout") || !plan.ValidID(args[1]) {
+		return errors.New(usage)
+	}
+	body, err := json.Marshal(struct {
+		Account string `json:"account"`
+	}{args[1]})
+	if err != nil {
+		return err
+	}
+	data, err := c.call(http.MethodPost, "models/"+args[0], body)
+	if err != nil || args[0] == "logout" {
+		return err
+	}
+	var login struct {
+		URL string `json:"url"`
+	}
+	if json.Unmarshal(data, &login) != nil || login.URL == "" {
+		return errors.New("invalid model login response")
+	}
+	_, err = fmt.Println(login.URL)
+	return err
+}
+
+func (c client) model(args []string, confirm io.Reader, preview io.Writer) error {
+	runID, taskID, binding := args[0], args[1], args[3]
+	seq, err := strconv.Atoi(args[2])
+	if err != nil || seq < 1 || !plan.ValidID(runID) || !plan.ValidID(taskID) || !model.ValidBinding(binding) {
+		return errors.New(usage)
+	}
+	path := "runs/" + runID
+	data, err := c.call(http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	var v struct {
+		Tasks []engine.Task `json:"tasks"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	var pending *engine.ModelPreview
+	for _, task := range v.Tasks {
+		if task.ID == taskID && task.State == "waiting" && task.Phase == "model" {
+			pending = task.Model
+			break
+		}
+	}
+	if pending == nil || pending.Seq != seq {
+		return errors.New("not the active model request")
+	}
+	if pending.Binding != "" && pending.Binding != binding {
+		return errors.New("retry requires the original model account binding")
+	}
+
+	data, err = c.call(http.MethodGet, "models", nil)
+	if err != nil {
+		return err
+	}
+	var accounts []model.Account
+	if err := json.Unmarshal(data, &accounts); err != nil {
+		return err
+	}
+	for _, account := range accounts {
+		if account.Account == pending.Account && account.Status == "ready" &&
+			account.Binding == binding && slices.Contains(account.Models, pending.Model) {
+			if err := confirmModel(confirm, preview, runID, taskID, pending, account); err != nil {
+				return err
+			}
+			command := engine.ModelRequest{TaskID: taskID, Seq: seq, Binding: binding, CommandID: home.Token(16)}
+			if err := printCommandID(command.CommandID); err != nil {
+				return err
+			}
+			return c.post(path+"/model", command)
+		}
+	}
+	return errors.New("model account, binding or model is no longer available; run tuktuk models to refresh")
+}
+
+func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pending *engine.ModelPreview, account model.Account) error {
+	var provider, billing string
+	switch account.Mode {
+	case "local":
+		provider, billing = "Local inference", "Local endpoint (no OpenAI billing)"
+	case "api":
+		provider, billing = "OpenAI API key", "Separate OpenAI API billing"
+	case "chatgpt":
+		provider, billing = "OpenAI (Sign in with ChatGPT)", "ChatGPT plan usage"
+	default:
+		return errors.New("unknown model account mode")
+	}
+	name := strconv.Quote(pending.Model)
+	if label := account.Labels[pending.Model]; label != "" && label != pending.Model {
+		name += " (" + strconv.Quote(label) + ")"
+	}
+	if _, err := fmt.Fprintf(output, "Run: %s\nTask: %s\nSequence: %d\nAccount: %q\nProvider: %s\nIdentity: %q\nDestination: %q\nModel: %s\nBilling: %s\nPrompt (quoted):\n%q\n",
+		runID, taskID, pending.Seq, account.Account, provider, account.Identity, account.URL+"/responses", name, billing, pending.Prompt); err != nil {
+		return err
+	}
+	if pending.Warning != "" {
+		if _, err := fmt.Fprintf(output, "Warning: %q\n", pending.Warning); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(output, "Authorize this one model request? Type yes:"); err != nil {
+		return err
+	}
+	line, err := bufio.NewReaderSize(input, 16).ReadSlice('\n')
+	if err != nil || (string(line) != "yes\n" && string(line) != "yes\r\n") {
+		return errors.New("model request not authorized")
+	}
+	return nil
+}

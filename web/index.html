@@ -22,6 +22,10 @@
       <strong class="brand"><img src="/mark.svg" width="31" alt="">TukTuk</strong>
       <span class="context">Workflow console</span>
       <span id="connection" role="status">Local server</span>
+      <button id="model-accounts" aria-haspopup="dialog" aria-controls="model-accounts-dialog" title="Model access">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></svg>
+        <span>Models</span>
+      </button>
       <button id="theme" title="Switch theme" aria-label="Switch theme">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path fill="currentColor" d="M12 3.5a8.5 8.5 0 0 0 0 17Z"/></svg>
       </button>
@@ -43,7 +47,7 @@
       <div id="widgets"></div>
     </aside>
   </div>
-  <dialog aria-labelledby="form-title">
+  <dialog id="start-dialog" aria-labelledby="form-title">
     <form id="start" method="dialog">
       <h2 id="form-title">New run</h2>
       <label>Workflow<select id="plan" required></select></label>
@@ -51,6 +55,38 @@
       <p role="alert"></p>
       <footer><button type="button" id="cancel">Cancel</button><button class="primary" id="submit">Start run</button></footer>
     </form>
+  </dialog>
+  <dialog id="model-accounts-dialog" class="model-dialog" aria-labelledby="model-accounts-title">
+    <div class="model-dialog-heading">
+      <small>Models / Access</small>
+      <h2 id="model-accounts-title">Model accounts</h2>
+      <p>Inspect the local endpoints, OpenAI API keys and ChatGPT sessions configured on this server. Credentials stay on the server.</p>
+    </div>
+    <div class="model-catalog-bar">
+      <p id="model-catalog-status" role="status">Catalog not loaded. Refresh to contact configured providers.</p>
+      <button type="button" id="model-catalog-refresh" class="primary" autofocus>Refresh catalog</button>
+    </div>
+    <p id="model-catalog-error" role="alert"></p>
+    <div id="model-login-next" hidden>
+      <p>Complete sign-in in the new tab. Then return here and refresh the catalog to verify the account.</p>
+      <a id="model-login-link" target="_blank" rel="noopener noreferrer">Continue at OpenAI (opens a new tab)</a>
+    </div>
+    <ul id="model-account-list" class="model-account-list" aria-label="Configured model accounts" role="list"></ul>
+    <footer><button type="button" id="model-accounts-close">Done</button></footer>
+  </dialog>
+  <dialog id="model-confirm" class="model-dialog" aria-labelledby="model-confirm-title" aria-describedby="model-confirm-description model-confirm-warning">
+    <div class="model-dialog-heading">
+      <small>Models / Authorization</small>
+      <h2 id="model-confirm-title">Authorize model request?</h2>
+      <p id="model-confirm-description">Authorize one request to the destination below. Only the exact prompt shown is sent; no tools or workflow input are shared.</p>
+    </div>
+    <div id="model-confirm-evidence"></div>
+    <p id="model-confirm-warning" class="model-warning"></p>
+    <p id="model-confirm-error" role="alert"></p>
+    <footer>
+      <button type="button" id="model-confirm-back" autofocus>Back to task</button>
+      <button type="button" id="model-confirm-submit" class="primary">Authorize one request</button>
+    </footer>
   </dialog>
 </body>
 </html>

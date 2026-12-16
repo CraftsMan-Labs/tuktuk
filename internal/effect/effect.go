@@ -20,15 +20,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
 )
 
 const (
 	configName     = "effects.json"
-	configLimit    = 64 << 10
 	maxTTLSeconds  = 24 * 60 * 60
 	requestTimeout = 3 * time.Second
 )
@@ -78,56 +77,46 @@ func (t Target) Valid() bool {
 	return err == nil && port != 0
 }
 
-// Load reads the optional private grants at startup. An absent file grants nothing.
+// Load reads the optional private grants. An absent file grants nothing.
 func Load(root *os.Root) (Registry, error) {
-	dir, err := root.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	// os.Root.OpenFile may resolve symlinks within the root. Open the fixed
-	// basename directly relative to the root directory to refuse them atomically.
-	fd, err := syscall.Openat(int(dir.Fd()), configName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOCTTY, 0)
-	dir.Close()
+	registry, _, err := LoadGrants(root)
+	return registry, err
+}
+
+// LoadGrants reads targets and their optional gates from the same private file.
+func LoadGrants(root *os.Root) (Registry, map[string]Gate, error) {
+	data, err := home.ReadPrivateConfig(root, configName)
 	if errors.Is(err, fs.ErrNotExist) {
-		return Registry{}, nil
+		return Registry{}, map[string]Gate{}, nil
 	}
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: configName, Err: err}
-	}
-	f := os.NewFile(uintptr(fd), configName)
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	stat := info.Sys().(*syscall.Stat_t)
-	if (info.Mode() != 0600 && info.Mode() != 0400) || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 {
-		return nil, errors.New("effects.json must be a private regular file owned by the current user with one link")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, configLimit+1))
-	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var grants map[string]struct {
 		URL        string         `json:"url"`
 		Strategy   string         `json:"strategy"`
 		TTLSeconds jsontext.Value `json:"ttlSeconds"`
+		Gate       Gate           `json:"gate"`
 	}
-	if len(data) > configLimit || json.Unmarshal(data, &grants, json.RejectUnknownMembers(true)) != nil || grants == nil {
-		return nil, errors.New("invalid effects.json registry")
+	if json.Unmarshal(data, &grants, json.RejectUnknownMembers(true)) != nil || grants == nil {
+		return nil, nil, errors.New("invalid effects.json registry")
 	}
 	registry := make(Registry, len(grants))
+	gates := make(map[string]Gate)
 	for action, grant := range grants {
 		target := Target{URL: grant.URL, Strategy: grant.Strategy}
 		if grant.TTLSeconds != nil && (target.Strategy != "idempotent" || json.Unmarshal(grant.TTLSeconds, &target.TTLSeconds) != nil) {
-			return nil, fmt.Errorf("invalid effect TTL for action %q", action)
+			return nil, nil, fmt.Errorf("invalid effect TTL for action %q", action)
 		}
 		if !plan.ValidID(action) || !target.Valid() {
-			return nil, fmt.Errorf("invalid effect grant for action %q", action)
+			return nil, nil, fmt.Errorf("invalid effect grant for action %q", action)
 		}
 		registry[action] = target
+		if grant.Gate.Version != "" {
+			gates[action] = grant.Gate
+		}
 	}
-	return registry, nil
+	return registry, gates, nil
 }
 
 // A direct RoundTrip never follows redirects, and each exchange uses a fresh
@@ -135,7 +124,7 @@ func Load(root *os.Root) (Registry, error) {
 var transport = &http.Transport{
 	DisableKeepAlives:      true,
 	DisableCompression:    true,
-	MaxResponseHeaderBytes: configLimit,
+	MaxResponseHeaderBytes: 64 << 10,
 }
 
 // Dispatch sends the pinned compact JSON bytes. False means acceptance was not

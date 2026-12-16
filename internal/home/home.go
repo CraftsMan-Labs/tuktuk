@@ -97,6 +97,40 @@ func Read(root *os.Root, path string, limit int64) ([]byte, error) {
 	return data, err
 }
 
+// ReadPrivateConfig reads a bounded, private regular file at the home root.
+func ReadPrivateConfig(root *os.Root, name string) ([]byte, error) {
+	const limit = 64 << 10
+	if name == "." || !fs.ValidPath(name) || strings.Contains(name, "/") {
+		return nil, fs.ErrInvalid
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	// Open relative to the directory descriptor to atomically refuse symlinks,
+	// including links with targets inside the home.
+	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOCTTY, 0)
+	dir.Close()
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if (info.Mode() != 0600 && info.Mode() != 0400) || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 {
+		return nil, fmt.Errorf("%s must be a private regular file owned by the current user with one link", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if len(data) > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
+	}
+	return data, err
+}
+
 func Atomic(root *os.Root, path string, data []byte) error {
 	if err := Check(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
