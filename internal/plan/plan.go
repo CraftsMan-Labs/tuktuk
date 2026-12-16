@@ -30,28 +30,29 @@ type Plan struct {
 }
 
 type Step struct {
-	ID        string         `json:"id"`
-	Type      string         `json:"type"`
-	Field     string         `json:"field"`
-	Equals    jsontext.Value `json:"equals"`
-	OnTrue    string         `json:"onTrue"`
-	OnFalse   string         `json:"onFalse"`
-	Prompt    string         `json:"prompt"`
-	Account   string         `json:"account"`
-	Model     string         `json:"model"`
-	Tools     []string       `json:"tools"`
-	MaxTurns  int            `json:"maxTurns"`
-	OnApprove string         `json:"onApprove"`
-	Signal    string         `json:"signal"`
-	Key       string         `json:"key"`
-	Until     *time.Time     `json:"until"`
-	OnSignal  string         `json:"onSignal"`
-	OnTimeout string         `json:"onTimeout"`
-	Action    string         `json:"action"`
-	Body      jsontext.Value `json:"body"`
-	Children  []string       `json:"children"`
-	Join      string         `json:"join"`
-	NextStep  string         `json:"next"`
+	ID          string         `json:"id"`
+	Type        string         `json:"type"`
+	Field       string         `json:"field"`
+	Equals      jsontext.Value `json:"equals"`
+	OnTrue      string         `json:"onTrue"`
+	OnFalse     string         `json:"onFalse"`
+	Prompt      string         `json:"prompt"`
+	Account     string         `json:"account"`
+	Model       string         `json:"model"`
+	Tools       []string       `json:"tools"`
+	MaxTurns    int            `json:"maxTurns"`
+	ReviewFinal bool           `json:"reviewFinal,omitzero"`
+	OnApprove   string         `json:"onApprove"`
+	Signal      string         `json:"signal"`
+	Key         string         `json:"key"`
+	Until       *time.Time     `json:"until"`
+	OnSignal    string         `json:"onSignal"`
+	OnTimeout   string         `json:"onTimeout"`
+	Action      string         `json:"action"`
+	Body        jsontext.Value `json:"body"`
+	Children    []string       `json:"children"`
+	Join        string         `json:"join"`
+	NextStep    string         `json:"next"`
 }
 
 // successors are the edges that stay within the current task.
@@ -164,7 +165,8 @@ func Parse(data []byte) (*Plan, error) {
 			valid = len(members) == 6 && ValidID(s.Account) && ValidModelName(s.Model) &&
 				len(s.Prompt) <= MaxModelPromptBytes && strings.TrimSpace(s.Prompt) != "" && ValidID(s.NextStep)
 		case "agent":
-			valid = len(members) == 8 && ValidID(s.Account) && ValidModelName(s.Model) &&
+			validReview := len(members) == 8 && members["reviewFinal"] == nil || len(members) == 9 && s.ReviewFinal
+			valid = validReview && ValidID(s.Account) && ValidModelName(s.Model) &&
 				len(s.Prompt) <= agent.MaxGoalBytes && strings.TrimSpace(s.Prompt) != "" &&
 				agent.ValidTools(s.Tools) && s.MaxTurns >= agent.MinTurns && s.MaxTurns <= agent.MaxTurns &&
 				ValidID(s.NextStep) && len(agent.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)) <= agent.MaxPromptBytes

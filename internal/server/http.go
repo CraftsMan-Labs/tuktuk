@@ -74,6 +74,8 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.H
 	mux.HandleFunc("POST /api/runs/{id}/decision", a.audited("run.decision", a.decide))
 	mux.HandleFunc("POST /api/runs/{id}/review", a.audited("run.review", a.review))
 	mux.HandleFunc("POST /api/runs/{id}/model", a.audited("run.model", a.runModel))
+	mux.HandleFunc("POST /api/runs/{id}/workspace", a.audited("run.workspace", a.workspaceDecision))
+	mux.HandleFunc("POST /api/runs/{id}/agent-review", a.audited("run.agent.review", a.agentReview))
 	mux.HandleFunc("POST /api/runs/{id}/resolve", a.audited("run.resolve", a.resolve))
 	mux.HandleFunc("POST /api/runs/{id}/cancel", a.audited("run.cancel", a.cancel))
 	mux.HandleFunc("POST /api/runs/{id}/signals", a.audited("run.signal", a.requireBearer(a.signal)))

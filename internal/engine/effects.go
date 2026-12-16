@@ -161,6 +161,9 @@ func (e *Engine) dispatchOne(r *run) bool {
 		case "effect":
 			e.dispatchLocked(r, t, t.approvedStep(r.plan.Steps[t.StepID]))
 			return true
+		case "apply":
+			e.applyWorkspaceLocked(r, t, r.plan.Steps[t.StepID])
+			return true
 		case "infer":
 			s := r.plan.Steps[t.StepID]
 			if s.Type == "agent" {

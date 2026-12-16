@@ -96,6 +96,8 @@ type run struct {
 	resolutions    map[command]struct{}
 	reviewCommands map[command]struct{}
 	modelCommands  map[command]ModelRequest
+	workspaceCmds  map[command]WorkspaceDecision
+	agentReviews   map[command]AgentReview
 	activeModel    *task
 	startCommandID string
 }

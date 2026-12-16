@@ -21,6 +21,7 @@ import (
 	"tuktuk/internal/deployment"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/siwc"
+	"tuktuk/internal/workspace"
 )
 
 const (
@@ -53,14 +54,15 @@ var (
 
 // Account is the public, credential-free preview of a configured model account.
 type Account struct {
-	Account  string            `json:"account"`
-	Mode     string            `json:"mode"`
-	Identity string            `json:"identity"`
-	URL      string            `json:"url"`
-	Models   []string          `json:"models"`
-	Binding  string            `json:"binding"`
-	Status   string            `json:"status"`
-	Labels   map[string]string `json:"labels,omitempty"`
+	Account    string                     `json:"account"`
+	Mode       string                     `json:"mode"`
+	Identity   string                     `json:"identity"`
+	URL        string                     `json:"url"`
+	Models     []string                   `json:"models"`
+	Binding    string                     `json:"binding"`
+	Status     string                     `json:"status"`
+	Labels     map[string]string          `json:"labels,omitempty"`
+	Workspaces map[string]workspace.Grant `json:"workspaces,omitempty"`
 }
 
 type service struct {
@@ -88,7 +90,11 @@ func (s service) list(ctx context.Context, root *os.Root) ([]Account, error) {
 	slices.Sort(names)
 	p := c.policy()
 	for _, name := range names {
-		a, _, _ := s.resolve(ctx, root, p, name, c.Accounts[name])
+		g := c.Accounts[name]
+		a, _, err := s.resolve(ctx, root, p, name, g)
+		if err == nil && len(g.Workspaces) != 0 {
+			a.Workspaces = p.visibleWorkspaces(g, a.Models)
+		}
 		list = append(list, a)
 	}
 	return list, nil
@@ -154,16 +160,16 @@ func Infer(ctx context.Context, root *os.Root, account, name, prompt, binding st
 }
 
 func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt, binding string) (string, error) {
-	return s.inferTurn(ctx, root, account, name, prompt, binding, "", nil)
+	return s.inferTurn(ctx, root, account, name, prompt, binding, "", nil, nil, "")
 }
 
-// InferAgent inspects both the assembled prompt and the original text fields.
+// InferAgent rechecks workspace authority and inspects the prompt and raw text.
 // JSON quoting can otherwise hide delimiters or bypass anchored patterns.
-func InferAgent(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation) (string, error) {
-	return providers.inferTurn(ctx, root, account, name, prompt, binding, goal, history)
+func InferAgent(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation, tools []string, workspaceID string) (string, error) {
+	return providers.inferTurn(ctx, root, account, name, prompt, binding, goal, history, tools, workspaceID)
 }
 
-func (s service) inferTurn(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation) (string, error) {
+func (s service) inferTurn(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation, tools []string, workspaceID string) (string, error) {
 	if !ValidBinding(binding) {
 		return "", ErrBinding
 	}
@@ -183,31 +189,44 @@ func (s service) inferTurn(ctx context.Context, root *os.Root, account, name, pr
 	if !g.allows(name) {
 		return "", ErrNotAllowed
 	}
+	p := c.policy()
+	if slices.ContainsFunc(tools, workspace.IsTool) {
+		w, err := p.workspaceGrant(g, name, tools)
+		if err != nil {
+			return "", err
+		}
+		if w.ID != workspaceID {
+			return "", ErrBinding
+		}
+	}
 	if goal != "" && g.Inspection.matches(goal) {
 		return "", ErrSensitiveInput
 	}
 	for _, observation := range history {
-		if g.Inspection.matches(observation.Input) || g.Inspection.matches(observation.Result) {
+		if workspace.IsTool(observation.Tool) && !slices.Contains(tools, observation.Tool) {
+			return "", ErrNotAllowed
+		}
+		if g.Inspection.matches(observation.Input) || g.Inspection.matches(observation.Result) ||
+			(observation.Feedback != "" && g.Inspection.matches(observation.Feedback)) {
 			return "", ErrSensitiveInput
+		}
+		if observation.Tool == "edit_file" && len(g.Inspection) != 0 {
+			path, old, replacement, ok := workspace.EditFields(observation.Input)
+			if !ok {
+				return "", errors.New("invalid agent edit observation")
+			}
+			if g.Inspection.matches(path) || g.Inspection.matches(old) || g.Inspection.matches(replacement) {
+				return "", ErrSensitiveInput
+			}
 		}
 	}
 	turn, err := prepareTurn(g, name, prompt)
 	if err != nil {
 		return "", err
 	}
-	p := c.policy()
-	a, bearer, err := s.resolve(ctx, root, p, account, g)
+	a, bearer, err := s.resolveBound(ctx, root, p, account, g, name, binding)
 	if err != nil {
 		return "", err
-	}
-	if !slices.Contains(a.Models, name) {
-		return "", ErrNotAllowed
-	}
-	if binding != a.Binding {
-		return "", ErrBinding
-	}
-	if ctx.Err() != nil {
-		return "", ErrUnavailable
 	}
 	if g.Mode == "chatgpt" {
 		token, identity, err := s.chatGPTToken(ctx, root, p, account, g)
@@ -254,6 +273,21 @@ func (s service) chatGPTToken(ctx context.Context, root *os.Root, p accountPolic
 		return "", "", ErrUnavailable
 	}
 	return token, identity, nil
+}
+
+func (s service) resolveBound(ctx context.Context, root *os.Root, p accountPolicy, account string, g grant, name, binding string) (Account, string, error) {
+	a, bearer, err := s.resolve(ctx, root, p, account, g)
+	switch {
+	case err != nil:
+		return Account{}, "", err
+	case !slices.Contains(a.Models, name):
+		return Account{}, "", ErrNotAllowed
+	case binding != a.Binding:
+		return Account{}, "", ErrBinding
+	case ctx.Err() != nil:
+		return Account{}, "", ErrUnavailable
+	}
+	return a, bearer, nil
 }
 
 func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, account string, g grant) (Account, string, error) {
@@ -332,9 +366,12 @@ func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, ac
 func bind(p accountPolicy, g grant, a Account) string {
 	h := sha256.New()
 	var size [4]byte
-	write := func(s string) {
-		binary.BigEndian.PutUint32(size[:], uint32(len(s)))
+	writeSize := func(n int) {
+		binary.BigEndian.PutUint32(size[:], uint32(n))
 		h.Write(size[:])
+	}
+	write := func(s string) {
+		writeSize(len(s))
 		io.WriteString(h, s)
 	}
 	write("model-binding-v1")
@@ -356,6 +393,34 @@ func bind(p accountPolicy, g grant, a Account) string {
 		write(string(p.deployment))
 		for _, pattern := range g.Inspection {
 			write(pattern.String())
+		}
+	}
+	if len(g.Workspaces) != 0 {
+		write("") // End of the existing binding.
+		write("workspace-grants-v1")
+		writeSize(len(g.Workspaces))
+		writeList := func(values []string) {
+			writeSize(len(values))
+			for _, value := range values {
+				write(value)
+			}
+		}
+		for _, name := range g.Models {
+			w, ok := g.Workspaces[name]
+			if !ok {
+				continue
+			}
+			write(name)
+			write(w.ID)
+			writeList(w.Files)
+			writeList(w.Tools)
+			if w.Check == nil {
+				write("")
+				continue
+			}
+			write(w.Check.Path)
+			write(w.Check.SHA256)
+			writeList(w.Check.Args)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))

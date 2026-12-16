@@ -84,7 +84,7 @@ func (r *run) cancelIntent(t *task, actor, id string) (change, bool) {
 	}
 	c := t.complete("task.completing", "cancelled")
 	c.Actor, c.CommandID = actor, id
-	if t.effect != nil || t.Phase == "infer" {
+	if t.effect != nil || t.Phase == "infer" || t.Phase == "apply" {
 		// Record the stop without replacing a checkpoint needed for reconciliation.
 		c.To = t.Checkpoint
 	}
@@ -92,7 +92,7 @@ func (r *run) cancelIntent(t *task, actor, id string) (change, bool) {
 }
 
 func (r *run) control(t *task) (change, bool) {
-	if t.terminal != 0 || t.effect != nil || t.Phase == "infer" {
+	if t.terminal != 0 || t.effect != nil || t.Phase == "infer" || t.Phase == "apply" {
 		return change{}, false
 	}
 	for p := t.parent; p != nil; p = p.parent {

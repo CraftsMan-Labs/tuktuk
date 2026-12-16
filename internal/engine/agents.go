@@ -11,6 +11,7 @@ import (
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
+	"tuktuk/internal/workspace"
 )
 
 const (
@@ -22,9 +23,12 @@ const (
 )
 
 type agentState struct {
-	attempts int
-	prompt   string
-	history  []agent.Observation
+	attempts  int
+	prompt    string
+	history   []agent.Observation
+	workspace string
+	pending   *workspaceAction
+	draft     string
 }
 
 func (a *agentState) promptTooLarge() bool { return len(a.prompt) > agent.MaxPromptBytes }
@@ -39,12 +43,22 @@ func (m *modelState) preview(s plan.Step, phase string) *ModelPreview {
 	}
 	if a := m.agent; a != nil {
 		turn := a.attempts
-		if phase != "infer" && turn < s.MaxTurns {
+		if (phase == "model" || phase == "agent") && turn < s.MaxTurns {
 			turn++
 		}
 		p.Prompt = a.prompt
 		p.Agent = &agent.Preview{
 			Turn: turn, MaxTurns: s.MaxTurns, Tools: slices.Clone(s.Tools), History: slices.Clone(a.history),
+			Workspace: a.workspace, ReviewFinal: s.ReviewFinal, Draft: a.draft,
+		}
+		if a.pending != nil {
+			proposal := a.pending.proposal
+			if proposal.Check != nil {
+				check := *proposal.Check
+				check.Args = slices.Clone(check.Args)
+				proposal.Check = &check
+			}
+			p.Agent.Proposal = &proposal
 		}
 	}
 	return p
@@ -53,20 +67,20 @@ func (m *modelState) preview(s plan.Step, phase string) *ModelPreview {
 func (t *task) agentIntent(c ModelRequest, actor string) change {
 	m := t.model
 	intent := t.change("agent.intent", Checkpoint{"waiting", t.StepID, "infer"})
-	intent.Model = &modelAttempt{Seq: c.Seq, Binding: c.Binding, MaxTurns: c.MaxTurns}
+	intent.Model = &modelAttempt{Seq: c.Seq, Binding: c.Binding, MaxTurns: c.MaxTurns, Workspace: c.Workspace}
 	intent.Turn, intent.Prompt = m.agent.attempts+1, m.agent.prompt
 	intent.Actor, intent.CommandID = actor, c.CommandID
 	return intent
 }
 
 func (t *task) autoAgentIntent(s plan.Step) change {
-	return t.agentIntent(ModelRequest{Seq: t.model.seq, Binding: t.model.lockedBinding, MaxTurns: s.MaxTurns}, "")
+	return t.agentIntent(ModelRequest{Seq: t.model.seq, Binding: t.model.lockedBinding, MaxTurns: s.MaxTurns, Workspace: t.model.agent.workspace}, "")
 }
 
 func (t *task) agentResult(kind string, to Checkpoint) change {
 	c := t.change(kind, to)
 	c.Turn = t.model.agent.attempts
-	if t.Phase == "infer" {
+	if t.Phase == "infer" || t.Phase == "apply" {
 		c.IntentSeq = t.model.intentSeq
 	}
 	return c
@@ -93,6 +107,12 @@ func (t *task) agentFailure(s plan.Step, kind string, reason modelFailure, block
 		c.Error = "The model did not return a valid final answer or tool request."
 	case agentToolDenied:
 		c.Error = "The model requested a tool not allowed for this agent."
+	case workspaceDenied:
+		c.Error = "Workspace access failed. Check the grant, file, input and size limits."
+	case workspaceStale:
+		c.Error = "The reviewed file or check changed. No workspace action was applied."
+	case workspaceUnconfirmed:
+		c.Error = "Workspace action not confirmed. Inspect the file or checker before starting another run. No automatic retry."
 	case agentPromptLimit:
 		c.Turn++
 		c.Error = "The assembled agent prompt exceeded the model input limit."
@@ -136,12 +156,25 @@ func (r *run) nextAgent(t *task, s plan.Step) change {
 	return t.autoAgentIntent(s)
 }
 
+func (t *task) agentAnswer(s plan.Step, answer *string) change {
+	var c change
+	if s.ReviewFinal {
+		c = t.agentResult("agent.drafted", Checkpoint{"waiting", s.ID, "answer"})
+	} else {
+		c = t.agentResult("agent.completed", executable(s.NextStep))
+	}
+	c.Output = answer
+	return c
+}
+
 func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 	if s.Type != "agent" || t.model == nil || t.model.agent == nil {
 		return change{}, false
 	}
 	blocked := r.blocked(t)
 	switch t.Phase {
+	case "workspace", "apply":
+		return r.expectedWorkspace(t, s, c)
 	case "model":
 		if blocked {
 			break
@@ -169,8 +202,15 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 	case "infer":
 		finalTurn := t.model.agent.attempts == s.MaxTurns
 		switch c.Kind {
+		case "agent.proposed":
+			if !blocked && !finalTurn {
+				return t.expectedProposal(s, c)
+			}
 		case "agent.observed":
 			if !blocked && !finalTurn && c.Observation != nil {
+				if workspaceRead(c.Observation.Tool) {
+					return t.expectedRead(s, c.Observation)
+				}
 				o, err := agent.Observe(c.Observation.Tool, c.Observation.Input, s.Tools)
 				if err == nil {
 					expected := t.agentResult(c.Kind, Checkpoint{"waiting", s.ID, "agent"})
@@ -178,16 +218,14 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 					return expected, true
 				}
 			}
-		case "agent.completed":
+		case "agent.completed", "agent.drafted":
 			if !blocked && c.Output != nil && strings.TrimSpace(*c.Output) != "" && len(*c.Output) <= model.MaxOutputBytes {
 				// A recorded final must fit inside a feasible provider reply.
 				wire, err := json.Marshal(struct {
 					Final string `json:"final"`
 				}{*c.Output})
 				if err == nil && len(wire) <= model.MaxOutputBytes {
-					expected := t.agentResult(c.Kind, executable(s.NextStep))
-					expected.Output = c.Output
-					return expected, true
+					return t.agentAnswer(s, c.Output), true
 				}
 			}
 		case "agent.paused":
@@ -208,6 +246,10 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 					}
 				case agentToolDenied:
 					if !finalTurn {
+						return t.agentFailure(s, c.Kind, c.ModelReason, false), true
+					}
+				case workspaceDenied:
+					if !finalTurn && t.model.agent.workspace != "" {
 						return t.agentFailure(s, c.Kind, c.ModelReason, false), true
 					}
 				case agentInvalidReply, modelBindingChanged, modelUnauthorized, modelUsageLimit,
@@ -231,12 +273,34 @@ func (r *run) installAgent(t *task, seq int, c change) {
 	case "agent.intent":
 		if c.CommandID != "" {
 			r.recordModelCommand(c)
+			a.workspace = c.Model.Workspace
 			m.actor, m.lockedBinding = c.Actor, c.Model.Binding
 		}
 		m.intentSeq, m.attemptBinding = seq, c.Model.Binding
 		m.recovered, m.warning = false, ""
 		a.attempts = c.Turn
+	case "agent.drafted":
+		m.seq, m.intentSeq, m.recovered = seq, 0, false
+		a.draft = *c.Output
+	case "agent.accepted", "agent.declined", "agent.revised":
+		r.recordAgentReview(c)
+		switch c.Kind {
+		case "agent.accepted":
+			answer := a.draft
+			t.output = &answer
+		case "agent.revised":
+			a.pending, a.draft = nil, ""
+			a.history = append(a.history, *c.Observation)
+			a.prompt, m.seq = c.nextPrompt, seq
+		}
+	case "agent.proposed":
+		m.seq, m.intentSeq, m.recovered = seq, 0, false
+		a.pending = &workspaceAction{*c.Observation, *c.Proposal}
+	case "agent.approved", "agent.rejected":
+		r.recordWorkspaceCommand(c)
+		m.intentSeq, m.recovered = seq, false
 	case "agent.observed", "agent.uncertain", "agent.paused":
+		a.pending = nil
 		m.seq, m.intentSeq, m.recovered, m.warning = seq, 0, false, c.Error
 		if c.Observation != nil {
 			a.history = append(a.history, *c.Observation)
@@ -249,7 +313,7 @@ func (r *run) installAgent(t *task, seq int, c change) {
 	case "agent.completed":
 		t.output = c.Output
 	}
-	if t.Phase != "infer" && t.Phase != "agent" && t.Phase != "model" {
+	if t.Phase != "infer" && t.Phase != "agent" && t.Phase != "model" && t.Phase != "workspace" && t.Phase != "apply" && t.Phase != "answer" {
 		t.model = nil
 	}
 }
@@ -296,13 +360,13 @@ func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 		finish("agent.failed", agentToolDenied)
 	case err != nil:
 		finish("agent.failed", agentInvalidReply)
+	case observation != nil && workspace.IsTool(observation.Tool):
+		e.prepareWorkspaceLocked(r, t, s, *observation)
 	case observation != nil:
 		c := t.agentResult("agent.observed", Checkpoint{"waiting", s.ID, "agent"})
 		c.Observation = observation
 		e.commit(r, c)
 	default:
-		c := t.agentResult("agent.completed", executable(s.NextStep))
-		c.Output = &answer
-		e.commit(r, c)
+		e.commit(r, t.agentAnswer(s, &answer))
 	}
 }

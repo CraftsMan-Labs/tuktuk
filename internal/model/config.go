@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"net/url"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"tuktuk/internal/deployment"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
+	"tuktuk/internal/workspace"
 )
 
 const (
@@ -38,11 +40,12 @@ type config struct {
 }
 
 type grant struct {
-	Mode       string           `json:"mode"`
-	URL        string           `json:"url"`
-	Key        string           `json:"key"`
-	Models     []string         `json:"models"`
-	Inspection inspectionPolicy `json:"pii_patterns,omitzero"`
+	Mode       string                     `json:"mode"`
+	URL        string                     `json:"url"`
+	Key        string                     `json:"key"`
+	Models     []string                   `json:"models"`
+	Inspection inspectionPolicy           `json:"pii_patterns,omitzero"`
+	Workspaces map[string]workspace.Grant `json:"workspaces,omitempty"`
 }
 
 func load(root *os.Root) (*config, error) {
@@ -88,6 +91,13 @@ func load(root *os.Root) (*config, error) {
 			if !plan.ValidModelName(m) || (i != 0 && g.Models[i-1] == m) {
 				return nil, ErrConfig
 			}
+		}
+		for model, w := range g.Workspaces {
+			if g.Mode != "local" || !g.allows(model) || !w.Valid() {
+				return nil, ErrConfig
+			}
+			slices.Sort(w.Files)
+			slices.Sort(w.Tools)
 		}
 		c.Accounts[name] = g
 	}
@@ -166,7 +176,8 @@ func (p accountPolicy) checkGrant(g grant) error {
 }
 
 func (p accountPolicy) same(other accountPolicy, g grant) bool {
-	return p.deployment == other.deployment && (g.Mode == "local" || p.configured == other.configured)
+	return p.deployment == other.deployment &&
+		(g.Mode == "local" && len(g.Workspaces) == 0 || p.configured == other.configured)
 }
 
 func (g grant) allows(name string) bool {
@@ -176,7 +187,19 @@ func (g grant) allows(name string) bool {
 
 func (g grant) same(other grant) bool {
 	return g.Mode == other.Mode && g.URL == other.URL && g.Key == other.Key &&
-		slices.Equal(g.Models, other.Models) && g.Inspection.same(other.Inspection)
+		slices.Equal(g.Models, other.Models) && g.Inspection.same(other.Inspection) &&
+		maps.EqualFunc(g.Workspaces, other.Workspaces, sameWorkspace)
+}
+
+func sameWorkspace(a, b workspace.Grant) bool {
+	if a.ID != b.ID || !slices.Equal(a.Files, b.Files) || !slices.Equal(a.Tools, b.Tools) {
+		return false
+	}
+	if a.Check == nil || b.Check == nil {
+		return a.Check == b.Check
+	}
+	return a.Check.Path == b.Check.Path && a.Check.SHA256 == b.Check.SHA256 &&
+		slices.Equal(a.Check.Args, b.Check.Args)
 }
 
 // Initialize the fingerprint key atomically. The server already holds the

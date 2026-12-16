@@ -97,6 +97,7 @@ type ModelRequest struct {
 	Binding   string `json:"binding"`
 	CommandID string `json:"commandId"`
 	MaxTurns  int    `json:"maxTurns,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
 }
 
 func (c ModelRequest) valid() bool {
@@ -104,9 +105,10 @@ func (c ModelRequest) valid() bool {
 }
 
 type modelAttempt struct {
-	Seq      int    `json:"seq"`
-	Binding  string `json:"binding"`
-	MaxTurns int    `json:"maxTurns,omitempty"`
+	Seq       int    `json:"seq"`
+	Binding   string `json:"binding"`
+	MaxTurns  int    `json:"maxTurns,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
 }
 
 type modelState struct {
@@ -166,7 +168,7 @@ func (r *run) modelIntent(t *task, s plan.Step, actor string, c ModelRequest) (c
 	if locked := t.model.lockedBinding; locked != "" && c.Binding != locked {
 		return change{}, false
 	}
-	if c.MaxTurns != s.MaxTurns {
+	if c.MaxTurns != s.MaxTurns || !validWorkspaceConsent(t, s, c.Workspace) {
 		return change{}, false
 	}
 	if s.Type == "agent" {
@@ -182,7 +184,7 @@ func (r *run) modelIntent(t *task, s plan.Step, actor string, c ModelRequest) (c
 }
 
 func (c change) modelRequest() ModelRequest {
-	return ModelRequest{TaskID: c.TaskID, Seq: c.Model.Seq, Binding: c.Model.Binding, CommandID: c.CommandID, MaxTurns: c.Model.MaxTurns}
+	return ModelRequest{TaskID: c.TaskID, Seq: c.Model.Seq, Binding: c.Model.Binding, CommandID: c.CommandID, MaxTurns: c.Model.MaxTurns, Workspace: c.Model.Workspace}
 }
 
 func (r *run) recordModelCommand(c change) {
@@ -309,7 +311,7 @@ func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (
 	var text string
 	var err error
 	if s.Type == "agent" {
-		text, err = model.InferAgent(ctx, e.root, s.Account, s.Model, prompt, binding, s.Prompt, history)
+		text, err = model.InferAgent(ctx, e.root, s.Account, s.Model, prompt, binding, s.Prompt, history, s.Tools, m.agent.workspace)
 	} else {
 		text, err = model.Infer(ctx, e.root, s.Account, s.Model, prompt, binding)
 	}

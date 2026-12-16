@@ -97,3 +97,22 @@ func (a *api) runModel(w http.ResponseWriter, r *http.Request) {
 	v, err := a.engine.Model(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
+
+func (a *api) workspaceDecision(w http.ResponseWriter, r *http.Request) {
+	var c engine.WorkspaceDecision
+	if !decode(w, r, 2048, &c) {
+		return
+	}
+	v, err := a.engine.DecideWorkspace(policy.Operator, r.PathValue("id"), c)
+	reply(w, v, err)
+}
+
+func (a *api) agentReview(w http.ResponseWriter, r *http.Request) {
+	var c engine.AgentReview
+	// Allow any valid JSON escaping of at most 2048 decoded feedback bytes.
+	if !decode(w, r, 16<<10, &c) {
+		return
+	}
+	v, err := a.engine.ReviewAgent(policy.Operator, r.PathValue("id"), c)
+	reply(w, v, err)
+}

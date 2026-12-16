@@ -11,6 +11,7 @@ import (
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
 	"tuktuk/internal/store"
+	"tuktuk/internal/workspace"
 )
 
 type Checkpoint struct {
@@ -59,36 +60,39 @@ type Approval struct {
 	Prompt      string `json:"prompt"`
 }
 type change struct {
-	Version     int                `json:"version"`
-	TaskID      string             `json:"taskId"`
-	Kind        string             `json:"kind"`
-	From        Checkpoint         `json:"from"`
-	To          Checkpoint         `json:"to"`
-	Prompt      string             `json:"prompt,omitempty"`
-	Error       string             `json:"error,omitempty"`
-	Actor       string             `json:"actor,omitempty"`
-	CommandID   string             `json:"commandId,omitempty"`
-	ApprovalSeq int                `json:"approvalSeq,omitzero"`
-	Decision    string             `json:"decision,omitempty"`
-	Signal      *signalData        `json:"signal,omitempty"`
-	Wait        signalWait         `json:"wait,omitzero"`
-	ReceiptSeq  int                `json:"receiptSeq,omitzero"`
-	ExpiredAt   *time.Time         `json:"expiredAt,omitempty"`
-	Children    []string           `json:"children,omitempty"`
-	Join        string             `json:"join,omitempty"`
-	WinnerID    string             `json:"winnerId,omitempty"`
-	Outcome     string             `json:"outcome,omitempty"`
-	Effect      *effect.Intent     `json:"effect,omitempty"`
-	IntentSeq   int                `json:"intentSeq,omitzero"`
-	Resolution  string             `json:"resolution,omitempty"`
-	Review      *Review            `json:"review,omitempty"`
-	Gate        *effect.Gate       `json:"gate,omitempty"`
-	Body        jsontext.Value     `json:"body,omitzero"`
-	Model       *modelAttempt      `json:"model,omitempty"`
-	Turn        int                `json:"turn,omitzero"`
-	Observation *agent.Observation `json:"observation,omitempty"`
-	Output      *string            `json:"output,omitempty"`
-	ModelReason modelFailure       `json:"modelFailure,omitempty"`
+	Version     int                 `json:"version"`
+	TaskID      string              `json:"taskId"`
+	Kind        string              `json:"kind"`
+	From        Checkpoint          `json:"from"`
+	To          Checkpoint          `json:"to"`
+	Prompt      string              `json:"prompt,omitempty"`
+	Error       string              `json:"error,omitempty"`
+	Actor       string              `json:"actor,omitempty"`
+	CommandID   string              `json:"commandId,omitempty"`
+	ApprovalSeq int                 `json:"approvalSeq,omitzero"`
+	Decision    string              `json:"decision,omitempty"`
+	Signal      *signalData         `json:"signal,omitempty"`
+	Wait        signalWait          `json:"wait,omitzero"`
+	ReceiptSeq  int                 `json:"receiptSeq,omitzero"`
+	ExpiredAt   *time.Time          `json:"expiredAt,omitempty"`
+	Children    []string            `json:"children,omitempty"`
+	Join        string              `json:"join,omitempty"`
+	WinnerID    string              `json:"winnerId,omitempty"`
+	Outcome     string              `json:"outcome,omitempty"`
+	Effect      *effect.Intent      `json:"effect,omitempty"`
+	IntentSeq   int                 `json:"intentSeq,omitzero"`
+	Resolution  string              `json:"resolution,omitempty"`
+	Review      *Review             `json:"review,omitempty"`
+	Gate        *effect.Gate        `json:"gate,omitempty"`
+	Body        jsontext.Value      `json:"body,omitzero"`
+	Model       *modelAttempt       `json:"model,omitempty"`
+	Turn        int                 `json:"turn,omitzero"`
+	Observation *agent.Observation  `json:"observation,omitempty"`
+	Output      *string             `json:"output,omitempty"`
+	ModelReason modelFailure        `json:"modelFailure,omitempty"`
+	Workspace   string              `json:"workspace,omitempty"`
+	Proposal    *workspace.Proposal `json:"proposal,omitempty"`
+	nextPrompt  string              // Derived during revision validation, never journaled.
 }
 
 func executable(step string) Checkpoint { return Checkpoint{"pending", step, "execute"} }
@@ -179,7 +183,7 @@ func (r *run) replay(event store.Event) error {
 		t.recoverEffect = true
 	}
 	r.install(event, expected)
-	if expected.Kind == "model.intent" || expected.Kind == "agent.intent" || expected.Kind == "agent.observed" {
+	if expected.Kind == "model.intent" || expected.Kind == "agent.intent" || expected.Kind == "agent.observed" || expected.Kind == "agent.approved" {
 		t.model.recovered = true
 	}
 	return nil
@@ -195,7 +199,10 @@ func (r *run) expected(t *task, c change) (change, bool) {
 		return r.expectedEffect(t, s, c)
 	case "model.intent", "model.completed", "model.paused", "model.uncertain":
 		return r.expectedModel(t, s, c)
-	case "agent.intent", "agent.observed", "agent.completed", "agent.failed", "agent.uncertain", "agent.paused":
+	case "agent.accepted", "agent.declined", "agent.revised":
+		return r.agentReview(t, c.Actor, c.reviewRequest())
+	case "agent.intent", "agent.observed", "agent.completed", "agent.failed", "agent.uncertain", "agent.paused",
+		"agent.proposed", "agent.approved", "agent.rejected", "agent.drafted":
 		return r.expectedAgent(t, s, c)
 	}
 	if expected, ok := r.control(t); ok {
@@ -265,7 +272,7 @@ func (r *run) install(event store.Event, c change) {
 	if c.To.State == "completing" || c.Kind == "task.completing" {
 		t.outcome = c.Outcome
 		t.stopping = t.stopping || (c.Kind == "task.completing" && (c.Actor != "" || c.WinnerID != ""))
-		t.stopping = t.stopping || c.Outcome == "failed" && (c.Kind == "agent.failed" || c.Kind == "agent.uncertain")
+		t.stopping = t.stopping || c.Kind == "agent.rejected" || c.Kind == "agent.declined" || c.Outcome == "failed" && (c.Kind == "agent.failed" || c.Kind == "agent.uncertain")
 	}
 	if c.Kind == "task.completing" && c.Actor != "" {
 		if r.cancellations == nil {
@@ -292,7 +299,7 @@ func (r *run) updateStatus() {
 		return
 	}
 	for _, t := range r.tasks {
-		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model") && !r.blocked(t)) {
+		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model" || t.Phase == "workspace" || t.Phase == "answer") && !r.blocked(t)) {
 			r.Status = "pending"
 			return
 		}

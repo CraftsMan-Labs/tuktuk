@@ -16,8 +16,24 @@ func TestAgentPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if step := p.Steps["ask"]; step.MaxTurns != 8 || strings.Join(step.Tools, ",") != "calculate,text_stats" {
-		t.Fatalf("wrong limits or tools: %+v", step)
+	if step := p.Steps["ask"]; step.MaxTurns != 8 || strings.Join(step.Tools, ",") != "calculate,text_stats" || step.ReviewFinal {
+		t.Fatalf("wrong agent defaults: %+v", step)
+	}
+	reviewed := strings.TrimSuffix(agentStep, "}") + `,"reviewFinal":true}`
+	p, err = Parse([]byte(start + reviewed + end))
+	if err != nil {
+		t.Fatalf("rejected reviewed agent: %v", err)
+	}
+	if !p.Steps["ask"].ReviewFinal {
+		t.Fatal("reviewed agent does not require review")
+	}
+	const model = `{"id":"ask","type":"model","account":"lab","model":"demo","prompt":"goal","next":"done","reviewFinal":true}`
+	if _, err := Parse([]byte(start + model + end)); err == nil {
+		t.Fatal("accepted reviewFinal on a non-agent step")
+	}
+	coding := strings.Replace(agentStep, `"text_stats"`, `"read_file","search","go_diagnostics","edit_file","run_check"`, 1)
+	if _, err := Parse([]byte(start + coding + end)); err != nil {
+		t.Fatalf("mixed workspace and pure tools: %v", err)
 	}
 	limit := strings.Replace(agentStep, `"goal"`, `"`+strings.Repeat("é", agent.MaxGoalBytes/2)+`"`, 1)
 	limit = strings.Replace(limit, `"maxTurns":8`, `"maxTurns":2`, 1)
@@ -30,6 +46,7 @@ func TestAgentPlan(t *testing.T) {
 		{"empty", `["calculate","text_stats"]`, `[]`},
 		{"null tools", `["calculate","text_stats"]`, `null`},
 		{"duplicate", `"calculate","text_stats"`, `"calculate","calculate"`},
+		{"duplicate workspace tool", `"text_stats"`, `"search","read_file","search"`},
 		{"unknown", `"calculate"`, `"network"`},
 		{"no turns", `,"maxTurns":8`, ""},
 		{"low turns", `"maxTurns":8`, `"maxTurns":1`},
@@ -37,6 +54,12 @@ func TestAgentPlan(t *testing.T) {
 		{"fractional turns", `"maxTurns":8`, `"maxTurns":2.5`},
 		{"wrong variant", `"maxTurns":8`, `"children":null`},
 		{"extra null", `"next":`, `"action":null,"next":`},
+		{"false review", `"next":`, `"reviewFinal":false,"next":`},
+		{"null review", `"next":`, `"reviewFinal":null,"next":`},
+		{"string review", `"next":`, `"reviewFinal":"true","next":`},
+		{"numeric review", `"next":`, `"reviewFinal":1,"next":`},
+		{"duplicate review", `"next":`, `"reviewFinal":true,"reviewFinal":true,"next":`},
+		{"review substitutes for required member", `"maxTurns":8`, `"reviewFinal":true`},
 		{"invalid account", `"lab"`, `"http://localhost"`},
 		{"invalid model", `"local/demo:latest"`, `"bad name"`},
 		{"missing next", `,"next":"done"`, ""},
