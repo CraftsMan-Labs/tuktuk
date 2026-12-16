@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
@@ -81,12 +82,13 @@ func modelFailureReason(err error) modelFailure {
 }
 
 type ModelPreview struct {
-	Account string `json:"account"`
-	Model   string `json:"model"`
-	Prompt  string `json:"prompt"`
-	Seq     int    `json:"seq"`
-	Binding string `json:"binding,omitempty"`
-	Warning string `json:"warning,omitempty"`
+	Account string         `json:"account"`
+	Model   string         `json:"model"`
+	Prompt  string         `json:"prompt"`
+	Seq     int            `json:"seq"`
+	Binding string         `json:"binding,omitempty"`
+	Warning string         `json:"warning,omitempty"`
+	Agent   *agent.Preview `json:"agent,omitempty"`
 }
 
 type ModelRequest struct {
@@ -94,6 +96,7 @@ type ModelRequest struct {
 	Seq       int    `json:"seq"`
 	Binding   string `json:"binding"`
 	CommandID string `json:"commandId"`
+	MaxTurns  int    `json:"maxTurns,omitempty"`
 }
 
 func (c ModelRequest) valid() bool {
@@ -101,8 +104,9 @@ func (c ModelRequest) valid() bool {
 }
 
 type modelAttempt struct {
-	Seq     int    `json:"seq"`
-	Binding string `json:"binding"`
+	Seq      int    `json:"seq"`
+	Binding  string `json:"binding"`
+	MaxTurns int    `json:"maxTurns,omitempty"`
 }
 
 type modelState struct {
@@ -114,6 +118,7 @@ type modelState struct {
 	actor          string
 	recovered      bool
 	cancel         context.CancelFunc
+	agent          *agentState
 }
 
 func (e *Engine) Model(actor, id string, c ModelRequest) (View, error) {
@@ -161,10 +166,30 @@ func (r *run) modelIntent(t *task, s plan.Step, actor string, c ModelRequest) (c
 	if locked := t.model.lockedBinding; locked != "" && c.Binding != locked {
 		return change{}, false
 	}
+	if c.MaxTurns != s.MaxTurns {
+		return change{}, false
+	}
+	if s.Type == "agent" {
+		if t.model.agent.attempts >= s.MaxTurns || t.model.agent.promptTooLarge() {
+			return change{}, false
+		}
+		return t.agentIntent(c, actor), true
+	}
 	intent := t.change("model.intent", Checkpoint{"waiting", s.ID, "infer"})
-	intent.Model = &modelAttempt{c.Seq, c.Binding}
+	intent.Model = &modelAttempt{Seq: c.Seq, Binding: c.Binding}
 	intent.Actor, intent.CommandID = actor, c.CommandID
 	return intent, true
+}
+
+func (c change) modelRequest() ModelRequest {
+	return ModelRequest{TaskID: c.TaskID, Seq: c.Model.Seq, Binding: c.Model.Binding, CommandID: c.CommandID, MaxTurns: c.Model.MaxTurns}
+}
+
+func (r *run) recordModelCommand(c change) {
+	if r.modelCommands == nil {
+		r.modelCommands = make(map[command]ModelRequest)
+	}
+	r.modelCommands[command{c.Actor, c.CommandID}] = c.modelRequest()
 }
 
 func (t *task) modelResult(s plan.Step, kind string, output *string, failure modelFailure) change {
@@ -182,11 +207,14 @@ func (t *task) modelResult(s plan.Step, kind string, output *string, failure mod
 }
 
 func (r *run) expectedModel(t *task, s plan.Step, c change) (change, bool) {
+	if s.Type != "model" {
+		return change{}, false
+	}
 	if c.Kind == "model.intent" {
 		if c.Model == nil {
 			return change{}, false
 		}
-		request := ModelRequest{t.id, c.Model.Seq, c.Model.Binding, c.CommandID}
+		request := c.modelRequest()
 		if _, used := r.modelCommands[command{c.Actor, c.CommandID}]; !request.valid() || used {
 			return change{}, false
 		}
@@ -213,14 +241,15 @@ func (r *run) expectedModel(t *task, s plan.Step, c change) (change, bool) {
 }
 
 func (r *run) installModel(t *task, seq int, c change) {
+	if c.Kind == "agent.requested" || t.model != nil && t.model.agent != nil {
+		r.installAgent(t, seq, c)
+		return
+	}
 	switch c.Kind {
 	case "model.requested":
 		t.model = &modelState{seq: seq}
 	case "model.intent":
-		if r.modelCommands == nil {
-			r.modelCommands = make(map[command]ModelRequest)
-		}
-		r.modelCommands[command{c.Actor, c.CommandID}] = ModelRequest{t.id, c.Model.Seq, c.Model.Binding, c.CommandID}
+		r.recordModelCommand(c)
 		t.model.attemptBinding, t.model.intentSeq, t.model.actor = c.Model.Binding, seq, c.Actor
 	case "model.uncertain", "model.paused":
 		binding := t.model.lockedBinding
@@ -252,16 +281,7 @@ func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 	case !policy.Check(m.actor, "model:infer", s.Account).Allowed:
 		failure = modelUnauthorized
 	default:
-		binding := m.attemptBinding
-		ctx, cancel := context.WithCancel(context.Background())
-		r.activeModel, m.cancel = t, cancel
-		r.mu.Unlock()
-		// Infer rechecks identity, consent, destination and catalog against
-		// this preview. Only the pinned static prompt crosses the boundary.
-		text, err := model.Infer(ctx, e.root, s.Account, s.Model, s.Prompt, binding)
-		cancel()
-		r.mu.Lock()
-		r.activeModel, m.cancel = nil, nil
+		text, err := e.inferModelLocked(r, t, s, s.Prompt)
 		if err == nil {
 			kind, output = "model.completed", &text
 		} else {
@@ -272,4 +292,29 @@ func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 		}
 	}
 	e.commit(r, t.modelResult(s, kind, output, failure))
+}
+
+func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (string, error) {
+	m := t.model
+	ctx, cancel := context.WithCancel(context.Background())
+	r.activeModel, m.cancel = t, cancel
+	binding := m.attemptBinding
+	var history []agent.Observation
+	if m.agent != nil {
+		history = m.agent.history
+	}
+	r.mu.Unlock()
+	// Infer rechecks the account, destination, catalog and policy, and
+	// inspects the full input for this exact binding before sending.
+	var text string
+	var err error
+	if s.Type == "agent" {
+		text, err = model.InferAgent(ctx, e.root, s.Account, s.Model, prompt, binding, s.Prompt, history)
+	} else {
+		text, err = model.Infer(ctx, e.root, s.Account, s.Model, prompt, binding)
+	}
+	cancel()
+	r.mu.Lock()
+	r.activeModel, m.cancel = nil, nil
+	return text, err
 }

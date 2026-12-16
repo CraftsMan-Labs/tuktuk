@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"tuktuk/internal/agent"
 	"tuktuk/internal/home"
 )
 
@@ -37,6 +39,8 @@ type Step struct {
 	Prompt    string         `json:"prompt"`
 	Account   string         `json:"account"`
 	Model     string         `json:"model"`
+	Tools     []string       `json:"tools"`
+	MaxTurns  int            `json:"maxTurns"`
 	OnApprove string         `json:"onApprove"`
 	Signal    string         `json:"signal"`
 	Key       string         `json:"key"`
@@ -159,6 +163,11 @@ func Parse(data []byte) (*Plan, error) {
 		case "model":
 			valid = len(members) == 6 && ValidID(s.Account) && ValidModelName(s.Model) &&
 				len(s.Prompt) <= MaxModelPromptBytes && strings.TrimSpace(s.Prompt) != "" && ValidID(s.NextStep)
+		case "agent":
+			valid = len(members) == 8 && ValidID(s.Account) && ValidModelName(s.Model) &&
+				len(s.Prompt) <= agent.MaxGoalBytes && strings.TrimSpace(s.Prompt) != "" &&
+				agent.ValidTools(s.Tools) && s.MaxTurns >= agent.MinTurns && s.MaxTurns <= agent.MaxTurns &&
+				ValidID(s.NextStep) && len(agent.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)) <= agent.MaxPromptBytes
 		case "signal":
 			pair := [2]string{s.Signal, s.Key}
 			valid = ValidID(s.Signal) && ValidID(s.Key) && ValidID(s.OnSignal) && !signals[pair]

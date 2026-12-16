@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/effect"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
@@ -58,34 +59,36 @@ type Approval struct {
 	Prompt      string `json:"prompt"`
 }
 type change struct {
-	Version     int            `json:"version"`
-	TaskID      string         `json:"taskId"`
-	Kind        string         `json:"kind"`
-	From        Checkpoint     `json:"from"`
-	To          Checkpoint     `json:"to"`
-	Prompt      string         `json:"prompt,omitempty"`
-	Error       string         `json:"error,omitempty"`
-	Actor       string         `json:"actor,omitempty"`
-	CommandID   string         `json:"commandId,omitempty"`
-	ApprovalSeq int            `json:"approvalSeq,omitzero"`
-	Decision    string         `json:"decision,omitempty"`
-	Signal      *signalData    `json:"signal,omitempty"`
-	Wait        signalWait     `json:"wait,omitzero"`
-	ReceiptSeq  int            `json:"receiptSeq,omitzero"`
-	ExpiredAt   *time.Time     `json:"expiredAt,omitempty"`
-	Children    []string       `json:"children,omitempty"`
-	Join        string         `json:"join,omitempty"`
-	WinnerID    string         `json:"winnerId,omitempty"`
-	Outcome     string         `json:"outcome,omitempty"`
-	Effect      *effect.Intent `json:"effect,omitempty"`
-	IntentSeq   int            `json:"intentSeq,omitzero"`
-	Resolution  string         `json:"resolution,omitempty"`
-	Review      *Review        `json:"review,omitempty"`
-	Gate        *effect.Gate   `json:"gate,omitempty"`
-	Body        jsontext.Value `json:"body,omitzero"`
-	Model       *modelAttempt  `json:"model,omitempty"`
-	Output      *string        `json:"output,omitempty"`
-	ModelReason modelFailure   `json:"modelFailure,omitempty"`
+	Version     int                `json:"version"`
+	TaskID      string             `json:"taskId"`
+	Kind        string             `json:"kind"`
+	From        Checkpoint         `json:"from"`
+	To          Checkpoint         `json:"to"`
+	Prompt      string             `json:"prompt,omitempty"`
+	Error       string             `json:"error,omitempty"`
+	Actor       string             `json:"actor,omitempty"`
+	CommandID   string             `json:"commandId,omitempty"`
+	ApprovalSeq int                `json:"approvalSeq,omitzero"`
+	Decision    string             `json:"decision,omitempty"`
+	Signal      *signalData        `json:"signal,omitempty"`
+	Wait        signalWait         `json:"wait,omitzero"`
+	ReceiptSeq  int                `json:"receiptSeq,omitzero"`
+	ExpiredAt   *time.Time         `json:"expiredAt,omitempty"`
+	Children    []string           `json:"children,omitempty"`
+	Join        string             `json:"join,omitempty"`
+	WinnerID    string             `json:"winnerId,omitempty"`
+	Outcome     string             `json:"outcome,omitempty"`
+	Effect      *effect.Intent     `json:"effect,omitempty"`
+	IntentSeq   int                `json:"intentSeq,omitzero"`
+	Resolution  string             `json:"resolution,omitempty"`
+	Review      *Review            `json:"review,omitempty"`
+	Gate        *effect.Gate       `json:"gate,omitempty"`
+	Body        jsontext.Value     `json:"body,omitzero"`
+	Model       *modelAttempt      `json:"model,omitempty"`
+	Turn        int                `json:"turn,omitzero"`
+	Observation *agent.Observation `json:"observation,omitempty"`
+	Output      *string            `json:"output,omitempty"`
+	ModelReason modelFailure       `json:"modelFailure,omitempty"`
 }
 
 func executable(step string) Checkpoint { return Checkpoint{"pending", step, "execute"} }
@@ -135,6 +138,10 @@ func (r *run) execute(t *task, expiredAt *time.Time) (change, bool) {
 		c := t.change("model.requested", Checkpoint{"waiting", s.ID, "model"})
 		c.Prompt = s.Prompt
 		return c, true
+	case "agent":
+		c := t.change("agent.requested", Checkpoint{"waiting", s.ID, "model"})
+		c.Prompt = agent.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)
+		return c, true
 	case "end":
 		kind := "completed"
 		if t.hasLiveChildren() {
@@ -172,7 +179,7 @@ func (r *run) replay(event store.Event) error {
 		t.recoverEffect = true
 	}
 	r.install(event, expected)
-	if expected.Kind == "model.intent" {
+	if expected.Kind == "model.intent" || expected.Kind == "agent.intent" || expected.Kind == "agent.observed" {
 		t.model.recovered = true
 	}
 	return nil
@@ -188,6 +195,8 @@ func (r *run) expected(t *task, c change) (change, bool) {
 		return r.expectedEffect(t, s, c)
 	case "model.intent", "model.completed", "model.paused", "model.uncertain":
 		return r.expectedModel(t, s, c)
+	case "agent.intent", "agent.observed", "agent.completed", "agent.failed", "agent.uncertain", "agent.paused":
+		return r.expectedAgent(t, s, c)
 	}
 	if expected, ok := r.control(t); ok {
 		return expected, true
@@ -256,6 +265,7 @@ func (r *run) install(event store.Event, c change) {
 	if c.To.State == "completing" || c.Kind == "task.completing" {
 		t.outcome = c.Outcome
 		t.stopping = t.stopping || (c.Kind == "task.completing" && (c.Actor != "" || c.WinnerID != ""))
+		t.stopping = t.stopping || c.Outcome == "failed" && (c.Kind == "agent.failed" || c.Kind == "agent.uncertain")
 	}
 	if c.Kind == "task.completing" && c.Actor != "" {
 		if r.cancellations == nil {

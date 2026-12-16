@@ -364,11 +364,8 @@ func (r *run) view(after int) View {
 			review := t.review.Review
 			public.Review = &review
 		}
-		if t.Phase == "model" && !r.blocked(t) {
-			public.Model = &ModelPreview{
-				Account: s.Account, Model: s.Model, Prompt: s.Prompt, Seq: t.model.seq,
-				Binding: t.model.lockedBinding, Warning: t.model.warning,
-			}
+		if t.model != nil && !r.blocked(t) {
+			public.Model = t.model.preview(s, t.Phase)
 		}
 		if t.output != nil {
 			text := *t.output

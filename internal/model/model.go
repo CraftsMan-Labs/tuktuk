@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/deployment"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/siwc"
@@ -153,6 +154,16 @@ func Infer(ctx context.Context, root *os.Root, account, name, prompt, binding st
 }
 
 func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt, binding string) (string, error) {
+	return s.inferTurn(ctx, root, account, name, prompt, binding, "", nil)
+}
+
+// InferAgent inspects both the assembled prompt and the original text fields.
+// JSON quoting can otherwise hide delimiters or bypass anchored patterns.
+func InferAgent(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation) (string, error) {
+	return providers.inferTurn(ctx, root, account, name, prompt, binding, goal, history)
+}
+
+func (s service) inferTurn(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation) (string, error) {
 	if !ValidBinding(binding) {
 		return "", ErrBinding
 	}
@@ -171,6 +182,14 @@ func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt
 	}
 	if !g.allows(name) {
 		return "", ErrNotAllowed
+	}
+	if goal != "" && g.Inspection.matches(goal) {
+		return "", ErrSensitiveInput
+	}
+	for _, observation := range history {
+		if g.Inspection.matches(observation.Input) || g.Inspection.matches(observation.Result) {
+			return "", ErrSensitiveInput
+		}
 	}
 	turn, err := prepareTurn(g, name, prompt)
 	if err != nil {

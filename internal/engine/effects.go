@@ -162,8 +162,23 @@ func (e *Engine) dispatchOne(r *run) bool {
 			e.dispatchLocked(r, t, t.approvedStep(r.plan.Steps[t.StepID]))
 			return true
 		case "infer":
-			e.dispatchModelLocked(r, t, r.plan.Steps[t.StepID])
+			s := r.plan.Steps[t.StepID]
+			if s.Type == "agent" {
+				e.dispatchAgentLocked(r, t, s)
+			} else {
+				e.dispatchModelLocked(r, t, s)
+			}
 			return true
+		case "agent":
+			if !r.blocked(t) {
+				e.commit(r, r.nextAgent(t, r.plan.Steps[t.StepID]))
+				return true
+			}
+		case "model":
+			if t.model.agent != nil && !r.blocked(t) && t.model.agent.promptTooLarge() {
+				e.commit(r, t.agentFailure(r.plan.Steps[t.StepID], "agent.failed", agentPromptLimit, false))
+				return true
+			}
 		}
 	}
 	for _, t := range r.tasks {
