@@ -1,4 +1,4 @@
-import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount } from "./state.js";
+import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount, type AgentPreview, type Observation } from "./state.js";
 
 const get = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
@@ -29,14 +29,17 @@ function runBadge(run: Summary, current?: Run) {
   if (run.status==="pending" && current?.id===run.id) {
     if (current.tasks.some(task => task.phase==="reconcile")) return badge("pending","Awaiting effect resolution");
     if (current.tasks.some(pendingReview)) return badge("pending","Awaiting effect review");
+    if (current.tasks.some(task => task.phase==="model" && task.model?.agent)) return badge("pending","Awaiting agent authorization");
     if (current.tasks.some(task => task.phase==="model")) return badge("pending","Awaiting model authorization");
     if (current.tasks.some(task => task.approval)) return badge("pending","Awaiting approval");
+    if (current.tasks.some(task => task.phase==="agent" || (task.phase==="infer" && task.model?.agent))) return badge("running","Agent in progress");
     if (current.tasks.some(task => task.phase==="infer")) return badge("running","Model request in progress");
   }
   return badge(run.status);
 }
 
 function taskBadge(task: Task) {
+  if (task.phase==="agent") return el("span","Agent in progress","status waiting");
   switch (task.state) {
     case "pending": return el("span","Runnable","status running");
     case "waiting":
@@ -45,8 +48,10 @@ function taskBadge(task: Task) {
         case "effect": return el("span","Awaiting effect confirmation","status waiting");
         case "reconcile": return badge("pending","Awaiting effect resolution");
         case "review": return badge("pending","Awaiting effect review");
-        case "model": return badge("pending",task.model?.binding ? "Model outcome uncertain" : "Awaiting model authorization");
-        case "infer": return el("span","Model request in progress","status waiting");
+        case "model": return badge("pending",task.model?.agent
+          ? (task.model.binding ? "Awaiting agent continuation" : "Awaiting agent authorization")
+          : (task.model?.binding ? "Model outcome uncertain" : "Awaiting model authorization"));
+        case "infer": return el("span",task.model?.agent ? "Agent turn in progress" : "Model request in progress","status waiting");
         default: return badge("pending","Awaiting approval");
       }
     case "sleeping": return el("span","Waiting for signal","status waiting");
@@ -357,7 +362,7 @@ interface ModelAttempt {
 }
 interface ModelCard {
   panel: HTMLElement;
-  update(): void;
+  update?(): void;
 }
 const modelAttempts = new Map<string,ModelAttempt>();
 const modelKey = (runId: string, taskId: string) => `${runId}:${taskId}`;
@@ -372,8 +377,8 @@ function modelText(text: string, label: string) {
 const hiddenPromptChar = /(?![ \n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}]/u;
 const jsonPromptChar = new RegExp(`${/["\\\n\t]/.source}|${hiddenPromptChar.source}`,"gu");
 
-function modelPrompt(text: string) {
-  if (!hiddenPromptChar.test(text)) return modelText(text,"Exact model prompt");
+function modelPrompt(text: string, label = "Exact model prompt", sent = true) {
+  if (!hiddenPromptChar.test(text)) return modelText(text,label);
   const json = `"${text.replace(jsonPromptChar,char => {
     switch (char) {
       case '"': return '\\"';
@@ -387,8 +392,10 @@ function modelPrompt(text: string) {
   })}"`;
   const view = el("div");
   view.append(
-    el("p","Shown as a JSON string so hidden characters are visible as Unicode escapes. TukTuk sends the original text, not this representation.","model-prompt-note"),
-    modelText(json,"Exact model prompt as a JSON string"),
+    el("p",sent
+      ? "Shown as a JSON string so hidden characters are visible as Unicode escapes. TukTuk sends the original text, not this representation."
+      : "Shown as a JSON string so hidden characters are visible as Unicode escapes.","model-prompt-note"),
+    modelText(json,`${label} as a JSON string`),
   );
   return view;
 }
@@ -415,9 +422,52 @@ function modelEvidence(account: ModelAccount, name?: string) {
   return list;
 }
 
+function agentScope({turn,maxTurns,tools}: AgentPreview) {
+  const scope = el("dl","","model-evidence");
+  evidenceField(scope,"Current turn",el("strong",`${turn} of ${maxTurns}`));
+  evidenceField(scope,"Total turn budget",el("strong",String(maxTurns)));
+  const toolList = el("ul","","agent-tools");
+  toolList.setAttribute("role","list");
+  for (const tool of tools) {
+    const item = el("li");
+    item.append(el("code",tool));
+    toolList.append(item);
+  }
+  evidenceField(scope,"Allowed local tools",toolList,true);
+  return scope;
+}
+
+function agentObservation({tool,input,result}: Observation) {
+  const evidence = el("dl","","agent-observation");
+  evidenceField(evidence,"Tool",el("code",tool),true);
+  evidenceField(evidence,"Input",modelPrompt(input,"Exact tool input",false),true);
+  evidenceField(evidence,"Result",modelPrompt(result,"Recorded tool result",false),true);
+  return evidence;
+}
+
+function agentHistory({history}: AgentPreview) {
+  if (!history.length) return;
+  const section = el("div","","agent-history");
+  const list = el("ul");
+  for (const observation of history) {
+    const item = el("li");
+    item.append(agentObservation(observation));
+    list.append(item);
+  }
+  section.append(el("h5","Recorded tool observations"),list);
+  return section;
+}
+
+const agentPromptTitle = (turn: number) => `Exact prompt for turn ${turn}`;
+
 function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   const panel = el("section","","task-model");
-  const heading = el("h4",model.binding ? "Model outcome uncertain" : "Model request");
+  const agent = model.agent;
+  const awaiting = task.phase==="model";
+  if (!awaiting) panel.classList.add("agent-progress");
+  const heading = el("h4",agent
+    ? (awaiting ? (model.binding ? "Agent continuation" : "Bounded agent request") : "Agent in progress")
+    : (model.binding ? "Model outcome uncertain" : "Model request"));
   heading.id = modelHeading(task.id);
   heading.tabIndex = -1;
   heading.dataset.focusKey = heading.id;
@@ -425,8 +475,15 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   panel.setAttribute("aria-labelledby",heading.id);
   const pinned = el("p","","model-reference");
   pinned.append(el("code",model.account)," / ",el("code",model.model));
-  const warning = el("p",model.warning || (model.binding ? "The previous request may have run. Retrying may bill you twice." : ""),"model-warning");
+  const warning = el("p",model.warning || (!agent && model.binding ? "The previous request may have run. Retrying may bill you twice." : ""),"model-warning");
   warning.hidden = !warning.textContent;
+  panel.append(heading,pinned,warning);
+  if (agent) panel.append(agentScope(agent));
+  const promptTitle = agent ? agentPromptTitle(agent.turn) : "Exact prompt";
+  panel.append(el("h5",promptTitle),modelPrompt(model.prompt,agent ? promptTitle : undefined));
+  const history = agent && agentHistory(agent);
+  if (history) panel.append(history);
+  if (!awaiting) return {panel};
   const preview = el("div","","model-preview");
   const status = el("p","","model-guidance");
   status.setAttribute("role","status");
@@ -452,7 +509,7 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
     if (approvedAccount && !review.disabled) confirmModel(run,task,model,approvedAccount);
   };
   actions.append(reload,load,review);
-  panel.append(heading,pinned,warning,el("h5","Exact prompt"),modelPrompt(model.prompt),preview,status,actions);
+  panel.append(preview,status,actions);
 
   return {panel,update() {
     const attempt = modelAttempts.get(key);
@@ -481,15 +538,26 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
       approvedAccount = account;
       guidance = unconfirmed
         ? "The prior submission was not confirmed. Check the task first. If the model already ran, another attempt may bill you twice."
+        : agent ? "Review the account, tools, exact prompt and turn budget before authorizing."
         : "Review the exact request before authorizing one model call.";
     }
     reload.hidden = state.runRead!=="unavailable";
     load.textContent = catalog.accounts || catalog.error ? "Refresh model catalog" : "Load model catalog";
     load.setAttribute("aria-disabled",String(catalog.busy));
-    review.textContent = model.binding || unconfirmed ? "Review retry" : "Review request";
+    review.textContent = agent ? (model.binding || unconfirmed ? "Review continuation" : "Review agent request")
+      : (model.binding || unconfirmed ? "Review retry" : "Review request");
     review.disabled = !approvedAccount;
     status.textContent = guidance;
   }};
+}
+
+function recordedText(label: string, render: () => HTMLElement) {
+  const details = el("details","","model-output-history");
+  details.append(el("summary",label));
+  details.ontoggle = () => {
+    if (details.open && details.childElementCount===1) details.append(render());
+  };
+  return details;
 }
 
 function describe(run: Run, entry: Entry): [title: string, detail: string | string[], prompt?: string] {
@@ -616,6 +684,23 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           return ["Model request paused",p.error];
         case "model.uncertain":
           return ["Model outcome uncertain",[`Intent #${p.intentSeq}`,p.error]];
+        case "agent.requested":
+          return ["Agent authorization requested",p.from.stepId,p.prompt];
+        case "agent.intent": {
+          const detail = [`Turn ${p.turn} of ${p.model.maxTurns}`];
+          if (p.actor) detail.push(`Authorized by ${p.actor} · Proposal #${p.model.seq}`);
+          return ["Agent turn intent recorded",detail];
+        }
+        case "agent.observed":
+          return ["Agent tool observation recorded",`Turn ${p.turn} · Intent #${p.intentSeq}`];
+        case "agent.completed":
+          return ["Agent final answer recorded",`Turn ${p.turn} · Intent #${p.intentSeq} · ${p.from.stepId} → ${p.to.stepId}`];
+        case "agent.failed":
+          return ["Agent stopped",[`Turn ${p.turn}`,p.error]];
+        case "agent.paused":
+          return ["Agent paused",[`Turn ${p.turn}`,p.error]];
+        case "agent.uncertain":
+          return ["Agent turn outcome uncertain",[`Turn ${p.turn}`,p.error]];
       }
   }
 }
@@ -636,8 +721,10 @@ function eventTone(entry: Entry) {
       if (p.kind==="failed") return "failed";
       if (p.kind==="effect.resolved") return p.resolution==="applied" ? "completed" : "failed";
       if (p.kind==="effect.accepted") return "completed";
-      if (p.kind==="model.completed") return "completed";
-      if (p.kind==="model.requested" || p.kind==="model.paused" || p.kind==="model.uncertain") return "pending";
+      if (p.kind==="model.completed" || p.kind==="agent.completed" || p.kind==="agent.observed") return "completed";
+      if (p.kind==="agent.failed") return "failed";
+      if (p.kind==="model.requested" || p.kind==="model.paused" || p.kind==="model.uncertain"
+        || p.kind==="agent.requested" || p.kind==="agent.paused" || p.kind==="agent.uncertain") return "pending";
       if (p.to.state==="waiting") return p.to.phase==="approval" || p.to.phase==="review" || p.to.phase==="reconcile" ? "pending" : "waiting";
       return p.to.state==="pending" ? "" : p.to.state;
     }
@@ -653,7 +740,7 @@ function sectionHeading(title: string, note: string, id: string) {
   return heading;
 }
 
-function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: ReadonlyMap<string,ModelCard>) {
+function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: ReadonlyMap<string,ModelCard>, agentOutputs: ReadonlySet<string>) {
   const tasks = new Map(run.tasks.map(task => [task.id,task]));
   const owned = new Map<string,Task[]>();
   for (const task of run.tasks) {
@@ -716,10 +803,12 @@ function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: Reado
     if (model) card.append(model.panel);
     if (task.output!==undefined) {
       const output = el("section","","model-output");
-      const label = el("h4","Model output");
+      const agentOutput = agentOutputs.has(task.id);
+      const label = el("h4",agentOutput ? "Agent final answer" : "Model output");
       label.id = `model-output-${task.id}`;
       output.setAttribute("aria-labelledby",label.id);
-      output.append(label,task.output==="" ? el("p","The model returned no text.") : modelText(task.output,"Recorded model output"));
+      output.append(label,agentOutput ? modelPrompt(task.output,"Agent final answer",false)
+        : task.output==="" ? el("p","The model returned no text.") : modelText(task.output,"Recorded model output"));
       card.append(output);
     }
     if (!terminal(task)) {
@@ -758,7 +847,7 @@ class RunDetail extends HTMLElement {
   }
 
   updateModelControls() {
-    for (const card of this.#models.values()) card.update();
+    for (const card of this.#models.values()) card.update?.();
   }
 
   render(run?: Run) {
@@ -792,12 +881,13 @@ class RunDetail extends HTMLElement {
       const key = modelKey(run.id,taskId);
       const attempt = modelAttempts.get(key);
       if (attempt && !attempt.busy && attempt.seq!==task.model?.seq) modelAttempts.delete(key);
-      if (task.state==="waiting" && task.phase==="model" && task.model) {
+      const awaitingModel = task.state==="waiting" && task.phase==="model";
+      if (task.model && (awaitingModel || (task.model.agent && (task.phase==="infer" || task.phase==="agent")))) {
         const card = modelCard(run,task,task.model);
-        card.update();
+        card.update?.();
         models.set(taskId,card);
-        if (safeSequence(task.model.seq)) {
-          open.set(task.model.seq,{taskId,heading:modelHeading(taskId),label:"Open model request"});
+        if (awaitingModel && safeSequence(task.model.seq)) {
+          open.set(task.model.seq,{taskId,heading:modelHeading(taskId),label:task.model.agent ? "Open agent request" : "Open model request"});
         }
       }
       const review = pendingReview(task);
@@ -826,7 +916,8 @@ class RunDetail extends HTMLElement {
     const execution = el("section","","execution");
     execution.setAttribute("aria-labelledby","task-hierarchy");
     const settled = run.tasks.reduce((count,task) => count+Number(terminal(task)),0);
-    execution.append(sectionHeading("Task hierarchy",`${settled} / ${run.tasks.length} settled`,"task-hierarchy"),taskTree(run,cards,models));
+    const agentOutputs = new Set<string>();
+    execution.append(sectionHeading("Task hierarchy",`${settled} / ${run.tasks.length} settled`,"task-hierarchy"));
 
     const timeline = el("ol","","timeline");
     timeline.setAttribute("role","list");
@@ -843,7 +934,8 @@ class RunDetail extends HTMLElement {
       const transition = entry.type==="task.transition" ? entry.payload : undefined;
       const proposal = transition?.kind==="review.requested" || transition?.kind==="review.edited" || transition?.kind==="review.invalidated"
         ? transition.review : undefined;
-      const modelEvent = transition?.kind==="model.requested" || transition?.kind==="model.paused" || transition?.kind==="model.uncertain";
+      const modelEvent = transition?.kind==="model.requested" || transition?.kind==="model.paused" || transition?.kind==="model.uncertain"
+        || transition?.kind==="agent.requested" || transition?.kind==="agent.paused" || transition?.kind==="agent.uncertain";
       const linkSeq = transition?.kind==="effect.uncertain" ? transition.intentSeq
         : modelEvent || proposal || entry.type==="approval.requested" || transition?.kind==="approval.requested" ? entry.seq : undefined;
       const active = linkSeq===undefined ? undefined : open.get(linkSeq);
@@ -860,17 +952,22 @@ class RunDetail extends HTMLElement {
       } else if (proposal) {
         row.append(historicalReview(proposal));
       } else if (transition?.kind==="model.completed") {
-        const result = el("details","","model-output-history");
-        result.append(el("summary","View recorded output"));
-        result.ontoggle = () => {
-          if (result.open && result.childElementCount===1) result.append(modelText(transition.output,"Recorded model output"));
-        };
-        row.append(result);
+        agentOutputs.delete(taskId);
+        row.append(recordedText("View recorded output",() => modelText(transition.output,"Recorded model output")));
+      } else if (transition?.kind==="agent.completed") {
+        agentOutputs.add(taskId);
+        row.append(recordedText("View final answer",() => modelPrompt(transition.output,"Agent final answer",false)));
+      } else if (transition?.kind==="agent.intent") {
+        const title = agentPromptTitle(transition.turn);
+        row.append(recordedText(title,() => modelPrompt(transition.prompt,title)));
+      } else if (transition?.kind==="agent.observed") {
+        row.append(agentObservation(transition.observation));
       } else if (prompt !== undefined) {
-        row.append(transition?.kind==="model.requested" ? modelPrompt(prompt) : el("p",prompt));
+        row.append(transition?.kind==="model.requested" || transition?.kind==="agent.requested" ? modelPrompt(prompt) : el("p",prompt));
       }
       timeline.append(row);
     }
+    execution.append(taskTree(run,cards,models,agentOutputs));
     const journal = el("section","","journal");
     journal.setAttribute("aria-labelledby","event-timeline");
     journal.append(sectionHeading("Event timeline",`${run.events.length} committed`,"event-timeline"),timeline);
@@ -1087,17 +1184,33 @@ function confirmModel(run: Run, task: Task, model: ModelProposal, account: Model
   const retry = Boolean(model.binding || previous?.seq===model.seq);
   modelConfirmation = {runId:run.id,taskId:task.id,model,account};
   modelConfirmationFailed = false;
-  get("#model-confirm-title").textContent = retry ? "Authorize another attempt?" : "Authorize model request?";
-  get("#model-confirm-evidence").replaceChildren(
-    modelEvidence(account,model.model),el("h3","Exact prompt"),modelPrompt(model.prompt),
-  );
+  const agent = model.agent;
+  const title = get("#model-confirm-title");
+  const description = get("#model-confirm-description");
+  const evidence = get("#model-confirm-evidence");
   const warning = get("#model-confirm-warning");
-  warning.hidden = !retry;
-  warning.textContent = retry
-    ? "The previous request may have run. Another attempt may bill you twice. TukTuk will only use the original account access."
-    : "";
+  if (agent) {
+    const remaining = agent.maxTurns - agent.turn + 1;
+    const calls = `${remaining} model ${remaining===1 ? "call" : "calls"}`;
+    title.textContent = retry ? "Authorize agent continuation?" : "Authorize bounded agent?";
+    description.textContent = `Authorize up to ${calls} using only the account and model below. TukTuk starts with the exact prompt shown. The model can use only the listed local tools; later prompts include the recorded tool input and results. The agent stops when it gives a final answer, reaches its turn limit, is cancelled, or cannot continue.`;
+    const promptTitle = agentPromptTitle(agent.turn);
+    evidence.replaceChildren(modelEvidence(account,model.model),agentScope(agent),el("h3",promptTitle),modelPrompt(model.prompt,promptTitle));
+    warning.textContent = model.warning || (retry
+      ? "The previous authorization may have taken effect. Check the task before authorizing continuation. Model calls that already ran may have incurred usage or charges."
+      : "");
+    modelConfirmSubmit.textContent = `Authorize up to ${calls}`;
+  } else {
+    title.textContent = retry ? "Authorize another attempt?" : "Authorize model request?";
+    description.textContent = "Authorize one request to the destination below. Only the exact prompt shown is sent; no tools or workflow input are shared.";
+    evidence.replaceChildren(modelEvidence(account,model.model),el("h3","Exact prompt"),modelPrompt(model.prompt));
+    warning.textContent = retry
+      ? "The previous request may have run. Another attempt may bill you twice. TukTuk will only use the original account access."
+      : "";
+    modelConfirmSubmit.textContent = retry ? "Authorize retry" : "Authorize one request";
+  }
+  warning.hidden = !warning.textContent;
   modelConfirmError.textContent = "";
-  modelConfirmSubmit.textContent = retry ? "Authorize retry" : "Authorize one request";
   modelConfirmSubmit.className = retry ? "danger-solid" : "primary";
   modelConfirm.showModal();
   updateModelConfirmation();

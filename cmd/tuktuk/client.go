@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/extensions"
 	"tuktuk/internal/home"
@@ -295,7 +296,7 @@ func (c client) call(method, path string, body []byte) ([]byte, error) {
 	if method == http.MethodPost && (path == "runs" || strings.HasPrefix(path, "runs/")) {
 		timeout = runAdvanceTimeout
 		if strings.HasSuffix(path, "/model") {
-			timeout += time.Minute // Catalog preflight and one bounded inference.
+			timeout += agent.MaxTurns * time.Minute // Includes catalog preflight on every turn.
 		}
 	}
 	resp, err := sendLocal(req, timeout)

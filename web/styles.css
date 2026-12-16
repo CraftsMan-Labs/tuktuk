@@ -106,7 +106,7 @@ run-detail { max-width:51rem; margin:auto }
 .task-card { border:1px solid var(--line); border-inline-start:3px solid var(--green); border-radius:10px; padding:.95rem 1rem; overflow-wrap:anywhere }
 .task-tree > .task-node > .task-card { background:var(--side) }
 .task-card:is(.task-waiting,.task-sleeping,.task-completing) { border-inline-start-color:var(--blue) }
-.task-card:has(approval-card,.action-review,.effect-reconciliation,.task-model) { border-inline-start-color:var(--amber) }
+.task-card:has(approval-card,.action-review,.effect-reconciliation,.task-model:not(.agent-progress)) { border-inline-start-color:var(--amber) }
 .task-card:is(.task-rejected,.task-failed) { border-inline-start-color:var(--red) }
 .task-card.task-cancelled { border-inline-start-color:var(--soft) }
 .task-head { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:.35rem .85rem }
@@ -218,8 +218,10 @@ approval-card p { font-size:1.12rem; font-weight:500; color:var(--ink); white-sp
   min-width:0; margin-top:.85rem; padding:.9rem; border-radius:8px; border:1px solid var(--line);
 }
 .task-model { border-inline-start:3px solid var(--amber); background:var(--cream) }
+.task-model.agent-progress { border-inline-start-color:var(--blue); background:var(--mist) }
 .task-model h4,.model-output h4 { margin:0; font-size:.98rem }
 .task-model h4 { color:var(--amber) }
+.task-model.agent-progress h4 { color:var(--blue) }
 .model-reference { margin-top:.3rem; color:var(--ink) }
 .task-model h5,#model-confirm-evidence h3 { color:var(--soft); margin:.7rem 0 .3rem; font:650 .71rem/1.45 var(--mono); text-transform:uppercase; letter-spacing:.065em }
 .model-text { max-height:19rem; overflow-wrap:anywhere; direction:ltr; unicode-bidi:isolate; font-variant-ligatures:none }
@@ -236,6 +238,13 @@ approval-card p { font-size:1.12rem; font-weight:500; color:var(--ink); white-sp
 .model-output :is(pre,p) { margin-top:.45rem }
 .model-output-history { margin-top:.6rem; padding:.15rem 0; border:0; font-size:.84rem }
 .model-output-history pre { margin-top:.45rem }
+.agent-tools { display:flex; flex-wrap:wrap; gap:.35rem; list-style:none; padding:0; margin-top:.2rem }
+.agent-tools li { padding:.08rem .4rem; border:1px solid var(--line); border-radius:4px; background:var(--wash) }
+.agent-observation { display:grid; gap:.4rem; min-width:0; margin-top:.45rem; padding:.55rem .65rem; border-inline-start:2px solid var(--green); background:var(--side) }
+.agent-observation dt { margin:0 0 .15rem; font:650 .68rem/1.45 var(--mono) }
+.agent-observation pre { padding:.55rem; max-height:10rem }
+.agent-history ul { padding-inline-start:1.1rem }
+.agent-history li::marker { color:var(--soft); font-family:var(--mono) }
 aside { border-left:1px solid var(--line); padding:1.75rem 1.5rem; overflow-wrap:anywhere; background:var(--side) }
 aside h2 { font-size:1.1rem }
 dt,aside h3 { margin:1.35rem 0 .35rem }

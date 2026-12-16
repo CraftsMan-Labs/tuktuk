@@ -94,6 +94,9 @@ func (c client) model(args []string, confirm io.Reader, preview io.Writer) error
 				return err
 			}
 			command := engine.ModelRequest{TaskID: taskID, Seq: seq, Binding: binding, CommandID: home.Token(16)}
+			if agent := pending.Agent; agent != nil {
+				command.MaxTurns = agent.MaxTurns
+			}
 			if err := printCommandID(command.CommandID); err != nil {
 				return err
 			}
@@ -128,11 +131,19 @@ func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pendi
 			return err
 		}
 	}
-	if _, err := fmt.Fprintln(output, "Authorize this one model request? Type yes:"); err != nil {
+	answer := "yes"
+	question := "Authorize this one model request? Type yes:"
+	if agent := pending.Agent; agent != nil {
+		remaining := agent.MaxTurns - agent.Turn + 1
+		answer = "yes " + strconv.Itoa(remaining)
+		question = fmt.Sprintf("Agent turn %d of %d. Tools: %q. Tool inputs and results return to this provider.\nAuthorize up to %d model requests without further confirmation? Type %s:",
+			agent.Turn, agent.MaxTurns, agent.Tools, remaining, answer)
+	}
+	if _, err := fmt.Fprintln(output, question); err != nil {
 		return err
 	}
 	line, err := bufio.NewReaderSize(input, 16).ReadSlice('\n')
-	if err != nil || (string(line) != "yes\n" && string(line) != "yes\r\n") {
+	if err != nil || (string(line) != answer+"\n" && string(line) != answer+"\r\n") {
 		return errors.New("model request not authorized")
 	}
 	return nil

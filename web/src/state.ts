@@ -38,6 +38,13 @@ export interface EffectIntent {
   key: string;
   createdAt: string;
 }
+export interface Observation { tool: string; input: string; result: string }
+export interface AgentPreview {
+  turn: number;
+  maxTurns: number;
+  tools: string[];
+  history: Observation[];
+}
 export interface ModelProposal {
   account: string;
   model: string;
@@ -45,6 +52,7 @@ export interface ModelProposal {
   seq: number;
   binding?: string;
   warning?: string;
+  agent?: AgentPreview;
 }
 export interface ModelAccount {
   account: string;
@@ -59,7 +67,7 @@ export interface ModelAccount {
 interface Checkpoint {
   state: "pending" | "waiting" | "sleeping" | "completing" | Outcome;
   stepId: string;
-  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "done";
+  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "agent" | "done";
 }
 export interface Task extends Checkpoint {
   id: string;
@@ -108,6 +116,11 @@ type Transition = { version: 1; taskId: string; from: Checkpoint; to: Checkpoint
   | { kind: "model.intent"; model: {seq: number; binding: string}; actor: string; commandId: string }
   | { kind: "model.completed"; intentSeq: number; output: string }
   | { kind: "model.paused" | "model.uncertain"; intentSeq: number; error: string }
+  | { kind: "agent.requested"; prompt: string }
+  | { kind: "agent.intent"; turn: number; prompt: string; model: {seq: number; binding: string; maxTurns: number}; actor?: string }
+  | { kind: "agent.observed"; turn: number; intentSeq: number; observation: Observation }
+  | { kind: "agent.completed"; turn: number; intentSeq: number; output: string }
+  | { kind: "agent.failed" | "agent.paused" | "agent.uncertain"; turn: number; intentSeq?: number; error: string }
 );
 interface JournalEntry<Type extends string, Payload> {
   seq: number;
@@ -137,13 +150,22 @@ export interface Run extends Summary {
 
 export const pendingReview = (task: Task) => task.state==="waiting" && task.phase==="review" ? task.review : undefined;
 export const safeSequence = (seq: number) => Number.isSafeInteger(seq) && seq > 0;
+function sameAgent(a: AgentPreview | undefined, b: AgentPreview | undefined) {
+  if (!a || !b) return a===b;
+  return a.turn===b.turn && a.maxTurns===b.maxTurns && a.tools.length===b.tools.length
+    && a.tools.every((tool,i) => tool===b.tools[i]) && a.history.length===b.history.length
+    && a.history.every(({tool,input,result},i) => {
+      const prior = b.history[i];
+      return tool===prior.tool && input===prior.input && result===prior.result;
+    });
+}
 export function modelIsCurrent(runId: string, taskId: string, model: ModelProposal) {
   if (state.runRead!=="ready" || selectedId!==runId || state.current?.id!==runId) return false;
   const task = state.current.tasks.find(task => task.id===taskId);
   const current = task?.model;
   return task?.state==="waiting" && task.phase==="model" && current?.seq===model.seq && current.account===model.account
     && current.model===model.model && current.prompt===model.prompt && current.binding===model.binding
-    && current.warning===model.warning;
+    && current.warning===model.warning && sameAgent(current.agent,model.agent);
 }
 export function sameReview(a: Review | undefined, b: Review) {
   return a?.approvalSeq===b.approvalSeq && a.stepId===b.stepId && a.digest===b.digest && a.policyDigest===b.policyDigest;
@@ -349,7 +371,7 @@ export async function authorizeModel(runId: string, taskId: string, model: Model
   const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
   let result: Run;
   try {
-    result = await request<Run>(`runs/${runId}/model`,JSON.stringify({taskId,seq,binding,commandId}));
+    result = await request<Run>(`runs/${runId}/model`,JSON.stringify({taskId,seq,binding,commandId,maxTurns:model.agent?.maxTurns}));
   } catch (error) {
     await reload().catch(() => state.onConnection(false));
     if (error instanceof HTTPError && [400,401,403,404,409,413].includes(error.status)) throw error;
