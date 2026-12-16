@@ -1,0 +1,63 @@
+[Unit]
+Description=TukTuk (air-gapped)
+AssertArchitecture=|x86-64
+AssertArchitecture=|arm64
+AssertControlGroupController=v2
+AssertControlGroupController=cpu memory pids
+AssertPathExists=/proc/sys/kernel/seccomp/actions_avail
+
+[Service]
+Type=exec
+User=tuktuk
+Group=tuktuk
+Environment=TUKTUK_PROFILE=air-gapped TUKTUK_HOME=/var/lib/tuktuk-air-gapped
+StateDirectory=tuktuk-air-gapped
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/libexec/tuktuk serve
+
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/var:ro /run:ro
+BindPaths=/var/lib/tuktuk-air-gapped
+InaccessiblePaths=-/boot -/media -/mnt -/opt -/srv -/tmp -/dev/shm
+NoExecPaths=/
+ExecPaths=/usr/local/libexec/tuktuk
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+PrivateIPC=yes
+RestrictNamespaces=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@aio @keyring @privileged memfd_create memfd_secret
+# Permit replies on accepted TCP sockets; deny initiating connections or addressed sends.
+SystemCallFilter=~connect send sendto sendmsg sendmmsg
+SystemCallErrorNumber=EPERM
+
+KillMode=control-group
+TimeoutStopSec=15s
+TasksMax=64
+CPUQuota=200%
+MemoryMax=512M
+MemorySwapMax=0
+LimitNOFILE=1024
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
