@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
 )
@@ -31,26 +32,33 @@ var (
 )
 
 type config struct {
-	Profile  string           `json:"profile"`
-	Accounts map[string]grant `json:"accounts"`
+	Profile    string           `json:"profile"`
+	Accounts   map[string]grant `json:"accounts"`
+	deployment deployment.Profile
 }
 
 type grant struct {
-	Mode   string   `json:"mode"`
-	URL    string   `json:"url"`
-	Key    string   `json:"key"`
-	Models []string `json:"models"`
+	Mode       string           `json:"mode"`
+	URL        string           `json:"url"`
+	Key        string           `json:"key"`
+	Models     []string         `json:"models"`
+	Inspection inspectionPolicy `json:"pii_patterns,omitzero"`
 }
 
 func load(root *os.Root) (*config, error) {
+	profile, err := deployment.Current()
+	if err != nil {
+		return nil, err
+	}
 	raw, err := home.ReadPrivateConfig(root, configName)
 	if errors.Is(err, fs.ErrNotExist) {
-		return &config{Profile: "local"}, nil
+		return &config{Profile: "local", deployment: profile}, nil
 	}
 	var c *config
 	if err != nil || json.Unmarshal(raw, &c, json.RejectUnknownMembers(true)) != nil || c == nil {
 		return nil, ErrConfig
 	}
+	c.deployment = profile
 	if c.Profile == "" {
 		c.Profile = "local"
 	}
@@ -123,10 +131,42 @@ func (c *config) allowed(account string) (grant, error) {
 	if !ok {
 		return grant{}, ErrNotFound
 	}
-	if g.Mode != "local" && c.Profile != "connected" {
-		return grant{}, ErrDisabled
+	if err := c.policy().checkGrant(g); err != nil {
+		return grant{}, err
 	}
 	return g, nil
+}
+
+type accountPolicy struct {
+	deployment deployment.Profile
+	configured string
+}
+
+func (c *config) policy() accountPolicy {
+	return accountPolicy{deployment: c.deployment, configured: c.Profile}
+}
+
+func (p accountPolicy) checkGrant(g grant) error {
+	switch p.deployment {
+	case deployment.Legacy, deployment.Connected:
+		if g.Mode != "local" && p.configured != "connected" {
+			return ErrDisabled
+		}
+	case deployment.Restricted:
+		if g.Mode != "local" {
+			return ErrDisabled
+		}
+		if len(g.Inspection) == 0 {
+			return ErrInspectionRequired
+		}
+	default: // Air-gapped, or an unknown ceiling.
+		return ErrDisabled
+	}
+	return nil
+}
+
+func (p accountPolicy) same(other accountPolicy, g grant) bool {
+	return p.deployment == other.deployment && (g.Mode == "local" || p.configured == other.configured)
 }
 
 func (g grant) allows(name string) bool {
@@ -135,7 +175,8 @@ func (g grant) allows(name string) bool {
 }
 
 func (g grant) same(other grant) bool {
-	return g.Mode == other.Mode && g.URL == other.URL && g.Key == other.Key && slices.Equal(g.Models, other.Models)
+	return g.Mode == other.Mode && g.URL == other.URL && g.Key == other.Key &&
+		slices.Equal(g.Models, other.Models) && g.Inspection.same(other.Inspection)
 }
 
 // Initialize the fingerprint key atomically. The server already holds the

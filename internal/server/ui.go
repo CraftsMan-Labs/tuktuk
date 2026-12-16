@@ -29,6 +29,48 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 	if err := home.Dir(a.root, "layouts"); err != nil {
 		return err
 	}
+	mux.HandleFunc("GET /api/ui/layout", func(w http.ResponseWriter, r *http.Request) {
+		data, err := home.Read(a.root, layoutPath, 1024)
+		if errors.Is(err, fs.ErrNotExist) {
+			reply(w, layout{"light", new(true)}, nil)
+			return
+		}
+		var l layout
+		if err != nil || json.Unmarshal(data, &l, json.RejectUnknownMembers(true)) != nil || !l.valid() {
+			http.Error(w, "invalid layout", 500)
+			return
+		}
+		reply(w, l, nil)
+	})
+	mux.HandleFunc("PUT /api/ui/layout", a.audited("layout.save", func(w http.ResponseWriter, r *http.Request) {
+		var l layout
+		if !decode(w, r, 1024, &l) {
+			return
+		}
+		if !l.valid() {
+			http.Error(w, "invalid layout", 400)
+			return
+		}
+		data, err := json.Marshal(l)
+		if err == nil {
+			err = home.Atomic(a.root, layoutPath, data)
+		}
+		reply(w, l, err)
+	}))
+	if a.locked() {
+		mux.HandleFunc("GET /api/ui/widgets", func(w http.ResponseWriter, r *http.Request) {
+			reply(w, []string{}, nil)
+		})
+		mux.HandleFunc("GET /api/ui/events", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+		denied := a.audited("plugin.denied", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "extensions disabled", http.StatusForbidden)
+		})
+		mux.HandleFunc("GET /api/plugins/", denied)
+		mux.HandleFunc("POST /api/plugins/", denied)
+		return nil
+	}
 	m, err := extensions.Open(a.root)
 	if err != nil {
 		return err
@@ -45,34 +87,6 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 			}
 		}
 	}()
-	mux.HandleFunc("GET /api/ui/layout", func(w http.ResponseWriter, r *http.Request) {
-		data, err := home.Read(a.root, layoutPath, 1024)
-		if errors.Is(err, fs.ErrNotExist) {
-			reply(w, layout{"light", new(true)}, nil)
-			return
-		}
-		var l layout
-		if err != nil || json.Unmarshal(data, &l, json.RejectUnknownMembers(true)) != nil || !l.valid() {
-			http.Error(w, "invalid layout", 500)
-			return
-		}
-		reply(w, l, nil)
-	})
-	mux.HandleFunc("PUT /api/ui/layout", func(w http.ResponseWriter, r *http.Request) {
-		var l layout
-		if !decode(w, r, 1024, &l) {
-			return
-		}
-		if !l.valid() {
-			http.Error(w, "invalid layout", 400)
-			return
-		}
-		data, err := json.Marshal(l)
-		if err == nil {
-			err = home.Atomic(a.root, layoutPath, data)
-		}
-		reply(w, l, err)
-	})
 	mux.HandleFunc("GET /api/ui/widgets", func(w http.ResponseWriter, r *http.Request) { widgets, _ := m.Snapshot(); reply(w, widgets, nil) })
 	mux.HandleFunc("GET /api/ui/events", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -95,14 +109,14 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 			}
 		}
 	})
-	mux.HandleFunc("POST /api/plugins/{id}/enable", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/plugins/{id}/enable", a.audited("plugin.enable", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
 		if err := m.Enable(r.PathValue("id")); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		reply(w, "enabled", nil)
-	}))
-	mux.HandleFunc("GET /api/plugins/{id}/export", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.HandleFunc("GET /api/plugins/{id}/export", a.audited("plugin.export", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
 		data, err := m.Export(r.PathValue("id"))
 		if err != nil {
 			http.Error(w, err.Error(), 400)
@@ -110,8 +124,8 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 		}
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(data)
-	}))
-	mux.HandleFunc("POST /api/plugins/import", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.HandleFunc("POST /api/plugins/import", a.audited("plugin.import", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, extensions.MaxArchive))
 		if err != nil {
 			http.Error(w, "archive too large", 413)
@@ -123,6 +137,6 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 			return
 		}
 		reply(w, fmt.Sprintf("imported %s (inactive)", id), nil)
-	}))
+	})))
 	return nil
 }

@@ -275,6 +275,40 @@ func TestDispatchHTTPStatuses(t *testing.T) {
 	}
 }
 
+func TestDispatchDeploymentCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		profile string
+		allowed bool
+	}{
+		{"connected", true},
+		{"restricted", true},
+		{"air-gapped", false},
+		{"airgapped", false},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			t.Setenv("TUKTUK_PROFILE", tc.profile)
+			url, assertRequests := receiver(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusNotFound)
+				} else {
+					w.WriteHeader(http.StatusNoContent)
+				}
+			})
+			registry, i, body, clock := intent(url, "verify")
+			for _, recovery := range []bool{false, true} {
+				if got := registry.Dispatch(i, body, recovery, clock); got != tc.allowed {
+					t.Errorf("dispatch with recovery=%v: got %v, want %v", recovery, got, tc.allowed)
+				}
+			}
+			if tc.allowed {
+				assertRequests(post("verify"), get, post("verify"))
+			} else {
+				assertRequests()
+			}
+		})
+	}
+}
+
 func TestDispatchDoesNotFollowRedirects(t *testing.T) {
 	url, assertRequests := receiver(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/elsewhere" {

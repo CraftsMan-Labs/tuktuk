@@ -252,6 +252,7 @@ func TestAPIRotationAndInFlightProfileChangePreventDispatch(t *testing.T) {
 }
 
 func TestChatGPTUsesVisibleCatalogAndSameCredential(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
 	root := testRoot(t)
 	writeConfig(t, root, config{Profile: "connected", Accounts: map[string]grant{
 		"plan": {Mode: "chatgpt", Models: []string{"demo", "gpt-first", "hidden"}},
@@ -318,5 +319,104 @@ func TestChatGPTUsesVisibleCatalogAndSameCredential(t *testing.T) {
 	declined, err := s.list(ctx, root)
 	if err != nil || len(declined) != 1 || declined[0].Status != "consent-required" || declined[0].Binding != "" || len(declined[0].Models) != 0 {
 		t.Fatalf("consent-disabled catalog = %+v, %v", declined, err)
+	}
+}
+
+func TestDeploymentCeilingsDoNotReachForbiddenServices(t *testing.T) {
+	const raw = `{"profile":"connected","accounts":{
+		"api":{"mode":"api","key":"synthetic-key","models":["demo"]},
+		"lab":{"mode":"local","url":"http://127.0.0.1:1234/v1","models":["demo"],"pii_patterns":["private"]},
+		"plan":{"mode":"chatgpt","models":["demo"]}
+	}}`
+	for _, profile := range []string{"restricted", "air-gapped", "invalid"} {
+		t.Run(profile, func(t *testing.T) {
+			t.Setenv("TUKTUK_PROFILE", profile)
+			root := testRoot(t)
+			if err := home.Atomic(root, configName, []byte(raw)); err != nil {
+				t.Fatal(err)
+			}
+			requests := 0
+			s := service{
+				transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if profile != "restricted" || req.Method != http.MethodGet || req.URL.String() != "http://127.0.0.1:1234/v1/models" {
+						t.Fatalf("forbidden provider request: %s %s", req.Method, req.URL)
+					}
+					requests++
+					return wireResponse(http.StatusOK, localCatalog)
+				}),
+				token: func(context.Context, *os.Root, string, func() bool) (string, string, error) {
+					t.Fatal("forbidden profile consulted the ChatGPT session")
+					return "", "", nil
+				},
+			}
+			ctx := context.Background()
+			denied := func(err error) bool {
+				if profile == "invalid" {
+					return err != nil
+				}
+				return errors.Is(err, ErrDisabled)
+			}
+			list, err := s.list(ctx, root)
+			if profile == "invalid" {
+				if list != nil || err == nil {
+					t.Fatalf("malformed profile discovery: %+v, %v", list, err)
+				}
+			} else {
+				if err != nil || len(list) != 3 {
+					t.Fatalf("discovery: %+v, %v", list, err)
+				}
+				for _, a := range list {
+					if profile == "restricted" && a.Account == "lab" {
+						if a.Status != "ready" || !ValidBinding(a.Binding) {
+							t.Fatalf("approved local discovery: %+v", a)
+						}
+					} else if a.Status != "disabled" || a.Binding != "" || a.Identity != "" || len(a.Models) != 0 {
+						t.Fatalf("forbidden discovery: %+v", a)
+					}
+				}
+			}
+			for _, account := range []string{"api", "lab", "plan"} {
+				if profile == "restricted" && account == "lab" {
+					continue
+				}
+				if _, err := s.infer(ctx, root, account, "demo", "clean", strings.Repeat("0", 64)); !denied(err) {
+					t.Errorf("%s inference: %v", account, err)
+				}
+			}
+			if _, err := Login(root, "plan"); !denied(err) {
+				t.Errorf("login: %v", err)
+			}
+			if err := Logout(root, "plan"); !denied(err) {
+				t.Errorf("logout: %v", err)
+			}
+			if profile == "restricted" && requests != 1 {
+				t.Fatalf("approved local discovery requests: %d", requests)
+			}
+		})
+	}
+}
+
+func TestChatGPTRefreshGuardObservesDeploymentChange(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
+	root := testRoot(t)
+	writeConfig(t, root, config{Profile: "connected", Accounts: map[string]grant{
+		"plan": {Mode: "chatgpt", Models: []string{"demo"}},
+	}})
+	s := service{
+		transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("profile changed before refresh but discovery reached the provider")
+			return nil, nil
+		}),
+		token: func(_ context.Context, _ *os.Root, _ string, allowed func() bool) (string, string, error) {
+			t.Setenv("TUKTUK_PROFILE", "restricted")
+			if allowed() {
+				t.Fatal("profile changed before refresh but refresh was still allowed")
+			}
+			return "", "", siwc.ErrSignInRequired
+		},
+	}
+	list, err := s.list(context.Background(), root)
+	if err != nil || len(list) != 1 || list[0].Status != "disabled" || list[0].Binding != "" {
+		t.Fatalf("discovery after refresh ceiling change: %+v, %v", list, err)
 	}
 }

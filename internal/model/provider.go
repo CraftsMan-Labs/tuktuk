@@ -156,11 +156,20 @@ type turnRequest struct {
 	MaxOutputTokens int          `json:"max_output_tokens,omitzero"`
 }
 
-func (s service) respond(ctx context.Context, g grant, bearer, name, prompt string) (string, error) {
+func prepareTurn(g grant, name, prompt string) (turnRequest, error) {
 	r := turnRequest{Model: name, Input: [1]turnInput{{Role: "user", Content: prompt}}, Stream: g.Mode == "chatgpt"}
 	if !r.Stream {
 		r.MaxOutputTokens = maxOutputTokens
 	}
+	// Scan the final semantic values, not their JSON-escaped representations.
+	// Send exactly this one text turn, with no history, files or other inputs.
+	if g.Inspection.matches(r.Model) || g.Inspection.matches(r.Input[0].Content) {
+		return turnRequest{}, ErrSensitiveInput
+	}
+	return r, nil
+}
+
+func (s service) respond(ctx context.Context, g grant, bearer string, r turnRequest) (string, error) {
 	body, err := json.Marshal(r)
 	if err != nil || ctx.Err() != nil {
 		return "", ErrUnavailable

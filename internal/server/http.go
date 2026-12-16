@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"tuktuk/internal/audit"
 	"tuktuk/internal/connector"
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
@@ -29,36 +31,52 @@ type api struct {
 	engine       *engine.Engine
 	host, secret string
 	sessions     sync.Map
+	profile      deployment.Profile
+	log          *audit.Log
 }
 
 func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.Handler, *engine.Engine, error) {
-	if _, err := connector.Load(root); err != nil {
+	profile, err := deployment.Current()
+	if err != nil {
 		return nil, nil, err
+	}
+	log, err := audit.Open(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	a := &api{root: root, host: host, secret: secret, profile: profile, log: log}
+	if err := log.Record(string(profile), "server.open", 0); err != nil {
+		return nil, nil, err
+	}
+	if !a.locked() {
+		if _, err := connector.Load(root); err != nil {
+			return nil, nil, err
+		}
 	}
 	e, err := engine.Open(root)
 	if err != nil {
 		return nil, nil, err
 	}
-	a := &api{root: root, engine: e, host: host, secret: secret}
+	a.engine = e
 	mux := http.NewServeMux()
 	mux.Handle("GET /", web.Handler())
 	mux.HandleFunc("POST /api/login", a.login)
 	mux.HandleFunc("GET /api/plans", a.plans)
-	mux.HandleFunc("GET /api/models", a.models)
-	mux.HandleFunc("POST /api/models/login", a.modelLogin)
-	mux.HandleFunc("POST /api/models/logout", a.modelLogout)
+	mux.HandleFunc("GET /api/models", a.audited("model.list", a.models))
+	mux.HandleFunc("POST /api/models/login", a.audited("model.login", a.modelLogin))
+	mux.HandleFunc("POST /api/models/logout", a.audited("model.logout", a.modelLogout))
 	mux.HandleFunc("GET /api/runs", func(w http.ResponseWriter, r *http.Request) { reply(w, e.List(), nil) })
-	mux.HandleFunc("POST /api/runs", a.start)
+	mux.HandleFunc("POST /api/runs", a.audited("run.start", a.start))
 	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		v, _, err := e.Snapshot(r.PathValue("id"), 0)
 		reply(w, v, err)
 	})
-	mux.HandleFunc("POST /api/runs/{id}/decision", a.decide)
-	mux.HandleFunc("POST /api/runs/{id}/review", a.review)
-	mux.HandleFunc("POST /api/runs/{id}/model", a.runModel)
-	mux.HandleFunc("POST /api/runs/{id}/resolve", a.resolve)
-	mux.HandleFunc("POST /api/runs/{id}/cancel", a.cancel)
-	mux.HandleFunc("POST /api/runs/{id}/signals", a.requireBearer(a.signal))
+	mux.HandleFunc("POST /api/runs/{id}/decision", a.audited("run.decision", a.decide))
+	mux.HandleFunc("POST /api/runs/{id}/review", a.audited("run.review", a.review))
+	mux.HandleFunc("POST /api/runs/{id}/model", a.audited("run.model", a.runModel))
+	mux.HandleFunc("POST /api/runs/{id}/resolve", a.audited("run.resolve", a.resolve))
+	mux.HandleFunc("POST /api/runs/{id}/cancel", a.audited("run.cancel", a.cancel))
+	mux.HandleFunc("POST /api/runs/{id}/signals", a.audited("run.signal", a.requireBearer(a.signal)))
 	mux.HandleFunc("GET /api/runs/{id}/events", a.events)
 	if err := a.ui(ctx, mux); err != nil {
 		return nil, nil, err
@@ -96,6 +114,10 @@ func (a *api) secure(next http.Handler) http.Handler {
 		// Hook requests never enter the operator router, including paths
 		// ServeMux would redirect into the hook namespace.
 		if isHookPath(r.URL.Path) || isHookPath(path.Clean(r.URL.Path)) {
+			if a.locked() {
+				http.Error(w, "hooks disabled", http.StatusForbidden)
+				return
+			}
 			a.hook(w, r)
 			return
 		}

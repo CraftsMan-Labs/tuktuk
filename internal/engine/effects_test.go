@@ -227,3 +227,95 @@ func TestEffectCommittedUncertaintyNeverRetries(t *testing.T) {
 		t.Fatalf("already resolved intent: %v", err)
 	}
 }
+
+func TestAirGappedEffectsDenyNewAndPendingReviews(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "restricted")
+	root, e := setup(t)
+	var calls atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	writeReviewGrant(t, root, receiver.URL+"/notify", reviewGate)
+	pending := startReviewWorkflow(t, e, effectWorkflow)
+	approval := boundReview(t, pending.Task, "approve", "approve")
+
+	t.Setenv("TUKTUK_PROFILE", "air-gapped")
+	e, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Review(policy.Operator, pending.ID, approval); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale review after profile change: %v", err)
+	}
+	newRun, err := e.Start(policy.Operator, Start{"effects", []byte(`{}`), "offline"})
+	if err != nil || newRun.Status != "failed" || newRun.Task.Effect != nil || newRun.Task.Review != nil {
+		t.Fatalf("fresh effect was not denied before review or intent: %+v, %v", newRun.Task, err)
+	}
+	revoked, _, err := e.Snapshot(pending.ID, len(pending.Events))
+	if err != nil || revoked.Status != "failed" || revoked.Task.Review != nil || revoked.Task.Effect != nil || len(revoked.Events) != 1 {
+		t.Fatalf("pending review was not durably revoked: %+v, %v", revoked, err)
+	}
+
+	t.Setenv("TUKTUK_PROFILE", "connected")
+	e, err = Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{pending.ID, newRun.ID} {
+		v, _, err := e.Snapshot(id, 0)
+		if err != nil || v.Status != "failed" {
+			t.Fatalf("recorded denial changed when the grant returned: %+v, %v", v, err)
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("receiver saw %d forbidden requests", n)
+	}
+}
+
+func TestEffectRecoveryAcrossDeploymentProfiles(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
+	root, e := setup(t)
+	var calls atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	target := effect.Target{URL: receiver.URL + "/notify", Strategy: "verify"}
+	writeReviewGrant(t, root, target.URL, "")
+	r := createEffectRun(t, e, effectWorkflow)
+	task := r.tasks[0]
+	i := effectIntent(r.ID, task.id, r.plan.Steps[task.StepID], target, e.now())
+	commitEffectPrefix(t, e, r, task.effectStart(&i))
+
+	t.Setenv("TUKTUK_PROFILE", "airgapped")
+	if _, err := Open(root); err == nil || !strings.Contains(err.Error(), "TUKTUK_PROFILE") {
+		t.Fatalf("invalid profile did not refuse startup: %v", err)
+	}
+	for _, profile := range []string{"air-gapped", "restricted"} {
+		t.Setenv("TUKTUK_PROFILE", profile)
+		e, err := Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, _, err := e.Snapshot(r.ID, 0)
+		if err != nil || v.Status != "pending" || v.Task.Phase != "reconcile" ||
+			v.Task.Effect == nil || *v.Task.Effect != i || v.Task.IntentSeq != task.intentSeq || len(v.Events) != len(r.events)+1 {
+			t.Fatalf("recovery under %s did not preserve unmatched intent: %+v, %v", profile, v, err)
+		}
+	}
+	t.Setenv("TUKTUK_PROFILE", "air-gapped")
+	e, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := e.Resolve(policy.Operator, r.ID, ResolveRequest{task.id, task.intentSeq, "applied", "resolve"})
+	if err != nil || v.Status != "completed" || v.Task.Effect != nil {
+		t.Fatalf("operator could not reconcile without I/O: %+v, %v", v.Task, err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("receiver saw %d forbidden requests", n)
+	}
+}

@@ -37,6 +37,9 @@ func run(args []string) error {
 		return err
 	}
 	defer root.Close()
+	if len(args) > 0 && args[0] == "audit" {
+		return auditCommand(root, args[1:])
+	}
 	if len(args) == 1 && args[0] == "serve" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()

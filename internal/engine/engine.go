@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tuktuk/internal/connector"
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/effect"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
@@ -104,6 +105,9 @@ func Open(root *os.Root) (*Engine, error) {
 }
 
 func open(root *os.Root, now func() time.Time) (*Engine, error) {
+	if _, err := deployment.Current(); err != nil {
+		return nil, err
+	}
 	if err := home.Dir(root, "workflows"); err != nil {
 		return nil, err
 	}

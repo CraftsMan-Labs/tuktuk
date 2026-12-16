@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/siwc"
 )
@@ -31,7 +32,7 @@ const (
 var (
 	ErrConfig      = errors.New("models.json is unreadable or invalid")
 	ErrNotFound    = errors.New("model account not found")
-	ErrDisabled    = errors.New("cloud model accounts are disabled in the local profile")
+	ErrDisabled    = errors.New("model account is disabled by deployment policy")
 	ErrNotChatGPT  = errors.New("model account is not configured for ChatGPT sign-in")
 	ErrUnavailable = errors.New("model account is unavailable")
 	ErrAuth        = errors.New("model account authorization or consent is unavailable")
@@ -42,6 +43,11 @@ var (
 	// ErrUncertain means the provider may have processed a dispatched POST.
 	ErrUncertain  = errors.New("model request was not confirmed; usage may have been charged")
 	ErrRevocation = siwc.ErrRevocationUnconfirmed
+)
+
+var (
+	ErrInspectionRequired = errors.New("model account requires configured PII inspection")
+	ErrSensitiveInput     = errors.New("model input was blocked by PII inspection")
 )
 
 // Account is the public, credential-free preview of a configured model account.
@@ -79,8 +85,9 @@ func (s service) list(ctx context.Context, root *os.Root) ([]Account, error) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
+	p := c.policy()
 	for _, name := range names {
-		a, _, _ := s.resolve(ctx, root, c, name, c.Accounts[name])
+		a, _, _ := s.resolve(ctx, root, p, name, c.Accounts[name])
 		list = append(list, a)
 	}
 	return list, nil
@@ -88,11 +95,11 @@ func (s service) list(ctx context.Context, root *os.Root) ([]Account, error) {
 
 // Login starts the account's own ChatGPT authorization flow.
 func Login(root *os.Root, account string) (string, error) {
-	g, err := chatGPTGrant(root, account)
+	p, g, err := chatGPTGrant(root, account)
 	if err != nil {
 		return "", err
 	}
-	authURL, err := siwc.Begin(root, account, policyGuard(root, "connected", account, g))
+	authURL, err := siwc.Begin(root, account, policyGuard(root, p, account, g))
 	if err != nil {
 		return "", ErrUnavailable
 	}
@@ -101,11 +108,11 @@ func Login(root *os.Root, account string) (string, error) {
 
 // Logout removes the selected account's ChatGPT session.
 func Logout(root *os.Root, account string) error {
-	g, err := chatGPTGrant(root, account)
+	p, g, err := chatGPTGrant(root, account)
 	if err != nil {
 		return err
 	}
-	if err := siwc.Logout(root, account, policyGuard(root, "connected", account, g)); err != nil {
+	if err := siwc.Logout(root, account, policyGuard(root, p, account, g)); err != nil {
 		if errors.Is(err, ErrRevocation) {
 			return ErrRevocation
 		}
@@ -114,16 +121,16 @@ func Logout(root *os.Root, account string) error {
 	return nil
 }
 
-func chatGPTGrant(root *os.Root, account string) (grant, error) {
+func chatGPTGrant(root *os.Root, account string) (accountPolicy, grant, error) {
 	c, err := load(root)
 	if err != nil {
-		return grant{}, err
+		return accountPolicy{}, grant{}, err
 	}
 	g, err := c.allowed(account)
 	if err == nil && g.Mode != "chatgpt" {
-		return grant{}, ErrNotChatGPT
+		return accountPolicy{}, grant{}, ErrNotChatGPT
 	}
-	return g, err
+	return c.policy(), g, err
 }
 
 // ValidBinding reports whether a supplied binding has the service's opaque format.
@@ -165,7 +172,12 @@ func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt
 	if !g.allows(name) {
 		return "", ErrNotAllowed
 	}
-	a, bearer, err := s.resolve(ctx, root, c, account, g)
+	turn, err := prepareTurn(g, name, prompt)
+	if err != nil {
+		return "", err
+	}
+	p := c.policy()
+	a, bearer, err := s.resolve(ctx, root, p, account, g)
 	if err != nil {
 		return "", err
 	}
@@ -175,17 +187,12 @@ func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt
 	if binding != a.Binding {
 		return "", ErrBinding
 	}
-	// Discovery may have been slow. Never send a prompt on a grant or
-	// credential that was edited, signed out, or switched in the meantime.
-	if err := checkCurrent(root, c.Profile, account, g); err != nil {
-		return "", err
-	}
 	if ctx.Err() != nil {
 		return "", ErrUnavailable
 	}
 	if g.Mode == "chatgpt" {
-		token, identity, err := s.chatGPTToken(ctx, root, account, g)
-		if current := checkCurrent(root, c.Profile, account, g); current != nil {
+		token, identity, err := s.chatGPTToken(ctx, root, p, account, g)
+		if current := checkCurrent(root, p, account, g); current != nil {
 			return "", current
 		}
 		if err != nil {
@@ -195,10 +202,10 @@ func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt
 			return "", ErrBinding
 		}
 	}
-	return s.respond(ctx, g, bearer, name, prompt)
+	return s.respond(ctx, g, bearer, turn)
 }
 
-func checkCurrent(root *os.Root, profile, account string, g grant) error {
+func checkCurrent(root *os.Root, p accountPolicy, account string, g grant) error {
 	current, err := load(root)
 	if err != nil {
 		return err
@@ -207,18 +214,18 @@ func checkCurrent(root *os.Root, profile, account string, g grant) error {
 	if err != nil {
 		return err
 	}
-	if profile != current.Profile || !g.same(now) {
+	if !p.same(current.policy(), g) || !g.same(now) {
 		return ErrBinding
 	}
 	return nil
 }
 
-func policyGuard(root *os.Root, profile, account string, g grant) func() bool {
-	return func() bool { return checkCurrent(root, profile, account, g) == nil }
+func policyGuard(root *os.Root, p accountPolicy, account string, g grant) func() bool {
+	return func() bool { return checkCurrent(root, p, account, g) == nil }
 }
 
-func (s service) chatGPTToken(ctx context.Context, root *os.Root, account string, g grant) (string, string, error) {
-	token, identity, err := s.token(ctx, root, account, policyGuard(root, "connected", account, g))
+func (s service) chatGPTToken(ctx context.Context, root *os.Root, p accountPolicy, account string, g grant) (string, string, error) {
+	token, identity, err := s.token(ctx, root, account, policyGuard(root, p, account, g))
 	switch {
 	case errors.Is(err, siwc.ErrSignInRequired):
 		return "", "", fmt.Errorf("%w: %w", ErrAuth, siwc.ErrSignInRequired)
@@ -230,28 +237,25 @@ func (s service) chatGPTToken(ctx context.Context, root *os.Root, account string
 	return token, identity, nil
 }
 
-func (s service) resolve(ctx context.Context, root *os.Root, c *config, account string, g grant) (Account, string, error) {
+func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, account string, g grant) (Account, string, error) {
 	a := Account{Account: account, Mode: g.Mode, URL: g.URL, Models: []string{}, Status: "unavailable"}
-	if g.Mode != "local" && c.Profile != "connected" {
+	if err := p.checkGrant(g); err != nil {
 		a.Status = "disabled"
-		return a, "", ErrDisabled
+		return a, "", err
 	}
 	if ctx.Err() != nil {
 		return a, "", ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
-	checkCloud := func() error {
-		if g.Mode == "local" {
-			return nil
-		}
-		err := checkCurrent(root, c.Profile, account, g)
-		if errors.Is(err, ErrDisabled) {
+	check := func() error {
+		err := checkCurrent(root, p, account, g)
+		if errors.Is(err, ErrDisabled) || errors.Is(err, ErrInspectionRequired) {
 			a.Status, a.Identity = "disabled", ""
 		}
 		return err
 	}
-	if err := checkCloud(); err != nil {
+	if err := check(); err != nil {
 		return a, "", err
 	}
 	var bearer string
@@ -268,9 +272,9 @@ func (s service) resolve(ctx context.Context, root *os.Root, c *config, account 
 		a.Identity = "api-key:" + hex.EncodeToString(mac.Sum(nil))
 		bearer = g.Key
 	case "chatgpt":
-		token, identity, err := s.chatGPTToken(ctx, root, account, g)
+		token, identity, err := s.chatGPTToken(ctx, root, p, account, g)
 		if err != nil {
-			if current := checkCloud(); current != nil {
+			if current := check(); current != nil {
 				return a, "", current
 			}
 			switch {
@@ -283,11 +287,15 @@ func (s service) resolve(ctx context.Context, root *os.Root, c *config, account 
 		}
 		a.Identity, bearer = identity, token
 	}
-	if err := checkCloud(); err != nil {
-		return a, "", err
+	if g.Mode != "local" {
+		if err := check(); err != nil {
+			return a, "", err
+		}
 	}
 	models, labels, err := s.catalog(ctx, g, bearer)
-	if current := checkCloud(); current != nil {
+	// Discovery may have been slow. Recheck before publishing the preview
+	// or using the provider and credential for the already-inspected turn.
+	if current := check(); current != nil {
 		return a, "", current
 	}
 	if err != nil {
@@ -298,11 +306,11 @@ func (s service) resolve(ctx context.Context, root *os.Root, c *config, account 
 		return a, "", ErrNotAllowed
 	}
 	a.Models, a.Labels, a.Status = models, labels, "ready"
-	a.Binding = bind(c.Profile, g, a)
+	a.Binding = bind(p, g, a)
 	return a, bearer, nil
 }
 
-func bind(profile string, g grant, a Account) string {
+func bind(p accountPolicy, g grant, a Account) string {
 	h := sha256.New()
 	var size [4]byte
 	write := func(s string) {
@@ -311,7 +319,7 @@ func bind(profile string, g grant, a Account) string {
 		io.WriteString(h, s)
 	}
 	write("model-binding-v1")
-	write(profile)
+	write(p.configured)
 	write(a.Account)
 	write(a.Mode)
 	write(a.URL)
@@ -323,6 +331,13 @@ func bind(profile string, g grant, a Account) string {
 	for _, name := range a.Models {
 		write(name)
 		write(a.Labels[name])
+	}
+	if p.deployment != deployment.Legacy || len(g.Inspection) != 0 {
+		write("") // End of the live catalog; bind the deployment and scanner policy.
+		write(string(p.deployment))
+		for _, pattern := range g.Inspection {
+			write(pattern.String())
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

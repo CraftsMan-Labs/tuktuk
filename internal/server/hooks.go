@@ -66,11 +66,13 @@ func (a *api) hook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid hook authentication", http.StatusUnauthorized)
 		return
 	}
-	event, err := connector.Decode(body)
-	if err != nil {
-		reply(w, nil, err)
-		return
-	}
-	delivery, err := a.engine.Deliver(grant.Route, event)
-	reply(w, delivery, err)
+	a.audited("hook.deliver", func(w http.ResponseWriter, _ *http.Request) {
+		event, err := connector.Decode(body)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		delivery, err := a.engine.Deliver(grant.Route, event)
+		reply(w, delivery, err)
+	})(w, r)
 }

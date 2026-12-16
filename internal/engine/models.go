@@ -23,6 +23,7 @@ const (
 	modelNotGranted     modelFailure = "not_granted"
 	modelUnavailable    modelFailure = "unavailable"
 	modelDisabled       modelFailure = "profile_disabled"
+	modelInspection     modelFailure = "inspection_blocked"
 	modelUnconfirmed    modelFailure = "unconfirmed"
 	modelStopped        modelFailure = "stopped"
 )
@@ -43,6 +44,8 @@ func (f modelFailure) warning() string {
 		return "Model account is unavailable. Refresh model access before authorizing again."
 	case modelDisabled:
 		return "The deployment profile does not allow this model account."
+	case modelInspection:
+		return "Input inspection blocked this request. Review the prompt and account policy."
 	case modelUnconfirmed:
 		return "No completed model response was recorded."
 	case modelStopped:
@@ -54,6 +57,8 @@ func (f modelFailure) warning() string {
 
 func modelFailureReason(err error) modelFailure {
 	switch {
+	case errors.Is(err, model.ErrSensitiveInput), errors.Is(err, model.ErrInspectionRequired):
+		return modelInspection
 	case errors.Is(err, model.ErrBinding):
 		return modelBindingChanged
 	case errors.Is(err, model.ErrAuth):

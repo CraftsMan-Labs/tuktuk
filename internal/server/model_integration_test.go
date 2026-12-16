@@ -17,6 +17,12 @@ import (
 // A bridge may start a child agent, but cannot spend the operator's grant.
 // The sibling's completed tool must not repeat while the agent waits or resumes.
 func TestBridgeChildModelRecovery(t *testing.T) {
+	t.Run("authorized", func(t *testing.T) { bridgeChildModel(t, false) })
+	t.Run("restricted after restart", func(t *testing.T) { bridgeChildModel(t, true) })
+}
+
+func bridgeChildModel(t *testing.T, restrict bool) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
 	const workflow = `{"version":1,"id":"dispatch","start":"split","steps":[
 	{"id":"split","type":"parallel","children":["send","draft"],"join":"allSettled","next":"done"},
 	{"id":"send","type":"effect","action":"notify","body":{"synthetic":true},"next":"sent"},
@@ -85,6 +91,13 @@ func TestBridgeChildModelRecovery(t *testing.T) {
 			t.Fatal(url, w.Code, w.Body)
 		}
 	}
+	if restrict {
+		t.Setenv("TUKTUK_PROFILE", "restricted")
+		config := fmt.Sprintf(`{"profile":"local","accounts":{"lab":{"mode":"local","url":"%s/v1","models":["demo"],"pii_patterns":["hello"]}}}`, receiver.URL)
+		if err := home.Atomic(root, "models.json", []byte(config)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h = open()
 	var preview engine.View
 	call("GET", path, "", &preview)
@@ -103,6 +116,16 @@ func TestBridgeChildModelRecovery(t *testing.T) {
 	body := fmt.Sprintf(`{"taskId":%q,"seq":%d,"binding":%q,"commandId":"authorize"}`, child.ID, child.Model.Seq, accounts[0].Binding)
 	var completed engine.View
 	call("POST", path+"/model", body, &completed)
+	if restrict {
+		h = open()
+		var paused engine.View
+		call("GET", path, "", &paused)
+		data, err := json.Marshal(paused.Tasks)
+		if err != nil || !strings.Contains(string(data), "Input inspection blocked") || calls.Load() != 0 || tools.Load() != 1 {
+			t.Fatal("inspection did not survive replay or repeated work", paused.Tasks, err)
+		}
+		return
+	}
 	if completed.Status != "completed" {
 		t.Fatal(completed.Tasks)
 	}

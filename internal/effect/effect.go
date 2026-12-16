@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
 )
@@ -83,8 +84,12 @@ func Load(root *os.Root) (Registry, error) {
 	return registry, err
 }
 
-// LoadGrants reads targets and their optional gates from the same private file.
+// LoadGrants reads the private targets and gates under the deployment ceiling.
 func LoadGrants(root *os.Root) (Registry, map[string]Gate, error) {
+	profile, err := deployment.Current()
+	if err != nil {
+		return nil, nil, err
+	}
 	data, err := home.ReadPrivateConfig(root, configName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Registry{}, map[string]Gate{}, nil
@@ -101,8 +106,12 @@ func LoadGrants(root *os.Root) (Registry, map[string]Gate, error) {
 	if json.Unmarshal(data, &grants, json.RejectUnknownMembers(true)) != nil || grants == nil {
 		return nil, nil, errors.New("invalid effects.json registry")
 	}
-	registry := make(Registry, len(grants))
-	gates := make(map[string]Gate)
+	var registry Registry
+	var gates map[string]Gate
+	if profile != deployment.AirGapped {
+		registry = make(Registry, len(grants))
+		gates = make(map[string]Gate)
+	}
 	for action, grant := range grants {
 		target := Target{URL: grant.URL, Strategy: grant.Strategy}
 		if grant.TTLSeconds != nil && (target.Strategy != "idempotent" || json.Unmarshal(grant.TTLSeconds, &target.TTLSeconds) != nil) {
@@ -110,6 +119,9 @@ func LoadGrants(root *os.Root) (Registry, map[string]Gate, error) {
 		}
 		if !plan.ValidID(action) || !target.Valid() {
 			return nil, nil, fmt.Errorf("invalid effect grant for action %q", action)
+		}
+		if profile == deployment.AirGapped {
+			continue
 		}
 		registry[action] = target
 		if grant.Gate.Version != "" {
@@ -130,6 +142,10 @@ var transport = &http.Transport{
 // Dispatch sends the pinned compact JSON bytes. False means acceptance was not
 // confirmed; it does not imply the receiver did not apply the effect.
 func (r Registry) Dispatch(i Intent, body []byte, recovery bool, now func() time.Time) bool {
+	profile, err := deployment.Current()
+	if err != nil || profile == deployment.AirGapped {
+		return false
+	}
 	target, ok := r[i.Action]
 	if !ok || target != i.Target || !target.Valid() || i.Key == "" {
 		return false
