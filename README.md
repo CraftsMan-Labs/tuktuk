@@ -2,7 +2,7 @@
 
 Run a JSON workflow from the terminal, review it in the browser and resume it after a server restart. The Linux executable includes the server, CLI and web assets. No Pi, Node.js, model or external service is required at runtime.
 
-**Use synthetic data.** The local journal stores the workflow, full input and signal values in plaintext for its lifetime. This release does not provide worker isolation, model access controls, PII screening, authenticated audit or approval for classified use.
+**Use synthetic data.** The local journal stores the workflow, full input, signal values, model prompts and output in plaintext. This release does not provide worker isolation, PII screening, authenticated audit or approval for classified use.
 
 ## Build and start
 
@@ -74,6 +74,54 @@ Each signal name and key pair must be unique within the plan. A receipt can arri
 
 The CLI prints a fresh command ID to stderr before sending. If the response is lost, retry `POST /api/runs/{id}/signals` with the bearer credential, not a browser cookie. Send `taskId` (the run ID for the root), `signal`, `key`, `version: 1`, `value` and the same `commandId`. An identical retry returns `duplicate` even after completion. Changed content or a new command for a used key returns 409. API responses and event streams show receipt metadata and a digest instead of the value. Verify hashes against the local journal, not these projections.
 
+## Receive signed events
+
+A trusted local bridge can start a workflow and send a callback. TukTuk accepts **its own signed envelope** on loopback, not native GitHub or Salesforce webhooks. The bridge must verify upstream requests and map them into this format. Never expose the operator API or give a bridge the operator login code.
+
+For a fresh synthetic installation, use the `case-routing` workflow with the `confirmation` step from [Wait for a signal](#wait-for-a-signal). Create `connectors.json` in the TukTuk home. It must be a regular file owned by the operator, mode `0600` or `0400`, with one link and at most 64 KiB. If it already exists, merge the grant instead of overwriting other sources. Generate a different random 32-byte key per source and encode it as 64 lowercase hex digits.
+
+```sh
+umask 077
+home=${TUKTUK_HOME:-"$HOME/.tuktuk"}
+key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+cat > "$home/connectors.json" <<JSON
+{"crm":{"secret":"$key","adapter":"salesforce","event":"case_updated","planId":"case-routing",
+        "callback":{"event":"case_ack","signal":"confirmed","key":"case"}}}
+JSON
+unset key
+```
+
+Use `deliver` to sign a local test file. Run both commands before approving the case:
+
+```sh
+cat > "$home/start.json" <<'JSON'
+{"version":1,"event":"case_updated","deliveryId":"d1","payload":{"caseId":"SUP-1042","priority":"high"}}
+JSON
+cat > "$home/ack.json" <<'JSON'
+{"version":1,"event":"case_ack","deliveryId":"cb1","parentId":"d1","payload":{"received":true}}
+JSON
+./tuktuk deliver crm "$home/start.json"
+./tuktuk deliver crm "$home/ack.json"
+```
+
+The first request starts a run. The callback targets the start’s `deliveryId`, not a run ID. It records an early signal but cannot approve the case. Check the source and delivery in the console, then approve. The run consumes the receipt and completes. Repeat either command with the same file to get `duplicate`, including after a restart. Use a new start ID only for a new event.
+
+| Adapter | Required start payload fields |
+| --- | --- |
+| `salesforce` | Nonempty strings `caseId` and `priority` |
+| `github` | Nonempty strings `repository` and `action`, positive integer `issueNumber` |
+| `generic` | Any JSON object |
+
+The start payload becomes the workflow input. Both start and callback payloads must be objects up to 64 KiB. The local journal stores both in plaintext; the browser shows only a digest and metadata for callback values. Keep secrets out of payloads. Each grant permits one workflow and optionally one root signal. The workflow can still run its authorized effects, so review its permissions before connecting a source.
+
+### Bridge protocol
+
+POST the exact JSON bytes to `/hooks/<source>` at the server address, without query parameters, browser credentials or an `Origin` header. Set `Content-Type: application/json` and `X-TukTuk-Timestamp` to Unix seconds within five minutes of server time. Set `X-TukTuk-Signature` to `sha256=` followed by lowercase hex HMAC-SHA256 using the **decoded key bytes**. Sign `v1`, the source ID and the timestamp, each followed by one LF, then the unchanged request body including any trailing newline.
+
+Success returns only `runId` and `result` (`started`, `delivered` or `duplicate`). This acknowledges durable intake, not successful workflow completion. On a lost reply, sign again with a fresh timestamp and the original delivery ID and content. Start IDs are scoped to the source; callback IDs are scoped to that source and parent. Changed content conflicts. Replace the private registry atomically to rotate a key or remove access. Grant changes do not retarget existing runs. To resend under a rotated key, keep the same source and route.
+
+The envelope is limited to 64 KiB plus 2048 bytes. Expect 400 for malformed events, 401 for unknown sources or invalid signatures, 403 for disallowed routes, 404 for unknown parents, 409 for conflicts and 413 for excess size. See the [protocol and recovery plan](roadmap/plns/MILESTONE-7.md).
+
 ## Run parallel tasks
 
 Save this as `workflows/checks.json` under the private home. Run `./tuktuk run checks "$home/case.json"` with the synthetic input above.
@@ -106,6 +154,44 @@ Each parallel step starts 2–16 children. Each child starts at a distinct step 
 
 Use `./tuktuk cancel <run-id> <task-id>` to cancel one task and its descendants, or omit the task ID to cancel the entire run. The parent’s join policy still applies. The API accepts `POST /api/runs/{id}/cancel` with `taskId` and a fresh `commandId`. Cancelling a terminal task returns 409.
 
+## Run a model step
+
+No account is needed for ordinary workflows. For local inference, start a trusted OpenAI-compatible server on loopback that implements `GET /v1/models` and `POST /v1/responses`. Replace `demo` in both files below with an ID it advertises. This example assumes a fresh TukTuk home. Merge account settings instead of overwriting an existing file.
+
+```sh
+umask 077
+home=${TUKTUK_HOME:-"$HOME/.tuktuk"}
+cat > "$home/models.json" <<'JSON'
+{"profile":"local","accounts":{"lab":{"mode":"local","url":"http://127.0.0.1:8080/v1","models":["demo"]}}}
+JSON
+cat > "$home/workflows/greeting.json" <<'JSON'
+{"version":1,"id":"greeting","start":"draft","steps":[
+  {"id":"draft","type":"model","account":"lab","model":"demo","prompt":"Say hello","next":"done"},
+  {"id":"done","type":"end"}
+]}
+JSON
+printf '{}\n' > "$home/empty.json"
+./tuktuk run greeting "$home/empty.json"
+./tuktuk models
+```
+
+The run waits for an operator. Check the destination, billing mode, identity, model and exact prompt in the console or CLI. For the CLI, take `id`, `task.id` and `task.model.seq` from the run and `binding` from the matching ready account in `tuktuk models`. Then confirm the preview:
+
+```sh
+./tuktuk model <run-id> <task-id> <seq> <binding>
+```
+
+The model receives the static prompt, not workflow input, signal values, files or tool access. Output is text, never authorization. A parallel child can run a model step under the same rules. Check the task before retrying a lost reply. If dispatch was uncertain, **another attempt may incur another charge**. TukTuk never retries inference automatically or falls back to another provider.
+
+### Cloud access
+
+Keep `models.json` private (mode `0600`). Only use `profile: "connected"` when cloud traffic is permitted. Catalog refresh can contact configured providers. Local mode restricts TukTuk to local inference, but cannot prevent a separate loopback server from forwarding data. Enforce network isolation outside TukTuk too.
+
+- **ChatGPT plan:** add an account such as `"personal":{"mode":"chatgpt","models":["gpt-6.2-sol"]}` under `accounts`. Run `./tuktuk models login personal`, open the sign-in URL locally and authorize plan usage. Refresh `./tuktuk models` to check availability. Only eligible [locally hosted open-source installations](https://developers.openai.com/siwc/token-sharing-open-source) qualify. Use `./tuktuk models logout personal` to disconnect.
+- **Separately billed OpenAI API:** configure `mode: "api"`, an explicit `models` list and the `key` in the private account entry. Never put keys in the workflow or input. Use a different account name for each billing mode.
+
+Set the workflow’s `account` and `model` to the intended pair before starting a new run. The [Milestone 8 plan](roadmap/plns/MILESTONE-8.md) describes recovery and verification.
+
 ## Send a local effect
 
 Use a dedicated synthetic receiver that you control. With the server stopped, save this as `effects.json` in the TukTuk home with mode `0600`:
@@ -114,7 +200,7 @@ Use a dedicated synthetic receiver that you control. With the server stopped, sa
 {"notify":{"url":"http://127.0.0.1:9901/notify","strategy":"manual"}}
 ```
 
-This grants **any workflow** permission to POST a literal JSON object to that endpoint. Loopback does not authenticate the receiver. Do not point a grant at a privileged service. Restart after changing grants. Without a grant, the step fails without sending a request.
+This ungated grant lets **any workflow** POST a literal JSON object to that endpoint without review. Loopback does not authenticate the receiver. Do not point a grant at a privileged service. Without a grant, the step fails without sending a request.
 
 Save `workflows/send.json` under the same home:
 
@@ -126,6 +212,45 @@ Save `workflows/send.json` under the same home:
 ```
 
 Start the receiver and TukTuk, then run `./tuktuk run send input.json` with `{}` in `input.json`. Only the step’s `body` (an object up to 64 KiB) goes to the receiver. The workflow, including the body, remains visible in the journal and inspector. Never include secrets. The receiver must return 200, 201 or 204 only after accepting the write. Any ambiguous response pauses the task for review.
+
+### Require review before sending
+
+To review every `notify` request, replace `effects.json` with this configuration. Write a private file in the same directory and rename it into place so readers see one complete version.
+
+```json
+{
+  "notify": {
+    "url": "http://127.0.0.1:9901/notify",
+    "strategy": "manual",
+    "gate": {
+      "version": "v1",
+      "allowEdit": true,
+      "hooks": [
+        {"type":"set","field":"queue","value":"support"},
+        {"type":"denyIf","field":"blocked","equals":true},
+        {"type":"review"}
+      ]
+    }
+  }
+}
+```
+
+Run `send` again. TukTuk sets `queue` to `"support"`, rejects a body with `"blocked":true`, then pauses before sending. In the browser, check the action, destination and exact JSON body. An ordinary workflow approval cannot release this request.
+
+For the CLI, use the run ID as the root task ID. For a child, use its `c-…` ID. Inspect the proposal and use the sequence you actually reviewed:
+
+```sh
+./tuktuk inspect-review <run-id> <task-id>
+./tuktuk review <run-id> <task-id> <approval-seq> approve
+```
+
+Use `reject` instead of `approve` to stop the task. When `allowEdit` is true, `edit body.json` submits a **replacement object**, not a patch. TukTuk reruns the hooks from the beginning. An accepted edit creates a new sequence and sends nothing. Inspect the resulting body before approving that sequence. The journal retains submitted edits and review evidence in plaintext.
+
+Hooks run in order. A gate requires a version ID, an explicit `allowEdit` boolean and 1–16 hooks ending in one `review`. `set` and `denyIf` use top-level fields and scalar JSON values. A missing field does not match explicit `null`. Keep objects within 64 KiB. These are built-in operations, not scripts.
+
+The API accepts `POST /api/runs/{id}/review`. Copy `stepId`, `approvalSeq`, `digest` and `policyDigest` from the task’s `review`, add `taskId`, a fresh `commandId` and `decision` (`approve`, `reject` or `edit`). Only `edit` includes `body`, as an object. A stale decision returns 409. Fetch the latest run instead of replaying the decision against a newer proposal.
+
+TukTuk rechecks grants before dispatch and on restart. A changed destination or policy requires fresh review, even if the version label stays the same. If editing is no longer permitted, review starts over from the workflow body. Removing a required gate blocks the already reviewed proposal. **Remove the entire grant to disable the action**: removing only the gate makes new requests automatic. A request already in flight cannot be recalled. If the grant changes after intent and the result is unknown, reconcile the write instead of approving another send.
 
 ### Recover an interrupted write
 
@@ -184,4 +309,4 @@ The server reads older journals without rewriting their history. New task checkp
 
 The browser and CLI share one local operator identity. `tuktuk run` prints its command ID to stderr before submission. If the reply is lost, check run history or retry `POST /api/runs` with the same `planId`, `input` and `commandId` to recover the original run. Changed content under that command ID conflicts. **Running the CLI command again creates a new run and can repeat external writes.**
 
-See the [architecture](roadmap/architecture.md) and [feature matrix](roadmap/feature-matrix.md) for future model adapters, remote connectors, hooks, executable extensions and deployment controls.
+See the [architecture](roadmap/architecture.md) and [feature matrix](roadmap/feature-matrix.md) for future model adapters, remote connectors, executable extensions and deployment controls.

@@ -2,7 +2,7 @@
 
 TukTuk is a server-first workflow engine. The [Linux foundation](../README.md) runs versioned JSON workflows with scalar branches, human approvals, single-use signals, absolute deadlines, parallel tasks, joins and cancellation. One Go executable serves both the CLI and an embedded TypeScript browser UI. It does not launch Pi.
 
-**Delivered:** a single local operator, authenticated loopback HTTP, a synced event log, restart recovery, a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. The sections below describe the wider design. Connectors, hooks, model adapters, agents, arbitrary plugin code, OS isolation and PII screening remain planned. The [feature matrix](feature-matrix.md) tracks the broader acceptance criteria.
+**Delivered:** a single local operator, authenticated loopback HTTP, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded model turns](../README.md#run-a-model-step), a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. Native vendor event connections, autonomous tool use, arbitrary plugin code, OS isolation and PII screening remain planned. The [feature matrix](feature-matrix.md) tracks the broader acceptance criteria.
 
 ## Future example: route a Salesforce case
 
@@ -31,7 +31,7 @@ Define a workflow as versioned data: input types, named steps, permitted actions
 
 Version 1 accepts up to 64 reachable steps in an acyclic graph. Each run pins its validated plan and input. The server appends and syncs each event before advancing or notifying readers. Restart reconstructs the next step from committed transitions, truncates only an unfinished final record and refuses a corrupt complete record. The SHA-256 chain detects accidental corruption. It cannot authenticate history or detect a writer who replaces the chain or removes its tail.
 
-- **Triggers:** A client, schedule, webhook, polling connector or authorized event subscription can start a run. Adapters normalize Salesforce, GitHub and other API inputs into a source identity, event type, delivery ID and typed payload. Treat payloads as data, never as permission grants.
+- **Triggers:** A local operator or a [signed bridge](../README.md#receive-signed-events) can start a run. TukTuk validates the source’s event type and payload, then pins the route without its key. A callback can supply only the declared root signal on the original source’s run. Operator privileges never come from a payload. Schedules, polling and native vendor subscriptions remain planned.
 - **Control flow:** Support conditional branches, parallel steps with explicit joins, bounded loops and nested workflows. Pin the plan version per run. Record external inputs, model outputs, human decisions and any ordering that affects a branch. Given the same plan and recorded inputs, the scheduler must choose the same transitions. A fresh model call need not return the same answer.
 - **Recovery:** Validate every journal before dispatch. Checkpoint completed steps. The [loopback effect adapter](../README.md#send-a-local-effect) records intent before sending. For unfinished requests, retry only within the receiver’s deduplication window or after authoritative confirmation of absence. Otherwise stop for reconciliation. A recorded uncertain result requires an operator, not another restart.
 
@@ -39,7 +39,7 @@ Version 1 accepts up to 64 reachable steps in an acyclic graph. Each run pins it
 
 Publish typed events for run, step, model, tool and approval outcomes. Allow authorized users to register custom events and actions. An observer sees only permitted fields. A separately authorized subscription can start another workflow. Track the originating event and bound trigger depth to prevent feedback loops.
 
-Before dispatch, a hook may propose an edit, replace an action, reject it or request human review. Run hooks in a declared order with their own restricted permissions. Hooks cannot rewrite committed events, remove data restrictions or disable mandatory checks.
+Today a private effect grant can [require review before sending](../README.md#require-review-before-sending). Its ordered hooks set a field, deny a matching body or request review. The engine reruns the hooks on edits and binds the decision to the specific proposal. Future plugin hooks must respect the same constraints. Hooks cannot rewrite committed events, remove data restrictions or disable mandatory checks.
 
 Policy determines which actions run automatically, which require a named reviewer role and which are forbidden. Persist a pending review across disconnects and restarts. An authorized reviewer may approve, reject or return an edited proposal. Revalidate edits as new proposals. Bind approval to one run, step, action, destination and exact input. Reject expired or reused approvals and recheck current policy before dispatch. **Approval cannot override a denial.**
 
@@ -126,7 +126,7 @@ Before extraction, reject unsafe paths, links and oversized archives. Verify int
 
 ## Build order
 
-The model-free engine and local clients are in place. Before adding connectors, follow the [durable execution roadmap](durable-execution.md) for task checkpoints, signals, recovery from uncertain writes and approval rules.
+The engine, local clients, signed bridge protocol and operator-authorized model steps are in place. The [durable execution roadmap](durable-execution.md) covers recovery guarantees and deployment controls.
 
 | Stage | Deliverable | Proof before moving on |
 | --- | --- | --- |

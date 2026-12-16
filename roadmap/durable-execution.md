@@ -2,7 +2,7 @@
 
 TukTuk runs a durable root task and its owned children per workflow. A restart resumes the last committed checkpoints, including pending reviews, signal receipts, deadlines and joins.
 
-The [current release](../README.md) accepts signals from the local operator only. External actions and model calls are proposed below.
+The [current release](../README.md) supports operator signals, signed bridge callbacks, reviewed local effects and operator-authorized model steps.
 
 ## What we take from Pi Durable
 
@@ -86,9 +86,9 @@ Pi Durable’s [tool gates](https://github.com/earendil-works/pi/tree/main/packa
 | 3. Signals and timers — delivered | Durable waits and absolute deadlines | Deliver before sleep, deliver twice, restart while asleep and race a delivery against expiry. Only one outcome wins. |
 | 4. Parallel work — delivered | Ownership, joins and cancellation | Restart during a join. Verify each join policy and child-first cleanup. |
 | 5. External effects — delivered for [loopback HTTP](../README.md#send-a-local-effect) | Recovery contracts and operator reconciliation | Kill the worker after receiver acceptance but before local acknowledgement. Do not duplicate the write. |
-| 6. Hooks and policy | Permissioned edits and action-bound review | Change approved arguments or remove a required gate. Neither case may dispatch the original approval. |
-| 7. Connectors | Authenticated event sources and callbacks | Route a synthetic case, handle a duplicate webhook and reject an unauthorized sender. |
-| 8. Models and agents | [ChatGPT plan usage, API keys and local inference](architecture.md#milestone-8-model-access), provider adapters and child agents | Resume interrupted work under current permissions without repeating completed tools or silently changing the provider, account or billing mode. |
+| 6. Hooks and policy — delivered for [declarative effect gates](plns/MILESTONE-6.md) | Permissioned edits and action-bound review | Change approved arguments or remove a required gate. Neither case may dispatch the original approval. |
+| 7. Connectors — delivered for [signed bridge events](plns/MILESTONE-7.md) | Authenticated sources and root callbacks | Route a synthetic case, handle a duplicate webhook after restart and reject an unauthorized sender. |
+| 8. Models and agents — [bounded model turns](plns/MILESTONE-8.md) | [ChatGPT plan usage, API keys and local inference](architecture.md#milestone-8-model-access) on root or child tasks | Resume interrupted work under current permissions without repeating completed tools or silently changing the provider, account or billing mode. |
 | 9. Restricted deployment | Worker isolation and release controls | Demonstrate the [required controls](feature-matrix.md#capabilities) on the target system before seeking approval. |
 
 Use synthetic data throughout development. No phase by itself authorizes classified use.
