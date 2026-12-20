@@ -203,8 +203,13 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 	}
 	p := c.policy()
 	if a := input.Agent; a != nil {
-		if input.Chat && slices.Contains(a.Tools, findPathTool) && !p.allowsPathSearch() {
-			return TextOutput{}, ErrDisabled
+		if input.Chat && slices.Contains(a.Tools, findPathTool) {
+			if !p.allowsPathSearch() {
+				return TextOutput{}, ErrDisabled
+			}
+			if g.sharing(name) == sharingPrivate && slices.ContainsFunc(a.History, sharedFind) {
+				return TextOutput{}, ErrDisabled
+			}
 		}
 		if slices.ContainsFunc(a.Tools, workspace.IsTool) {
 			w, err := p.workspaceGrant(g, name, a.Tools)
@@ -310,6 +315,7 @@ func prepareTurn(g grant, input TextRequest) (turnRequest, error) {
 		if err != nil {
 			return turnRequest{}, err
 		}
+		r.native.shareFiles = g.sharing(input.Model) != sharingPrivate
 		// Govern each decoded message as text, not as a workflow protocol.
 		input.Agent = nil
 	}
@@ -373,13 +379,14 @@ func (s service) respond(ctx context.Context, root *os.Root, account string, g g
 	session := getUsageSession(root)
 	var payload any = r
 	var inputs any = r.Input
+	instructions := r.native.instructions()
 	if r.native != nil {
-		inputs = nativeInputs(g.Mode, r.Input, r.native.history)
+		inputs = nativeInputs(g.Mode, r.Input, r.native.history, instructions)
 	}
 	tools := r.native.declarations(g.Mode)
 	switch g.Mode {
 	case "anthropic":
-		request := anthropicRequest{Model: r.Model, Messages: inputs, Stream: r.Stream, MaxTokens: r.MaxOutputTokens, Tools: tools}
+		request := anthropicRequest{Model: r.Model, Messages: inputs, System: instructions, Stream: r.Stream, MaxTokens: r.MaxOutputTokens, Tools: tools}
 		if r.native.enabled() {
 			request.ToolChoice = &anthropicToolChoice{Type: "auto", DisableParallel: true}
 		}
@@ -393,7 +400,7 @@ func (s service) respond(ctx context.Context, root *os.Root, account string, g g
 			request.StreamOptions = &completionStreamOptions{IncludeUsage: true}
 		}
 		payload = request
-		if r.native != nil && len(r.native.history) != 0 {
+		if r.native != nil && (len(r.native.history) != 0 || instructions != "") {
 			payload = struct {
 				completionRequest
 				Messages any `json:"messages"`
@@ -403,10 +410,11 @@ func (s service) respond(ctx context.Context, root *os.Root, account string, g g
 		if r.native != nil {
 			request := struct {
 				turnRequest
-				Input    any        `json:"input"`
-				Tools    []wireTool `json:"tools,omitempty"`
-				Parallel *bool      `json:"parallel_tool_calls,omitempty"`
-			}{turnRequest: r, Input: inputs, Tools: tools}
+				Input        any        `json:"input"`
+				Instructions string     `json:"instructions,omitempty"`
+				Tools        []wireTool `json:"tools,omitempty"`
+				Parallel     *bool      `json:"parallel_tool_calls,omitempty"`
+			}{turnRequest: r, Input: inputs, Instructions: instructions, Tools: tools}
 			if r.native.enabled() {
 				request.Parallel = new(false)
 			}

@@ -44,7 +44,7 @@ func (a *console) checkModelTarget(account string) {
 	}
 	if current, ok := a.cachedDestination(d.account, d.name, d.binding); !ok {
 		c.resetSession()
-		c.target = destination{}
+		c.setDestination(destination{})
 		a.transcript()
 	} else if d.mode != "" {
 		c.target = current
@@ -313,7 +313,7 @@ func (a *console) selectModel() {
 	if c.target.binding != "" && d.modelKey() != c.target.modelKey() {
 		c.resetSession()
 	}
-	c.target = d
+	c.setDestination(d)
 	c.remember(d)
 	a.openChat()
 }

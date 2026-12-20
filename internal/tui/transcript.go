@@ -10,9 +10,10 @@ import (
 // An extra row is anchored after a count of model messages. Its payload is
 // immutable once laid out, allowing the settled transcript to stay cached.
 type transcriptEntry struct {
-	after int
-	find  *findTurn
-	call  *agent.Observation
+	after      int
+	find       *findTurn
+	call       *agent.Observation
+	findStatus string
 }
 
 const (
@@ -128,7 +129,7 @@ func (a *console) transcript() {
 				if entry.find != nil {
 					fits = t.localSearch(entry.find)
 				} else {
-					fits = t.toolCall(entry.call)
+					fits = t.toolCall(entry)
 				}
 				t.blocks = append(t.blocks, transcriptBlock{entry: entry, end: len(t.rows), fits: fits})
 				entries++

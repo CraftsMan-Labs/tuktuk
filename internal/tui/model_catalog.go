@@ -65,6 +65,7 @@ func (c *catalog) addAccounts(accounts []model.Account) {
 			d := destination{
 				account: acct.Account, name: name, binding: acct.Binding, mode: acct.Mode,
 				identity: acct.Identity, url: acct.URL, label: acct.Labels[name], localFind: acct.LocalFind,
+				fileSharing: acct.FileSharing[name],
 			}
 			if grant, ok := acct.Workspaces[name]; ok && acct.Mode == "local" {
 				d.grant = &grant

@@ -13,8 +13,6 @@ import (
 	"time"
 	"unicode"
 
-	"tuktuk/internal/engine"
-	"tuktuk/internal/home"
 	"tuktuk/internal/pathsearch"
 )
 
@@ -28,6 +26,10 @@ type findState uint8
 
 const (
 	findReview findState = iota + 1
+	findScanning
+	findChoices
+	findPreviewing
+	findShareReview
 	findSearching
 	findDeclining
 	findComplete
@@ -39,10 +41,13 @@ const (
 
 // Turns are immutable once given to the render cache.
 type findTurn struct {
-	bound           *findBinding
-	request, output string
-	target          findRequest
-	state           findState
+	bound               *findBinding
+	request, output     string
+	target              findRequest
+	state               findState
+	mode, path, outcome string
+	scan                *findScanReply
+	preview             *findPreviewReply
 }
 
 // Only an explicit, operator-entered /find command can use this parser.
@@ -88,7 +93,7 @@ func (c *conversation) latestFind() *findTurn {
 
 func (a *console) findActive() bool {
 	f := a.chat.latestFind()
-	return f != nil && (f.state == findReview || f.state == findSearching || f.state == findDeclining)
+	return f != nil && f.state >= findReview && f.state <= findDeclining
 }
 
 func (a *console) openFind(target findRequest, request string) {
@@ -137,18 +142,13 @@ func (a *console) findKey(k key) {
 		if f.bound != nil {
 			switch f.state {
 			case findReview:
-				a.decideFind(*f, "reject")
-			case findSearching, findDeclining:
+				a.decideFind(*f, "reject", "")
+			case findShareReview:
 				next := *f
-				if next.target.Scope == "reject" {
-					next.target.Scope = ""
-				}
-				next.state = findCanceled
-				a.setFind(next)
-				cmd := engine.CancelRequest{TaskID: f.bound.taskID, CommandID: home.Token(16)}
-				a.load(query{kind: "find-cancel", id: f.bound.runID, command: &action{
-					verb: "cancel", path: "runs/" + f.bound.runID + "/cancel", id: cmd.CommandID, body: []byte(encoded(cmd)),
-				}})
+				next.state, next.path, next.preview = findChoices, "", nil
+				a.showFindReview(next)
+			default:
+				a.cancelBoundFind(*f)
 			}
 			return
 		}
@@ -170,10 +170,19 @@ func (a *console) findKey(k key) {
 		a.move(k.name)
 		return
 	}
-	if f.state != findReview {
+	if f.state == findChoices || f.state == findShareReview {
+		a.fileReviewKey(*f, k)
+		return
+	}
+	if f.state != findReview || a.busy() {
 		return
 	}
 	switch k.name {
+	case "\x12":
+		if f.bound != nil && f.target.Kind != "folder" {
+			a.findScope, a.findScopeInvalid, a.notice = "", false, ""
+			a.load(query{kind: "find-models"})
+		}
 	case "paste", "oversize":
 		a.findScope, a.findScopeInvalid = "", false
 		a.notice = "Type the scope yourself; paste is disabled."
@@ -186,7 +195,11 @@ func (a *console) findKey(k key) {
 			a.findScope, a.findScopeInvalid = "", false
 			a.notice = f.scopeHint()
 		} else if f.bound != nil {
-			a.decideFind(*f, a.findScope)
+			if a.findScope != "reject" && f.canReviewFiles() {
+				a.scanFind(*f, a.findScope)
+			} else {
+				a.decideFind(*f, a.findScope, "")
+			}
 		} else {
 			next := *f
 			next.target.Scope, next.state = a.findScope, findSearching
@@ -249,12 +262,23 @@ func (t *transcriptLayout) localSearch(f *findTurn) int {
 	switch f.state {
 	case findReview:
 		status, style = "Review required", transcriptPending
+	case findScanning:
+		status, style = "Searching privately…", transcriptPending
+	case findChoices:
+		status, style = "Select an exact file", transcriptPending
+	case findPreviewing:
+		status, style = "Preparing private preview…", transcriptPending
+	case findShareReview:
+		status, style = "Review file before sharing", transcriptPending
 	case findSearching:
 		status, style = "Searching…", transcriptPending
 	case findDeclining:
 		status, style = "Declining…", transcriptPending
 	case findComplete:
-		status = "Complete"
+		status = f.outcome
+		if status == "" {
+			status = "Complete"
+		}
 	case findUnavailable:
 		status = "No private results returned"
 	case findFailed:
@@ -276,13 +300,27 @@ func (t *transcriptLayout) localSearch(f *findTurn) int {
 			t.wrap("This request and its results stay out of model input.", "  ", "  ", transcriptBody, true, nil)
 		} else {
 			b := f.bound
-			t.wrap("Only you see matches; the model gets status only.", "  ", "  ", transcriptBody, true, nil)
+			t.wrap(findPrivacyNotice(f.canReviewFiles()), "  ", "  ", transcriptBody, true, nil)
 			t.wrap(fmt.Sprintf("Continues with up to %d remaining model request(s).", b.remaining), "  ", "  ", transcriptBody, true, nil)
 			t.wrap(chatSafe(fmt.Sprintf("Run %s   Task %s   Review %d   Call %s", b.runID, b.taskID, b.seq, b.callID)), "  ", "  ", transcriptBody, true, nil)
 		}
-	case findComplete:
-		for line := range strings.SplitSeq(f.output, "\n") {
-			t.wrap(chatSafe(line), "  ", "  ", transcriptCode, false, nil)
+	case findChoices:
+		t.fileChoices(f)
+	case findShareReview:
+		t.filePreview(f)
+	case findSearching:
+		if f.path != "" {
+			t.wrap("File selected for sharing: "+chatSafe(strconv.Quote(f.path)), "  ", "    ", transcriptBody, true, nil)
+		}
+	case findComplete, findUnavailable:
+		if f.path != "" {
+			t.wrap("Approved file (path shown only here): "+chatSafe(strconv.Quote(f.path)), "  ", "    ", transcriptBody, true, nil)
+		}
+		if f.output != "" {
+			if f.bound != nil {
+				t.wrap("Search results (private)", "  ", "  ", transcriptBody, true, nil)
+			}
+			t.findLiteral(f.output)
 		}
 	case findFailed:
 		t.wrap(chatSafe(f.output), "  ", "  ", transcriptBody, true, nil)

@@ -50,16 +50,17 @@ var (
 
 // Account is the public, credential-free preview of a configured model account.
 type Account struct {
-	Account    string                     `json:"account"`
-	Mode       string                     `json:"mode"`
-	Identity   string                     `json:"identity"`
-	URL        string                     `json:"url"`
-	Models     []string                   `json:"models"`
-	Binding    string                     `json:"binding"`
-	Status     string                     `json:"status"`
-	Labels     map[string]string          `json:"labels,omitempty"`
-	LocalFind  bool                       `json:"localFind,omitempty"`
-	Workspaces map[string]workspace.Grant `json:"workspaces,omitempty"`
+	Account     string                     `json:"account"`
+	Mode        string                     `json:"mode"`
+	Identity    string                     `json:"identity"`
+	URL         string                     `json:"url"`
+	Models      []string                   `json:"models"`
+	Binding     string                     `json:"binding"`
+	Status      string                     `json:"status"`
+	Labels      map[string]string          `json:"labels,omitempty"`
+	LocalFind   bool                       `json:"localFind,omitempty"`
+	FileSharing map[string]string          `json:"fileSharing,omitempty"`
+	Workspaces  map[string]workspace.Grant `json:"workspaces,omitempty"`
 }
 
 type service struct {
@@ -89,8 +90,11 @@ func (s service) list(ctx context.Context, root *os.Root) ([]Account, error) {
 	for _, name := range names {
 		g := c.Accounts[name]
 		a, _, err := s.resolve(ctx, root, p, name, g)
-		if err == nil && len(g.Workspaces) != 0 {
-			a.Workspaces = p.visibleWorkspaces(g, a.Models)
+		if err == nil {
+			a.setFindSharing(p, g)
+			if len(g.Workspaces) != 0 {
+				a.Workspaces = p.visibleWorkspaces(g, a.Models)
+			}
 		}
 		list = append(list, a)
 	}
@@ -221,6 +225,50 @@ func CheckBinding(ctx context.Context, root *os.Root, account, name, binding str
 	return checkCurrent(root, p, account, g)
 }
 
+// FindSharing revalidates the account's discovery binding and returns its
+// current file-sharing mode. It does not authorize any file or search scope.
+func FindSharing(ctx context.Context, root *os.Root, account, name, binding string) (string, error) {
+	return providers.findSharing(ctx, root, account, name, binding)
+}
+
+func (s service) findSharing(ctx context.Context, root *os.Root, account, name, binding string) (string, error) {
+	if !ValidBinding(binding) {
+		return "", ErrBinding
+	}
+	c, err := load(root)
+	if err != nil {
+		return "", err
+	}
+	p := c.policy()
+	if !p.allowsPathSearch() {
+		return "", ErrDisabled
+	}
+	g, err := c.allowed(account)
+	if err != nil {
+		return "", err
+	}
+	if !g.allows(name) {
+		return "", ErrNotAllowed
+	}
+	if _, _, err := s.resolveBound(ctx, root, p, account, g, name, binding); err != nil {
+		return "", err
+	}
+	if err := checkCurrent(root, p, account, g); err != nil {
+		return "", err
+	}
+	return g.sharing(name), nil
+}
+
+func (a *Account) setFindSharing(p accountPolicy, g grant) {
+	a.LocalFind = p.allowsPathSearch()
+	if a.LocalFind {
+		a.FileSharing = make(map[string]string, len(a.Models))
+		for _, name := range a.Models {
+			a.FileSharing[name] = g.sharing(name)
+		}
+	}
+}
+
 func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, account string, g grant) (Account, string, error) {
 	a := Account{Account: account, Mode: g.Mode, URL: g.URL, Models: []string{}, Status: "unavailable"}
 	if err := p.checkGrant(g); err != nil {
@@ -290,7 +338,6 @@ func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, ac
 		return a, "", ErrNotAllowed
 	}
 	a.Models, a.Labels, a.Status = models, labels, "ready"
-	a.LocalFind = p.allowsPathSearch()
 	a.Binding = bind(p, g, a)
 	return a, bearer, nil
 }
@@ -356,5 +403,16 @@ func bind(p accountPolicy, g grant, a Account) string {
 		}
 	}
 	g.governance.bind(g.Models, write)
+	if len(g.FileSharing) != 0 {
+		write("")
+		write("file-sharing-v1")
+		writeSize(len(g.FileSharing))
+		for _, name := range g.Models {
+			if mode, ok := g.FileSharing[name]; ok {
+				write(name)
+				write(mode)
+			}
+		}
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }

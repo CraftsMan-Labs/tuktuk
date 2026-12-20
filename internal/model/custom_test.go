@@ -131,12 +131,16 @@ func TestCustomAccountPolicy(t *testing.T) {
 			t.Fatal("unsafe base accepted", base)
 		}
 	}
-	const existing = `{"profile":"connected","accounts":{"gateway":{"mode":"custom","url":"https://host/v1","key":"test-key","models":["demo"]}},"governance":{"rules":{"secret":"private"},"models":{"gateway":{"url":"https://host/v1","models":{"demo":{"secret":"deny"}}}}}}`
+	const existing = `{"profile":"connected","accounts":{"gateway":{"mode":"custom","url":"https://host/v1","key":"test-key","models":["demo"],"file_sharing":{"demo":"selected"}}},"governance":{"rules":{"secret":"private"},"models":{"gateway":{"url":"https://host/v1","models":{"demo":{"secret":"deny"}}}}}}`
 	if err := root.WriteFile(configName, []byte(existing), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddCustom(root, "second", "https://second.example/v1", []string{"demo"}, "custom", key); err != nil {
 		t.Fatal(err)
+	}
+	c, err := load(root)
+	if err != nil || c.Accounts["gateway"].FileSharing["demo"] != "selected" {
+		t.Fatal("existing file sharing grant lost", err)
 	}
 	in := TextRequest{Account: "gateway", Model: "demo", Binding: strings.Repeat("a", 64), Prompt: "private"}
 	if _, err := Infer(t.Context(), root, in); !errors.Is(err, ErrGovernanceBlocked) {

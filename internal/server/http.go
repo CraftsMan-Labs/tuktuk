@@ -36,6 +36,7 @@ type api struct {
 	profile      deployment.Profile
 	log          *audit.Log
 	searchSlot   chan struct{}
+	findReviews  findReviewStore
 }
 
 type serviceHandler struct {
@@ -70,6 +71,7 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (*servi
 	mux.Handle("GET /", web.Handler())
 	mux.HandleFunc("GET "+apiRoot, discoverAPI)
 	mux.HandleFunc("POST /api/ui/find", a.audited("local.find", a.requireBearer(a.findPath)))
+	mux.HandleFunc("POST /api/ui/find/review", a.audited("local.find.review", a.requireBearer(a.findReview)))
 	a.operatorRoutes(mux, apiRoot)
 	v1 := http.NewServeMux()
 	a.operatorRoutes(v1, apiV1)
@@ -79,6 +81,7 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (*servi
 		e.Wait()
 		return nil, nil, err
 	}
+	context.AfterFunc(ctx, a.findReviews.close)
 	return &serviceHandler{Handler: a.secure(mux, v1), watchDone: watchDone}, e, nil
 }
 
@@ -303,6 +306,9 @@ func (a *api) cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := a.commands(r).Cancel(policy.Operator, r.PathValue("id"), c)
+	if err == nil {
+		a.findReviews.discardTask(r.PathValue("id"), c.TaskID)
+	}
 	reply(w, v, err)
 }
 

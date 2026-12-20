@@ -1,11 +1,12 @@
 import { agentObservation, el, evidenceField, literalCode, modelPrompt } from "./presentation.js";
 import type { ModelAccount, Observation, Run } from "./state.js";
-import { allowedDestination, decideFind, pinPreview, promptBytes, promptLimit, readSession, readSessions, sameDestination,
-  sendPreview, validBinding, type BoundFind, type ChatPreview, type ChatResult, type Destination, type FindRequest,
-  type PendingChat, type SessionItem, type ToolScope } from "./chat-api.js";
+import { allowedDestination, decideFind, FindReviewExpired, pinPreview, previewFind, promptBytes, promptLimit, readSession,
+  readSessions, sameDestination, scanFind, sendPreview, sharedFind, validBinding, type BoundFind, type ChatPreview,
+  type ChatResult, type Destination, type FindRequest, type PendingChat, type SessionItem, type ToolScope } from "./chat-api.js";
 import { chatText, readableText, streamText } from "./chat-text.js";
 import type { BuiltinCheckpoint } from "./builtins.js";
 import { createFindTurn, findCommand, type FindTurn } from "./chat-find.js";
+import { modelEndpoint } from "./providers.js";
 
 interface Options {
   catalog: {accounts?: ModelAccount[]; busy: boolean; message: string; error: string};
@@ -76,7 +77,7 @@ function toolRow(call: Observation) {
   row.dataset.tool = call.tool;
   if (call.callId) row.dataset.callId = call.callId;
   const label = el("summary");
-  label.append("Tool · ",literalCode(call.tool));
+  label.append(sharedFind(call) ? "Shared file text · " : "Tool · ",literalCode(call.tool));
   row.append(label,agentObservation(call));
   return row;
 }
@@ -151,7 +152,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   let branch = false;
   let pending: Pending | undefined;
   let progress: Progress | undefined;
-  let toolsOn = false;
+  let toolsOn = true;
   const unconfirmedFinds = new Map<string,number>();
   let busy: "opening" | "pinning" | "sending" | undefined;
   let mustInspect = false;
@@ -207,8 +208,8 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     draft.readOnly = Boolean(busy || mustInspect);
     modelButton.disabled = Boolean(busy);
     toolsButton.disabled = !account || Boolean(busy || mustInspect);
-    toolsButton.setAttribute("aria-pressed",String(toolsOn));
-    wording(toolsButton,toolsOn ? `Tools on · up to ${modelCallLimit} calls` : "Tools off");
+    toolsButton.setAttribute("aria-pressed",String(Boolean(account && toolsOn)));
+    wording(toolsButton,!target ? "Tools" : toolsOn ? `Tools on · up to ${modelCallLimit} calls` : "Tools off");
     fresh.disabled = Boolean(busy);
     clear.hidden = !draft.value || Boolean(busy || mustInspect);
     form.hidden = Boolean(progress?.bound);
@@ -453,7 +454,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     updateComposer();
     try {
       const session = await readSession(id);
-      if (!target || !sameDestination(target,session)) toolsOn = false;
+      if (!target || !sameDestination(target,session)) toolsOn = true;
       target = {account:session.account,model:session.model,binding:session.binding};
       messages = session.messages;
       checkpoint = id;
@@ -500,7 +501,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     if (recents.length > 5) recents.pop();
     if (changedDestination) {
       pending = undefined;
-      toolsOn = false;
+      toolsOn = true;
     }
     target = model;
     picker.close();
@@ -601,7 +602,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       if (active) {
         wording(reviewTitle,choice ? "Authorize a bounded tool run?" : "Authorize one request?");
         wording(reviewDescription,choice
-          ? "Review the exact prompt, tool access and model call budget. Each attempt may incur usage or charges under the billing mode shown. Tool results can go to this model; private local searches need a separate decision and reveal no paths to it."
+          ? "Review the exact prompt, tool access and model call budget. Each attempt may incur usage or charges under the billing mode shown. Tool results can go to this model. Local searches require separate approval; sharing file text requires its own decision and match paths stay private."
           : "Review the destination and exact prompt, including any previous turns. Policy may block or redact the prompt. Tools are off. Workflow inputs are not added automatically.");
         wording(authorize,choice ? `Authorize up to ${choice.maxTurns} calls` : "Authorize one request");
         reviewEvidence.replaceChildren(modelEvidence(account,destination.model));
@@ -642,8 +643,8 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       const call = calls[i];
       const search = call.tool === "find_path" && call.callId
         ? turn.tools.querySelector(`.chat-find[data-call-id="${CSS.escape(call.callId)}"]`) : undefined;
-      if (search) search.append(el("p",`Model-facing status: ${readableText(call.result)}`,"chat-find-model-status"));
-      else turn.tools.append(toolRow(call));
+      if (search && !sharedFind(call)) search.append(el("p",`Model-facing status: ${readableText(call.result)}`,"chat-find-model-status"));
+      else (search ?? turn.tools).append(toolRow(call));
     }
     if (turn.calls.length !== calls.length) turn.calls = calls;
   }
@@ -656,26 +657,44 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       mayMoveFocus:() => active && document.hasFocus() && !selectingTranscript() && !document.querySelector("dialog[open]"),
       focusComposer:() => draft.focus({preventScroll:true}),
     },{
-      destination:`${destination.account} / ${destination.model}`,
+      account:destination.account,
+      model:destination.model,
+      access() {
+        const account = catalog.accounts?.find(item => allowedDestination(item,destination));
+        const modes = find.request.kind !== "folder" && account?.localFind ? account.fileSharing : undefined;
+        const mode = modes && Object.hasOwn(modes,destination.model) ? modes[destination.model] : undefined;
+        return {
+          sharing:mode === "ask" || mode === "selected" ? mode : undefined,
+          endpoint:account ? modelEndpoint(account.mode,account.url) : undefined,
+          check:catalog.busy ? "checking" : account ? "available" : "needed",
+          issue:catalog.error ? readableText(catalog.error) : catalog.accounts && !account
+            ? "This model’s original access is not available in the current catalog." : undefined,
+        };
+      },
+      refreshAccess:refreshCatalog,
+      scan:(scope,code,signal) => scanFind(preview,find,scope,code,signal),
+      preview:(token,code,signal) => previewFind(preview,find,token,code,signal),
       turn:find.turn,
       callId:find.callId,
       maxTurns:preview.scope!.maxTurns,
-      async submit(scope,code,signal) {
+      async submit(decision,code,signal) {
         busy = "sending";
-        execution = {id:preview.runId,state:"Recording search decision"};
+        execution = {id:preview.runId,state:decision.scope === "share" ? "Recording file sharing decision" : "Recording search decision"};
         renderExecution();
         updateComposer();
         try {
-          const {text,result} = await decideFind(preview,destination,find,scope,code,signal);
-          return {text,advance(shouldFollow,shouldFocus) {
+          const {text,result} = await decideFind(preview,destination,find,decision,code,signal);
+          return {text,shared:result.calls.some(call => call.callId === find.callId && sharedFind(call)),advance(shouldFollow,shouldFocus) {
             turn.bound = undefined;
             settleTurn(turn,result,shouldFollow,shouldFocus);
           }};
         } catch (failure) {
+          if (signal.aborted) throw failure;
           busy = undefined;
           execution = {id:preview.runId,state:"Local search awaiting review"};
           renderExecution();
           updateComposer();
+          if (failure instanceof FindReviewExpired) void refreshRuns();
           throw failure;
         }
       },
@@ -841,7 +860,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     if (!changeConversation()) return;
     messages = [];
     checkpoint = target = execution = undefined;
-    toolsOn = false;
+    toolsOn = true;
     branch = false;
     turnRuns.clear();
     turnTools.clear();
@@ -968,7 +987,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
         throw Error("The earlier decision was not confirmed. Do not resubmit it; inspect or cancel this run.");
       }
       if (busy || review.open || (!existing && !changeConversation())) return false;
-      if (existing?.bound?.find.seq === result.find.seq) {
+      if (existing?.bound?.find.seq === result.find.seq && existing.bound.search.article.querySelector("form")) {
         queueMicrotask(() => {
           if (active) { existing.bound?.search.reveal(); existing.bound?.search.focus(); }
         });
@@ -977,10 +996,10 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       let turn = existing;
       if (turn) {
         turn.bound?.search.dispose();
-        if (turn.bound?.search.article.dataset.findState === "review") turn.bound.search.article.remove();
+        turn.bound?.search.article.remove();
         turn.bound = undefined;
       } else {
-        if (!target || !sameDestination(target,destination)) toolsOn = false;
+        if (!target || !sameDestination(target,destination)) toolsOn = true;
         target = destination;
         const text = resumed.messages.at(-1)!;
         messages = resumed.messages.slice(0,-1);
@@ -1003,12 +1022,11 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     },
     runChanged(run: Run) {
       const turn = progress;
-      if (busy || !turn?.bound || turn.preview.runId !== run.id) return;
+      if (busy || !turn?.bound || turn.preview.runId !== run.id || run.lastSeq < turn.bound.find.seq) return;
       const task = run.tasks.find(task => task.id === turn.preview.taskId);
       if (!task || (task.phase === "find" && task.model?.seq === turn.bound.find.seq)) return;
       const {search} = turn.bound;
       search.dispose();
-      search.article.querySelector("form")?.remove();
       const status = search.article.querySelector<HTMLElement>(".chat-find-status");
       if (task.state === "completed" && typeof task.output === "string" && !task.outputKind) {
         if (status) status.textContent = "Decision recorded elsewhere · No private results in this tab.";
@@ -1043,7 +1061,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       if (next ? restored.length || promptBytes(JSON.stringify([next])) > promptLimit
         : !restored.length || restored.length % 2 || !restored.every(text => typeof text === "string")) return false;
       resetDraft();
-      if (!target || !sameDestination(target,source)) toolsOn = false;
+      if (!target || !sameDestination(target,source)) toolsOn = true;
       target = {account:source.account,model:source.model,binding:source.binding};
       messages = restored.slice();
       branch = Boolean(source.fork);
@@ -1063,7 +1081,10 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     },
     setActive(value: boolean) {
       active = value;
-      if (!active) clearFindCodes();
+      if (!active) {
+        clearFindCodes();
+        progress?.bound?.search.suspendReview();
+      }
       panel.hidden = navigation.hidden = inspector.hidden = !value;
       if (active && !listStarted) void loadHistory();
     },
@@ -1071,6 +1092,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       updateComposer();
       renderPicker();
       updateReview();
+      progress?.bound?.search.updateAccess();
       renderExecution();
     },
   };

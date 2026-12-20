@@ -46,6 +46,9 @@ type update struct {
 	tools    []builtin.Info
 	toolPage builtin.Page
 	findText string
+
+	findScan    *findScanReply
+	findPreview *findPreviewReply
 }
 
 type query struct {
@@ -60,6 +63,7 @@ type query struct {
 	tool           builtin.Request
 	find           findRequest
 	findDecision   engine.FindDecision
+	findReview     findReviewRequest
 	chat           *chatPreview
 }
 
@@ -139,7 +143,9 @@ func (s api) fetch(ctx context.Context, q query) (u update) {
 		u.err = s.request(ctx, "plans", nil, &u.plans)
 	case "find-decision":
 		u = s.sendFindDecision(ctx, q.findDecision)
-	case "models":
+	case "find-review":
+		u = s.reviewFind(ctx, q.findReview)
+	case "models", "find-models":
 		u.err = s.request(ctx, "models", nil, &u.accounts)
 	case "submit", "find-cancel":
 		var v engine.View

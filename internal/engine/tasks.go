@@ -72,6 +72,7 @@ type change struct {
 	CommandID   string              `json:"commandId,omitempty"`
 	ApprovalSeq int                 `json:"approvalSeq,omitzero"`
 	Decision    string              `json:"decision,omitempty"`
+	FindReceipt string              `json:"findReceipt,omitempty"`
 	Signal      *signalData         `json:"signal,omitempty"`
 	Wait        signalWait          `json:"wait,omitzero"`
 	ReceiptSeq  int                 `json:"receiptSeq,omitzero"`

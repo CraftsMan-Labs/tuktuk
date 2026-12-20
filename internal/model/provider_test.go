@@ -26,6 +26,8 @@ func TestPrivateAccountConfiguration(t *testing.T) {
 		{"parent-path", `{"accounts":{"lab":{"mode":"local","url":"http://127.0.0.1:1234/v1/../v1","models":["demo"]}}}`},
 		{"cloud-override", `{"profile":"connected","accounts":{"api":{"mode":"api","url":"https://proxy.example/v1","key":"` + key + `","models":["demo"]}}}`},
 		{"empty-allowlist", `{"accounts":{"lab":{"mode":"local","url":"http://127.0.0.1:1234/v1","models":[]}}}`},
+		{"ungranted-file-sharing", `{"accounts":{"lab":{"mode":"local","url":"http://127.0.0.1:1234/v1","models":["demo"],"file_sharing":{"other":"ask"}}}}`},
+		{"unknown-file-sharing", `{"accounts":{"lab":{"mode":"local","url":"http://127.0.0.1:1234/v1","models":["demo"],"file_sharing":{"demo":"automatic"}}}}`},
 		{"control-character-key", `{"profile":"connected","accounts":{"api":{"mode":"api","key":"` + key + `\n","models":["demo"]}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

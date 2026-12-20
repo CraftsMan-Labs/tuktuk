@@ -48,7 +48,7 @@ If you installed with a custom `PREFIX`, pass the same value to `make install`. 
 
 Restart with `tuktuk` (or `tuktuk serve` if you run the server separately), using the same `TUKTUK_HOME` and launch settings as before. Reconnect browser clients with `tuktuk web`.
 
-Keep the stopped-home backup with its matching executable and launch configuration. If you need to downgrade after starting tool-enabled chats, follow the [upgrade and rollback procedure](roadmap/plns/API-V1.md#verify-an-upgrade-and-retain-a-rollback-pair). Do not open the upgraded home with the older executable.
+Keep the stopped-home backup with its matching executable and launch configuration. If you need to downgrade after starting tool-enabled chats or sharing file text, follow the [upgrade and rollback procedure](roadmap/plns/API-V1.md#verify-an-upgrade-and-retain-a-rollback-pair). Do not open the upgraded home with the older executable.
 
 ## Report an installation (optional)
 
@@ -82,7 +82,7 @@ Use `/tools` for [built-in plugins](#use-built-in-plugins). Enter `/plugins` or 
 
 Press Ctrl-P or enter `/model` to list models available to your [configured accounts](#run-a-model-step) and permitted by local policy. Type to filter by name, ID, account or provider. Use the arrows or PgUp/PgDn to move, Ctrl-U to clear the search, Tab to inspect the destination, and Enter to select. Esc returns to your draft. The picker keeps recent choices and a catalog in memory. Ctrl-R in the picker refreshes it. Each send still checks current access.
 
-**With chat tools off, Enter authorizes one model request** with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. Use Ctrl-G to turn on [chat tools](#use-tools-in-chat) for the selected destination, or type `/find` for a [local search](#find-a-file-or-folder) without a model.
+With a fresh model selection, [chat tools](#use-tools-in-chat) are on and Enter opens a request review. Press Ctrl-G to turn them off; then Enter authorizes one text-only request with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. Use `/find` for a [local search](#find-a-file-or-folder) without a model.
 
 Use Ctrl-J for a newline, PgUp/PgDn to scroll, Ctrl-U to clear a draft, `/new` to clear the conversation, or `/quit` to exit. The encoded conversation must fit 16 KiB. Changing model or account binding resets the conversation. This does not delete previous runs.
 
@@ -128,16 +128,16 @@ Use the activity button in the header to inspect active tasks or filter to appro
 
 ## Use tools in chat
 
-Chat starts with tools off. To let the model choose a tool, press Ctrl-G in terminal chat or select **Tools off** beside the browser composer. The setting does not carry to a different account, model or binding. You cannot continue an existing transcript under a different binding. No plugin is required.
+Tools are on for a fresh model selection. Press Ctrl-G in terminal chat or use the **Tools** toggle beside the browser composer to switch to text-only chat. A different account, model or binding starts with its own default. You cannot continue an existing transcript under a different binding. No plugin is required.
 
 Send your question, then review the destination, exact prompt, tools, staged paths (if any) and maximum model requests before accepting potential charges. In the terminal, use PgDn or End to read through the preview, type `authorize` and press Enter. In the browser, confirm in **Review request**. The clients authorize up to **four model requests**, not four tool calls: at most one native call can run per attempt and the last request is text-only. A model can answer without using a tool and finish early. For example, ask `Use calculate to multiply 123 by 37, then report the result.`
 
-- `calculate` and `text_stats` do bounded local computation. A permitted `find_path` call asks you to approve a [private local lookup](#find-a-file-or-folder).
+- `calculate` and `text_stats` do bounded local computation. A permitted `find_path` call pauses for a [local lookup decision](#find-a-file-or-folder); it does not give the model direct filesystem access.
 - For a local model with an explicit [staged workspace grant](#review-a-coding-agent), chat can also offer the listed read tools: `find` for relative path globs, `read_file` for text, `search` for literal content matches and `go_diagnostics` for syntax. Review every granted path before authorizing. For example, after granting `find`, ask `Which staged paths match **/*.go?` Chat cannot edit files, run checks or search an unlisted path.
 
 Responses, Chat Completions and Anthropic Messages use their native tool protocols. The selected model and endpoint must support them. TukTuk does not fall back to another model or interpret assistant text, JSON or a printed `/find` as a tool call.
 
-Tool rows appear before the final reply. Inputs and results for computation and staged workspace tools are journaled and can go to the bound provider in the same run, subject to inspection. **The journal may contain staged paths and file contents in plaintext.** The tool rows themselves are separate from the user and assistant messages sent on a later chat turn. A final reply can still quote an authorized result. Private local matches are never stored or sent to the provider. See the [chat API](roadmap/plns/API-V1.md#pin-and-authorize-a-chat-run) for limits and recovery.
+Tool rows appear before the final reply. Computation results, staged reads and approved file text are journaled in plaintext and can go to the bound provider in the same run, subject to inspection. Tool rows are not copied into later chat prompts, but a final reply can quote an authorized result and become part of the next prompt. Private lookup results and unapproved previews are not journaled or sent to the provider. See the [chat API](roadmap/plns/API-V1.md#pin-and-authorize-a-chat-run) for limits and recovery.
 
 ## Find a file or folder
 
@@ -145,18 +145,43 @@ In terminal chat or browser **Conversations**, enter `/find folder gummy`, `/fin
 
 Review the exact kind and name. Choose **Home** (the server user's home, not `TUKTUK_HOME`) or **Machine** (from `/` on the server). Neither is preselected. For a direct search in the terminal, type `home` or `machine` and press Enter, or press Esc to dismiss the review or cancel the search. In the browser, choose a scope and enter the server login code in the credential field. Use **Cancel** to dismiss or stop a direct search. Never enter the code in chat.
 
-The search reads directory entries, not file contents, and skips symlinks. **Machine** excludes `/proc`, `/sys`, `/dev` and `/run` and respects the server account’s filesystem permissions. It matches names without regard to case. The deadline, entry and result limits or inaccessible directories can leave results incomplete.
+The search reads directory entries, not file contents. It matches literal names without regard to case and skips symlinks. **Machine** excludes `/proc`, `/sys`, `/dev` and `/run` and respects the server account’s filesystem permissions. A search is limited to 45 seconds, 10 million entries and 20 exact matches; inaccessible directories, depth and output limits can also leave results incomplete. No match does not prove the file is absent.
 
-With [chat tools on](#use-tools-in-chat), the model may call `find_path` with a kind and a name. That pauses the run before scanning, even if your question already named a scope. Closing a client is not a decision. You can reopen a pending review after disconnecting or restarting, or cancel the run.
+### Look up a file from chat
 
-- In the terminal, press Ctrl-T, select the pending task, press Enter to open its inspector, then press `f`. Use PgDn or End to read through the review. Type `home`, `machine` or `reject` and press Enter. Esc declines an unstarted lookup.
-- In the browser, open the pending task from activity and choose **Review local search**. Choose **Approve search** with an explicit scope, or **Decline search**. Both require the server login code.
+With [chat tools on](#use-tools-in-chat), try “Can you tell me where `gummy.py` is and what it does?” If a local model has a staged grant for the file, it can use `find` and `read_file` within that grant. Otherwise, a model with `find_path` can propose a lookup by name. TukTuk does not turn the sentence itself into a search. The run pauses before any scan, even if you already wrote a scope in the question.
 
-After you decide a model's request, the model can continue within the budget you already approved. It receives only a fixed status (shown privately to the operator, declined or incomplete), never the matches, match count or chosen scope. The proposed name and kind and the fixed outcome are part of the run. The actual matches are available only in the current client's inline **Local search** block, in memory. They are not in the journal, saved history or a reopened run. Inspect the run after a lost response; TukTuk does not repeat an accepted lookup to recover results.
+1. In the terminal, press Ctrl-T, select the pending task, press Enter to open its inspector, then press `f`. Use PgDn or End to read through the review. In the browser, open the pending task from activity and choose **Review local search**.
+2. Check the kind and name, then choose a scope or decline. In the terminal, type `home`, `machine` or `reject` and press Enter. In the browser, select a scope and enter the server login code in the credential field for each submission, including scanning, previewing and deciding; never enter it in chat.
+3. With sharing available, choosing a scope searches privately and leaves the run waiting. Select one exact file path. In `ask` mode, type `preview N` with the file’s number in the terminal or choose **Preview selected file** in the browser. Verify the text, account and model, then type `share` or choose **Share this text**. In `selected` mode, type `share N` or choose **Share selected file**; there is no separate preview. In either mode, type `private` or choose **Keep private** to finish without sharing, including when no file qualifies.
 
-Clients keep up to eight recent local searches inline. Direct requests and results stay out of model prompts and saved history. Starting a new chat, branching, resuming or switching conversations or model/account targets clears these searches. Selecting the first model in the current chat does not clear them.
+Folder lookups, `private` mode and older servers retain the scope-or-decline review without a sharing step. For any private decision, the model receives only a fixed status (shown privately to the operator, declined or incomplete), not the matches, count or chosen scope. It cannot explain an unstaged file from that status alone. When you share, TukTuk attaches the approved bounded text to the tool result without adding the selected path or other matches. Read the path in the inline **Local search** block and look for the explanation in the assistant reply.
+
+Closing a client is not a decision. Reopen a pending review and search again after a disconnect, expired review or server restart. To redo an open review without deciding, use Ctrl-R in the terminal or **Start over** in the browser. To stop the run, cancel its task. If you lose the reply to a final decision, inspect the run first. A recorded decision is not repeated to recover local results or send the file again.
+
+Clients keep up to eight recent local searches inline, in memory. Actual matches are not available in saved history or a reopened run. Starting a new chat, branching, resuming or switching conversations or model/account targets clears these searches. Selecting the first model in the current chat does not clear them.
 
 Local search is available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles disable scans and omit `find_path` from chat. An already pending request can still be declined.
+
+### Set file sharing approvals
+
+In the private `models.json` in your TukTuk home, merge `file_sharing` into the chosen entry under `accounts`, keeping its existing fields. Use exact model IDs from that account’s `models` list. For example, if the account permits `demo` and `other-demo`, merge:
+
+```json
+{"file_sharing":{"demo":"selected","other-demo":"private"}}
+```
+
+| Mode | What authorizes file text |
+| --- | --- |
+| `ask` (default for an unlisted model) | Select one exact path, review the exact bounded text and approve that snapshot. |
+| `selected` | Explicitly choose to share one exact path; TukTuk reads it for that decision without showing a second preview. |
+| `private` | No file text can be shared through `find_path`. Scope approval finishes the old status-only lookup. |
+
+These settings apply only where local search is available; they do not grant staged workspace access. Changing an account’s sharing settings can invalidate its approvals. Refresh model discovery and authorize a new request if the binding changes. To stop new file sharing without disabling lookup, set the model to `private`. Turn tools off for text-only chat and cancel pending runs you do not intend to finish.
+
+Sharing is limited to one exact eligible file per lookup, such as a regular `.py`, `.go`, `.ts` or `.md` file. Eligible files must be nonempty and no larger than 256 KiB. TukTuk excludes hidden or sensitive-name paths, its own state, system locations, links and special files. It validates the entire file as UTF-8 text and rejects unsafe controls even past the excerpt; line endings can be normalized. The result is at most 8 KiB including its label and any truncation notice. If the file becomes unreadable or fails validation, finish privately or start the review again. Eligibility checks do not detect all secrets or instructions in a file. Choose `ask` if you need to check the exact text before sharing.
+
+**Only share synthetic text.** Approved excerpts may remain in the plaintext journal even if [inspection policy](roadmap/plns/DATA-GOVERNANCE.md) blocks their transmission. The file itself may contain secrets or paths; TukTuk does not add the selected path, but it does not scrub paths from the excerpt. A provider may retain anything it receives. Changing the sharing mode, cancelling a run or rolling back the service cannot recall text already sent or remove existing journal entries.
 
 ## Route a synthetic case
 

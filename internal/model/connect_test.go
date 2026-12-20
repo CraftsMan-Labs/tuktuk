@@ -28,7 +28,8 @@ func TestFirstLoginUsesOnlyVisibleModels(t *testing.T) {
 		}),
 	}
 	a, err := s.enroll(t.Context(), root, func() bool { return canEnroll(root) })
-	if err != nil || !slices.Equal(a.Models, []string{"z", "a"}) || a.Labels["z"] != "Zed" || !ValidBinding(a.Binding) {
+	if err != nil || !slices.Equal(a.Models, []string{"z", "a"}) || a.Labels["z"] != "Zed" ||
+		!a.LocalFind || a.FileSharing["z"] != "ask" || a.FileSharing["a"] != "ask" || !ValidBinding(a.Binding) {
 		t.Fatal(a, err)
 	}
 	data, err := home.ReadPrivateConfig(root, configName)

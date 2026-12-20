@@ -302,13 +302,19 @@ func (a *console) composerHeight() int {
 func (a *console) drawComposer(set func(int, string, string), top, height int) {
 	if f := a.chat.latestFind(); f != nil {
 		switch f.state {
-		case findReview:
-			const prompt = "> Scope: "
+		case findReview, findChoices, findShareReview:
+			prompt := "> Decision: "
+			if f.state == findReview {
+				prompt = "> Scope: "
+			}
 			set(top, prompt+a.findScope, "1")
 			a.caret, a.caretRow = len(prompt)+len(a.findScope)+3, top+1
 			return
 		case findSearching:
 			set(top, "> Local search in progress", "2")
+			return
+		case findScanning, findPreviewing, findDeclining:
+			set(top, "> Request in progress", "2")
 			return
 		}
 	}

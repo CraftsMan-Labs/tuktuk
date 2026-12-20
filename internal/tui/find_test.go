@@ -210,9 +210,12 @@ func TestFindStaysBetweenModelTurnsWithoutSendingLocalData(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}}
 	a.openChat()
+	a.handle(key{name: "\x07"})
 	typeKeys(&a, lookup)
 	typeKeys(&a, "home")
 	receiveFindTest(t, &a)
+	a.showModels([]model.Account{{Account: "lab", Models: []string{"demo"}, Mode: "local", Status: "ready", Binding: a.chat.target.binding}})
+	a.handle(key{name: "enter"}) // Reselecting the same model must preserve text-only mode.
 	typeKeys(&a, question)
 	for range 3 {
 		receiveFindTest(t, &a)

@@ -1,4 +1,4 @@
-// Package pathsearch looks up local names without opening file contents.
+// Package pathsearch looks up local names and prepares explicitly selected source excerpts.
 package pathsearch
 
 import (
@@ -63,6 +63,7 @@ type search struct {
 	exact, related     []match
 	remaining, skipped int
 	limited            bool
+	sharing            *sharingScope
 }
 
 func Find(ctx context.Context, root string, q Query) string {
@@ -73,11 +74,18 @@ func Find(ctx context.Context, root string, q Query) string {
 // FindResult reports whether the search finished without coverage or output
 // limits. Its text may contain private paths even when complete is false.
 func FindResult(ctx context.Context, root string, q Query) (text string, complete bool) {
+	return find(ctx, root, q, nil, nil)
+}
+
+func find(ctx context.Context, root string, q Query, sharing *sharingScope, shownExactFile func(string)) (string, bool) {
 	if !q.Valid() || !filepath.IsAbs(root) {
 		return "Invalid local search.", false
 	}
 	root = filepath.Clean(root)
-	s := search{query: q, needle: strings.ToLower(q.Name), remaining: maxEntries}
+	if sharing != nil && sharing.deniedPath(root) {
+		return "This search root is excluded from file sharing review.", false
+	}
+	s := search{query: q, needle: strings.ToLower(q.Name), remaining: maxEntries, sharing: sharing}
 	dir, err := openRoot(ctx, root)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -89,7 +97,8 @@ func FindResult(ctx context.Context, root string, q Query) (text string, complet
 	defer dir.Close()
 	s.walk(ctx, dir, root, 0, root == "/")
 	s.limited = s.limited || ctx.Err() != nil
-	return s.result(root)
+	text, complete := s.render(root, shownExactFile)
+	return text, complete && ctx.Err() == nil
 }
 
 // Resolve every component without following symlinks. Ancestors only need
@@ -127,6 +136,10 @@ func openRoot(ctx context.Context, root string) (*os.File, error) {
 }
 
 func (s *search) result(root string) (string, bool) {
+	return s.render(root, nil)
+}
+
+func (s *search) render(root string, shownExactFile func(string)) (string, bool) {
 	const omitted = "\nAdditional matches omitted: output limit reached.\n"
 	var b strings.Builder
 	shownRoot := display(root)
@@ -165,6 +178,9 @@ func (s *search) result(root string) (string, bool) {
 		b.WriteString("  ")
 		b.WriteString(p)
 		b.WriteByte('\n')
+		if shownExactFile != nil && len(s.exact) != 0 && m.kind == "file" {
+			shownExactFile(m.path)
+		}
 	}
 	if truncated {
 		b.WriteString(omitted)
@@ -211,6 +227,18 @@ func (s *search) walk(ctx context.Context, dir *os.File, path string, depth int,
 			} else if !entry.Type().IsRegular() {
 				continue
 			}
+			var childPath string
+			if s.sharing != nil {
+				if deniedComponent(name) {
+					continue
+				}
+				if kind == "folder" {
+					childPath = filepath.Join(path, name)
+					if s.sharing.deniedPrefix(childPath) {
+						continue
+					}
+				}
+			}
 			s.consider(path, name, kind)
 			if s.limited {
 				return
@@ -224,7 +252,9 @@ func (s *search) walk(ctx context.Context, dir *os.File, path string, depth int,
 					s.skipped++
 					continue
 				}
-				childPath := filepath.Join(path, name)
+				if childPath == "" {
+					childPath = filepath.Join(path, name)
+				}
 				fd, err := syscall.Openat(int(dir.Fd()), name, dirFlags|syscall.O_RDONLY, 0)
 				if err != nil {
 					s.skipped++

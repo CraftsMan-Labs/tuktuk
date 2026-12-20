@@ -14,6 +14,7 @@ import (
 type anthropicRequest struct {
 	Model      string               `json:"model"`
 	Messages   any                  `json:"messages"`
+	System     string               `json:"system,omitempty"`
 	Stream     bool                 `json:"stream"`
 	MaxTokens  int                  `json:"max_tokens"`
 	Tools      []wireTool           `json:"tools,omitempty"`

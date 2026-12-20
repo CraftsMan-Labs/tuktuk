@@ -242,3 +242,193 @@ func TestFindDecisionRespectsRevocationAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+const fileFindInput = `{"kind":"file","name":"demo.go"}`
+
+func fileFindReview(t *testing.T, root *os.Root, url string, turns int) (*engine.Engine, engine.FindDecision) {
+	t.Helper()
+	configureModel(t, root, url)
+	e, start, consent := nativeChat(t, root, engine.ChatRequest{
+		CommandID: "file-chat", Account: "lab", Model: "demo", Prompt: `["explain demo.go"]`,
+		Tools: []string{"find_path"}, MaxTurns: turns,
+	})
+	v, err := e.Model(actor, start.ID, consent)
+	if err != nil || v.Task.Phase != "find" {
+		t.Fatalf("file proposal did not wait for approval: %+v, %v", v.Task, err)
+	}
+	return e, engine.FindDecision{RunID: v.ID, TaskID: v.ID, Seq: v.Task.Model.Seq, CommandID: "share", Scope: "share", Token: "opaque-preview-token"}
+}
+
+func TestFindDisclosureCommitsOnceAndFencesRestart(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "")
+	root := fresh(t)
+	const source = "package demo\nconst approved = true\n"
+	result := pathsearch.SharedPrefix + source
+	srv, posts, catalogs := nativeProvider(t, func(w http.ResponseWriter, turn int32, req nativeRequest) {
+		switch turn {
+		case 1:
+			nativeCall(t, w, "file.1", "find_path", fileFindInput)
+		case 2:
+			if len(req.Input) != 3 || req.Input[2] != (responsesItem{Type: "function_call_output", ID: "file.1", Output: result}) {
+				t.Errorf("provider did not receive the exact approved observation: %+v", req.Input)
+			}
+			nativeCall(t, w, "file.2", "find_path", fileFindInput)
+		case 3:
+			if len(req.Input) != 5 || req.Input[4] != (responsesItem{Type: "function_call_output", ID: "file.2", Output: agent.FindPrivate}) {
+				t.Errorf("provider did not receive only a private status for the second proposal: %+v", req.Input)
+			}
+			agentResponse(t, w, "Explained.")
+		default:
+			t.Errorf("unexpected provider turn %d", turn)
+		}
+	})
+	_, c := fileFindReview(t, root, srv.URL, 3)
+	e := reopen(t, root)
+	if _, _, err := e.PendingFind("connector:wrong", c.RunID, c.TaskID, c.Seq); !errors.Is(err, policy.ErrDenied) {
+		t.Fatal("source could review a pending file", err)
+	}
+	if _, _, err := e.PendingFind(actor, c.RunID, c.TaskID, c.Seq-1); !errors.Is(err, engine.ErrConflict) {
+		t.Fatal("stale proposal could be reviewed", err)
+	}
+	if q, mode, err := e.PendingFind(actor, c.RunID, c.TaskID, c.Seq); err != nil || mode != "ask" || q != (pathsearch.Query{Kind: "file", Name: "demo.go"}) {
+		t.Fatalf("wrong authorized proposal: %+v %q %v", q, mode, err)
+	}
+	var calls int
+	resolve := func(_ context.Context, mode string) (string, error) {
+		calls++
+		if mode != "ask" {
+			t.Errorf("wrong bound sharing mode %q", mode)
+		}
+		return result, nil
+	}
+	valid := func() bool { return true }
+	v, text, err := e.DecideFindDisclosure(actor, c, resolve, valid)
+	want := agent.Observation{Tool: "find_path", Input: fileFindInput, CallID: "file.1", Result: result}
+	if err != nil || text != "" || calls != 1 || posts.Load() != 2 || v.Task.Phase != "find" ||
+		!slices.Equal(v.Task.ToolCalls, []agent.Observation{want}) {
+		t.Fatalf("approved observation did not commit exactly once: %+v %q %v", v.Task, text, err)
+	}
+	var decided int
+	for _, event := range v.Events {
+		if agentKind(t, event) == "agent.find_decided" {
+			decided = event.Seq
+		}
+		if bytes.Contains(event.Payload, []byte(c.Token)) {
+			t.Fatal("approval token leaked into the journal")
+		}
+	}
+	if decided == 0 {
+		t.Fatal("missing durable disclosure receipt")
+	}
+	counts := [2]int32{posts.Load(), catalogs.Load()}
+	if _, text, err := e.DecideFindDisclosure(actor, c, resolve, nil); err != nil || text != "" || calls != 1 ||
+		[2]int32{posts.Load(), catalogs.Load()} != counts {
+		t.Fatalf("duplicate disclosure repeated I/O: %q %v", text, err)
+	}
+	reused := c
+	reused.Seq, reused.CommandID = v.Task.Model.Seq, "another-share"
+	if _, _, err := e.DecideFindDisclosure(actor, reused, resolve, valid); !errors.Is(err, engine.ErrConflict) || calls != 1 {
+		t.Fatal("a consumed token authorized a different proposal", err)
+	}
+	private := reused
+	private.Scope, private.Token = "private", "new-search-ticket"
+	v, text, err = e.DecideFindDisclosure(actor, private, func(context.Context, string) (string, error) { return "", nil }, valid)
+	if err != nil || text != "" || posts.Load() != 3 || v.Status != "completed" {
+		t.Fatalf("private receipt did not continue: %+v %q %v", v.Task, text, err)
+	}
+
+	path := "runs/" + c.RunID + "/events.jsonl"
+	journal, err := root.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(journal, []byte{'\n'})
+	crashed := fresh(t)
+	configureModel(t, crashed, srv.URL)
+	if err := home.Dir(crashed, "runs/"+c.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if err := crashed.WriteFile(path, bytes.Join(lines[:decided], nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	counts = [2]int32{posts.Load(), catalogs.Load()}
+	e = reopen(t, crashed)
+	v, text, err = e.DecideFindDisclosure(actor, c, resolve, nil)
+	if err != nil || text != "" || calls != 1 || [2]int32{posts.Load(), catalogs.Load()} != counts ||
+		v.Task.Phase != "model" || !slices.Equal(v.Task.ToolCalls, []agent.Observation{want}) {
+		t.Fatalf("restart repeated work or lost the exact committed observation: %+v %q %v", v.Task, text, err)
+	}
+
+	// A private decision cannot be replayed with a shared observation even if
+	// an otherwise consistent journal chain records it.
+	if err := crashed.WriteFile(path, bytes.Join(lines[:decided-1], nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Replace(v.Events[decided-1].Payload, []byte(`"decision":"share"`), []byte(`"decision":"private"`), 1)
+	if _, err := store.Append(crashed, c.RunID, v.Events[:decided-1], "task.transition", jsontext.Value(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Open(crashed); !errors.Is(err, engine.ErrConflict) {
+		t.Fatalf("replay accepted a shared observation as a private receipt: %v", err)
+	}
+}
+
+func TestFindDisclosureDropsUncommittedSnapshot(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "")
+	for _, scenario := range []string{"expired-token", "expired-before-commit", "private-result", "binding-changed", "cancelled", "stopped"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := fresh(t)
+			srv, posts, _ := nativeProvider(t, func(w http.ResponseWriter, turn int32, _ nativeRequest) {
+				if turn != 1 {
+					t.Error("uncommitted snapshot resumed the provider")
+				}
+				nativeCall(t, w, "file.1", "find_path", fileFindInput)
+			})
+			e, c := fileFindReview(t, root, srv.URL, 2)
+			if scenario == "private-result" {
+				c.Scope = "private"
+			}
+			const source = "package demo\nconst mustStayLocal = true\n"
+			expired := errors.New("token expired")
+			_, text, err := e.DecideFindDisclosure(actor, c, func(ctx context.Context, _ string) (string, error) {
+				result := pathsearch.SharedPrefix + source
+				switch scenario {
+				case "expired-token":
+					return result, expired
+				case "binding-changed":
+					if err := home.Atomic(root, "models.json", []byte(`{"accounts":{}}`)); err != nil {
+						t.Error(err)
+					}
+				case "cancelled":
+					v, err := e.Cancel(actor, c.RunID, engine.CancelRequest{TaskID: c.TaskID, CommandID: "cancel"})
+					if err != nil || v.Status != "cancelled" || ctx.Err() == nil {
+						t.Errorf("stop did not cancel the resolver: %s %v %v", v.Status, err, ctx.Err())
+					}
+				case "stopped":
+					e.Stop()
+				}
+				return result, nil
+			}, func() bool { return scenario != "expired-before-commit" })
+			expected := map[string]error{
+				"expired-token":         expired,
+				"expired-before-commit": engine.ErrConflict,
+				"private-result":        engine.ErrInvalid,
+				"binding-changed":       policy.ErrDenied,
+				"cancelled":             engine.ErrConflict,
+				"stopped":               engine.ErrStopping,
+			}[scenario]
+			if !errors.Is(err, expected) || text != "" || posts.Load() != 1 {
+				t.Fatalf("uncommitted snapshot escaped the decision: %q %v", text, err)
+			}
+			v := snapshot(t, reopen(t, root), c.RunID)
+			if len(v.Task.ToolCalls) != 0 || scenario != "cancelled" && v.Task.Phase != "find" {
+				t.Fatalf("restart consumed uncommitted review: %+v", v.Task)
+			}
+			for _, event := range v.Events {
+				if agentKind(t, event) == "agent.find_decided" || bytes.Contains(event.Payload, []byte("mustStayLocal")) {
+					t.Fatal("unapproved snapshot or consent reached the journal")
+				}
+			}
+		})
+	}
+}

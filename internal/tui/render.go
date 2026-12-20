@@ -108,7 +108,7 @@ func (a *console) detail() []string {
 		lines = append(lines, "", "COMMITTED TOOL CALLS")
 		for _, call := range t.ToolCalls {
 			if call.Tool == "find_path" {
-				lines = append(lines, "Local search  "+privateFindStatus(call.Result)+"  /  Call "+quote(call.CallID))
+				lines = append(lines, "Local search  "+findStatus(call.Result)+"  /  Call "+quote(call.CallID))
 				continue
 			}
 			lines = append(lines, "Tool  "+quote(call.Tool)+"   Call  "+quote(call.CallID), "Input  "+quote(call.Input), "Result  "+quote(call.Result))

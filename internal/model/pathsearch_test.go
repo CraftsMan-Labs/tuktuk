@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"tuktuk/internal/agent"
+	"tuktuk/internal/pathsearch"
 )
 
 const (
@@ -72,29 +73,37 @@ data: {"type":"message_stop"}
 )
 
 func TestNativeFindRouting(t *testing.T) {
-	const prompt = "The gummy project, please."
+	const prompt = "Where is gummy.py and what does it do?"
+	const shared = pathsearch.SharedPrefix + "print(\"gummy\")\n"
 	for _, tc := range []struct {
-		name, profile, mode, prompt, body, media string
-		chat, advertised                         bool
+		name, profile, mode, prompt, body, media, reply string
+		chat, advertised                               bool
 	}{
-		{"legacy Responses", "", "local", `["` + prompt + `"]`, findResponseJSON, "application/json", true, true},
-		{"API Responses", "connected", "api", `["` + prompt + `"]`, findResponseJSON, "application/json", true, true},
-		{"ChatGPT Events", "connected", "chatgpt", `["` + prompt + `"]`, findResponseEvents + findResponseTerminal, "text/event-stream", true, true},
-		{"ChatGPT JSON", "connected", "chatgpt", `["` + prompt + `"]`, findResponseJSON, "application/json; charset=utf-8", true, true},
-		{"Chat Completions", "connected", "custom", `["` + prompt + `"]`, findCompletionEvents, "text/event-stream", true, true},
-		{"Anthropic", "connected", "anthropic", `["` + prompt + `"]`, findAnthropicEvents, "text/event-stream", true, true},
-		{"restricted chat", "restricted", "local", `["` + prompt + `"]`, findResponseJSON, "application/json", true, false},
-		{"workflow", "connected", "local", "Find a folder on my computer", findResponseJSON, "application/json", false, false},
-		{"plain chat", "connected", "local", `["Find a folder on my computer"]`, findResponseJSON, "application/json", true, false},
+		{"legacy Responses", "", "local", `["` + prompt + `"]`, findResponseJSON, "application/json", agent.FindPrivate, true, true},
+		{"declined Responses", "", "local", `["` + prompt + `"]`, findResponseJSON, "application/json", agent.FindDeclined, true, true},
+		{"API Responses", "connected", "api", `["` + prompt + `"]`, findResponseJSON, "application/json", shared, true, true},
+		{"ChatGPT Events", "connected", "chatgpt", `["` + prompt + `"]`, findResponseEvents + findResponseTerminal, "text/event-stream", shared, true, true},
+		{"ChatGPT JSON", "connected", "chatgpt", `["` + prompt + `"]`, findResponseJSON, "application/json; charset=utf-8", shared, true, true},
+		{"Chat Completions", "connected", "custom", `["` + prompt + `"]`, findCompletionEvents, "text/event-stream", shared, true, true},
+		{"Anthropic", "connected", "anthropic", `["` + prompt + `"]`, findAnthropicEvents, "text/event-stream", shared, true, true},
+		{"restricted chat", "restricted", "local", `["` + prompt + `"]`, findResponseJSON, "application/json", "", true, false},
+		{"workflow", "connected", "local", "Find a folder on my computer", findResponseJSON, "application/json", "", false, false},
+		{"plain chat", "connected", "local", `["Find a folder on my computer"]`, findResponseJSON, "application/json", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TUKTUK_PROFILE", tc.profile)
+			args, providerBody := findArgs, tc.body
+			if tc.advertised {
+				asFile := strings.NewReplacer("folder", "file", "gummy", "gummy.py")
+				args, providerBody = asFile.Replace(args), asFile.Replace(providerBody)
+			}
 			root := testRoot(t)
 			g := grant{Mode: tc.mode, Models: []string{"demo"}}
 			switch tc.mode {
 			case "local":
 				g.URL = "http://127.0.0.1:1234/v1"
 				g.Inspection = inspectionPolicy{regexp.MustCompile(`^private$`)}
+				g.FileSharing = map[string]string{"demo": "private"}
 			case "api":
 				g.Key = "fixture-key"
 			case "custom", "anthropic":
@@ -115,11 +124,13 @@ func TestNativeFindRouting(t *testing.T) {
 					}
 					posts++
 					var request struct {
-						Tools      []wireTool           `json:"tools"`
-						Parallel   *bool                `json:"parallel_tool_calls"`
-						ToolChoice *anthropicToolChoice `json:"tool_choice"`
-						Input      []jsontext.Value     `json:"input"`
-						Messages   []jsontext.Value     `json:"messages"`
+						Tools        []wireTool           `json:"tools"`
+						Instructions string               `json:"instructions"`
+						System       string               `json:"system"`
+						Parallel     *bool                `json:"parallel_tool_calls"`
+						ToolChoice   *anthropicToolChoice `json:"tool_choice"`
+						Input        []jsontext.Value     `json:"input"`
+						Messages     []jsontext.Value     `json:"messages"`
 					}
 					if err := json.UnmarshalRead(req.Body, &request); err != nil {
 						t.Fatal(err)
@@ -128,11 +139,33 @@ func TestNativeFindRouting(t *testing.T) {
 					if tc.mode == "custom" || tc.mode == "anthropic" {
 						messages = request.Messages
 					}
+					guide := request.Instructions
+					switch tc.mode {
+					case "anthropic":
+						guide = request.System
+					case "custom":
+						if len(messages) > 0 {
+							var first turnInput
+							if err := json.Unmarshal(messages[0], &first); err != nil {
+								t.Fatal(err)
+							}
+							if first.Role == "system" {
+								guide, messages = first.Content, messages[1:]
+							}
+						}
+					}
 					if posts == 2 {
 						if len(messages) != 3 || request.Tools != nil {
 							t.Fatalf("final attempt must carry history but no tools: %+v", request)
 						}
-						assertFindHistory(t, tc.mode, messages[1:])
+						if !strings.Contains(guide, "does not reveal matches") || strings.Contains(guide, "does not include the local path") != (tc.mode != "local") {
+							t.Fatalf("follow-up lacks evidence guidance: %q", guide)
+						}
+						wantLocationHint := tc.reply == agent.FindPrivate || tc.reply == shared
+						if strings.Contains(guide, "any matching paths shown alongside your reply") != wantLocationHint {
+							t.Fatalf("location guidance for %q: %q", tc.reply, guide)
+						}
+						assertFindHistory(t, tc.mode, messages[1:], args, tc.reply)
 						body := localTurn
 						if tc.mode == "custom" {
 							body = `{"choices":[{"message":{"role":"assistant","content":"Only the operator can see matches."},"finish_reason":"stop"}]}`
@@ -146,11 +179,20 @@ func TestNativeFindRouting(t *testing.T) {
 					if len(messages) != 1 {
 						t.Fatalf("expected one original message, got %v", messages)
 					}
+					var first turnInput
+					if err := json.Unmarshal(messages[0], &first); err != nil || first.Role != "user" {
+						t.Fatalf("native guidance replaced the user message: %s, %v", messages[0], err)
+					}
 					if !tc.advertised {
-						if request.Tools != nil {
-							t.Fatal("tool schema sent for an ineligible turn")
+						if request.Tools != nil || guide != "" {
+							t.Fatal("native tools or guidance sent for an ineligible turn")
 						}
 					} else {
+						if first.Content != prompt || !strings.Contains(guide, "before saying you cannot access a file") ||
+							!strings.Contains(guide, "call find_path with kind file and its literal basename") ||
+							!strings.Contains(guide, "where it is and what it does") || strings.Contains(guide, "matching paths shown alongside") {
+							t.Fatalf("provider did not receive actionable named-file guidance: %q", guide)
+						}
 						if len(request.Tools) != 1 {
 							t.Fatalf("tool count = %d", len(request.Tools))
 						}
@@ -181,7 +223,7 @@ func TestNativeFindRouting(t *testing.T) {
 							t.Fatal("parallel tool calls must be disabled")
 						}
 					}
-					res, err := wireResponse(http.StatusOK, tc.body)
+					res, err := wireResponse(http.StatusOK, providerBody)
 					res.Header = http.Header{"Content-Type": {tc.media}}
 					return res, err
 				}),
@@ -211,18 +253,75 @@ func TestNativeFindRouting(t *testing.T) {
 				}
 				return
 			}
-			if posts != 1 || err != nil || !isFindCall(out, findCallID(tc.mode), findArgs) || deltas.Len() != 0 {
+			if posts != 1 || err != nil || !isFindCall(out, findCallID(tc.mode), args) || deltas.Len() != 0 {
 				t.Fatalf("provider posts = %d, result = %+v, %v; deltas %q", posts, out, err, deltas.String())
 			}
 			observation := *out.Call
-			observation.Result = agent.FindPrivate
+			observation.Result = tc.reply
 			input.Agent.History = []agent.Observation{observation}
 			input.Agent.Turn++
 			out, err = s.infer(t.Context(), root, input)
 			if err != nil || posts != 2 || out.Text == "" || out.Call != nil {
 				t.Fatalf("continuation = %+v, %v, %d posts", out, err, posts)
 			}
+			if tc.reply == agent.FindPrivate {
+				input.Agent.History[0].Input = `{"kind":"file","name":"gummy.py"}`
+				input.Agent.History[0].Result = pathsearch.SharedPrefix + "print(1)\n"
+				if out, err = s.infer(t.Context(), root, input); !errors.Is(err, ErrDisabled) || out != (TextOutput{}) || posts != 2 {
+					t.Fatalf("private mode leaked a file: %+v, %v, %d posts", out, err, posts)
+				}
+			}
 		})
+	}
+}
+
+func TestFindSharingAuthority(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
+	root := testRoot(t)
+	const endpoint = "http://127.0.0.1:1234/v1"
+	g := grant{Mode: "local", URL: endpoint, Models: []string{"demo", "offline"},
+		Inspection: inspectionPolicy{regexp.MustCompile(`^secret$`)}}
+	c := config{Accounts: map[string]grant{"lab": g}}
+	writeConfig(t, root, c)
+	s := service{transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != endpoint+"/models" {
+			t.Fatalf("unexpected provider exchange: %s %s", req.Method, req.URL)
+		}
+		return wireResponse(http.StatusOK, localCatalog)
+	})}
+	ctx := t.Context()
+	list, err := s.list(ctx, root)
+	if err != nil || len(list) != 1 || !list[0].LocalFind || len(list[0].FileSharing) != 1 || list[0].FileSharing["demo"] != "ask" {
+		t.Fatalf("default live sharing modes: %+v, %v", list, err)
+	}
+	binding := list[0].Binding
+	if mode, err := s.findSharing(ctx, root, "lab", "demo", binding); err != nil || mode != "ask" {
+		t.Fatalf("default bound mode: %q, %v", mode, err)
+	}
+	if mode, err := s.findSharing(ctx, root, "lab", "offline", binding); !errors.Is(err, ErrNotAllowed) || mode != "" {
+		t.Fatalf("offline model has sharing mode: %q, %v", mode, err)
+	}
+	g.FileSharing = map[string]string{"demo": "selected", "offline": "ask"}
+	c.Accounts["lab"] = g
+	writeConfig(t, root, c)
+	if mode, err := s.findSharing(ctx, root, "lab", "demo", binding); !errors.Is(err, ErrBinding) || mode != "" {
+		t.Fatalf("file-sharing change accepted stale approval: %q, %v", mode, err)
+	}
+	list, err = s.list(ctx, root)
+	if err != nil || len(list) != 1 || len(list[0].FileSharing) != 1 || list[0].FileSharing["demo"] != "selected" {
+		t.Fatalf("configured live sharing modes: %+v, %v", list, err)
+	}
+	binding = list[0].Binding
+	if mode, err := s.findSharing(ctx, root, "lab", "demo", binding); err != nil || mode != "selected" {
+		t.Fatalf("configured bound mode: %q, %v", mode, err)
+	}
+	t.Setenv("TUKTUK_PROFILE", "restricted")
+	if mode, err := s.findSharing(ctx, root, "lab", "demo", binding); !errors.Is(err, ErrDisabled) || mode != "" {
+		t.Fatalf("restricted deployment has sharing mode: %q, %v", mode, err)
+	}
+	list, err = s.list(ctx, root)
+	if err != nil || len(list) != 1 || list[0].LocalFind || list[0].FileSharing != nil {
+		t.Fatalf("restricted discovery exposes sharing modes: %+v, %v", list, err)
 	}
 }
 
@@ -238,9 +337,9 @@ func isFindCall(out TextOutput, id, args string) bool {
 		*out.Call == (agent.Observation{Tool: "find_path", CallID: id, Input: args})
 }
 
-func assertFindHistory(t *testing.T, mode string, items []jsontext.Value) {
+func assertFindHistory(t *testing.T, mode string, items []jsontext.Value, input, result string) {
 	t.Helper()
-	id, args, reply := strconv.Quote(findCallID(mode)), strconv.Quote(findArgs), strconv.Quote(agent.FindPrivate)
+	id, args, reply := strconv.Quote(findCallID(mode)), strconv.Quote(input), strconv.Quote(result)
 	var want [2]string
 	switch mode {
 	case "custom":
@@ -250,7 +349,7 @@ func assertFindHistory(t *testing.T, mode string, items []jsontext.Value) {
 		}
 	case "anthropic":
 		want = [2]string{
-			`{"role":"assistant","content":[{"type":"tool_use","id":` + id + `,"name":"find_path","input":` + findArgs + `}]}`,
+			`{"role":"assistant","content":[{"type":"tool_use","id":` + id + `,"name":"find_path","input":` + input + `}]}`,
 			`{"role":"user","content":[{"type":"tool_result","tool_use_id":` + id + `,"content":` + reply + `}]}`,
 		}
 	default:

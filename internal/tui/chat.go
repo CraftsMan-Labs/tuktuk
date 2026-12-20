@@ -13,7 +13,7 @@ import (
 type destination struct {
 	account, name, binding string
 	mode, identity, url    string
-	label                  string
+	label, fileSharing     string
 	localFind              bool
 	grant                  *workspace.Grant
 }
@@ -27,7 +27,7 @@ type conversation struct {
 	choice         int
 	messages       []string
 	entries        []transcriptEntry // Operator-only rows, never part of messages.
-	tools          bool
+	textOnly       bool
 	callCount      int
 	preview        *chatPreview
 	draft          string
@@ -49,9 +49,20 @@ func (a *console) openChat() {
 func (c *conversation) resetSession() {
 	c.messages = nil
 	c.entries = nil
-	c.tools, c.callCount = false, 0
+	c.callCount = 0
 	c.partial, c.runID = "", ""
 	c.composer = composer{}
+}
+
+func (c *conversation) setDestination(d destination) {
+	if c.target.modelKey() != d.modelKey() {
+		c.textOnly = false
+	}
+	c.target = d
+}
+
+func (c *conversation) toolsEnabled() bool {
+	return !c.textOnly && c.target.binding != "" && billingMode(c.target.mode) != ""
 }
 
 func (a *console) chatKey(k key) bool {
@@ -164,7 +175,7 @@ func (a *console) chatKey(k key) bool {
 		if c.target.binding == "" || billingMode(c.target.mode) == "" {
 			a.notice = "Ctrl-P: choose a writable model to enable tools"
 		} else {
-			c.tools = !c.tools
+			c.textOnly = !c.textOnly
 			a.notice = ""
 		}
 		return false
@@ -279,7 +290,7 @@ func (a *console) sendChat() bool {
 		request:  engine.ChatRequest{CommandID: home.Token(16), Account: c.target.account, Model: c.target.name, Prompt: prompt},
 		messages: messages, binding: c.target.binding,
 	}
-	if c.tools {
+	if c.toolsEnabled() {
 		p.request.Tools, p.workspace = c.target.nativeTools()
 		p.request.MaxTurns = chatMaxTurns
 		a.reviewChat(p)
@@ -294,6 +305,12 @@ func (a *console) chatResult(q query, u update) {
 	switch q.kind {
 	case "find":
 		a.findResult(u)
+		return
+	case "find-review":
+		a.fileReviewResult(q, u)
+		return
+	case "find-models":
+		a.recoveredFindModels(u)
 		return
 	case "find-decision", "find-cancel":
 		a.boundFindResult(q, u)

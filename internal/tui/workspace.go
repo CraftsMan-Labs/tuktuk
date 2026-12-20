@@ -83,7 +83,8 @@ func (a *console) workspaceResult(q query, u update) {
 		}
 		c := &a.chat
 		c.resetSession()
-		c.messages, c.runID, c.target = s.Messages, s.ID, d
+		c.setDestination(d)
+		c.messages, c.runID = s.Messages, s.ID
 		c.addToolCalls(s.ToolCalls, len(s.Messages)-1)
 		a.openChat()
 		if !ok {
@@ -172,7 +173,7 @@ func (a *console) workspaceKey(k key) {
 				if entry.after >= len(prefix) {
 					break
 				}
-				if entry.call != nil && entry.after%2 == 1 {
+				if entry.find == nil && entry.after%2 == 1 {
 					c.entries = append(c.entries, entry)
 				}
 			}

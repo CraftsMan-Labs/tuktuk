@@ -11,8 +11,8 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 | Capability | Reference | Status | Acceptance criterion |
 | --- | --- | --- | --- |
 | Minimal agent loop | Pi | [Bounded tools](../README.md#run-a-bounded-agent) | Run a prompt, execute a tool and return its result without loading optional integrations. |
-| Native chat tools | Pi, OMP, DSH | [Optional bounded chat](../README.md#use-tools-in-chat) | Confirm tool-free default, correlated tool results, one call per attempt, text-only last attempt and no dispatch from printed commands. |
-| Private name lookup | TukTuk | [Direct and model-proposed search](../README.md#find-a-file-or-folder) | Open the same pending review in either client. Require explicit scope and bearer authentication; keep matches out of model requests and journal, including on replay. |
+| Native chat tools | Pi, OMP, DSH | [Bounded chat tools](../README.md#use-tools-in-chat) | Confirm the client default, text-only API and opt-out, correlated tool results, one call per attempt, text-only last attempt and no dispatch from printed commands. |
+| Private name lookup and selected file sharing | TukTuk | [Direct and model-proposed search](../README.md#find-a-file-or-folder) | Open the same pending review in either client. Require explicit scope and bearer authentication. No match list leaves the review. For eligible files, check mode-specific consent and replay only the recorded status or approved excerpt, never the live file. |
 | Agent review and resume | TukTuk | [Task-local feedback](../README.md#return-an-agent-draft-for-revision) | Return a draft or workspace proposal, restart, then authorize the remaining turns without changing the model or repeating an action. |
 | Cache reporting | TukTuk | Planned | Show reported cache reads in the terminal and emit per-message token counts without including prompt text. |
 | Lean Go runtime | TukTuk | [Linux x86-64 build gate](../release/README.md) | Ship the base server, CLI and web assets in one executable. Run a model-free workflow without Node.js or external plugins. |

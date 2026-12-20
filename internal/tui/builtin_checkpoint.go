@@ -31,7 +31,8 @@ func (a *console) applyBuiltinCheckpoint() {
 		d = destination{account: p.Account, name: p.Model, binding: p.Binding}
 	}
 	c.resetSession()
-	c.target, c.messages, c.draftSource = d, p.Messages, modelKey{}
+	c.setDestination(d)
+	c.messages, c.draftSource = p.Messages, modelKey{}
 	if draft != "" {
 		c.replaceDraft(0, 0, draft)
 		c.draftSource = d.modelKey()

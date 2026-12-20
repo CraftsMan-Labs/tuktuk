@@ -103,7 +103,7 @@ func (a *console) authResult(q query, u update) {
 		a.suspendModelAccount(q.id)
 		if (u.err == nil || errors.Is(u.err, model.ErrRevocation)) && c.target.account == q.id {
 			c.resetSession()
-			c.target = destination{}
+			c.setDestination(destination{})
 		}
 	}
 	a.openChat()
@@ -188,7 +188,6 @@ func (a *console) suspendModelAccount(account string) {
 		// credential behind. Keep history readable, but require selection
 		// against a confirmed catalog before it can be sent again.
 		a.chat.target.mode = ""
-		a.chat.tools = false
 	}
 }
 

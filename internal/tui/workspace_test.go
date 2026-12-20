@@ -10,6 +10,7 @@ import (
 
 	"tuktuk/internal/agent"
 	"tuktuk/internal/engine"
+	"tuktuk/internal/pathsearch"
 )
 
 func TestProvisionalReplyNeverBecomesHistory(t *testing.T) {
@@ -60,14 +61,16 @@ func TestResumeAndBranchWithoutDiscovery(t *testing.T) {
 	session.ToolCalls = []agent.Observation{
 		{Tool: "calculate", Input: "6*7", Result: "42", CallID: "call-latest"},
 		{Tool: "find_path", Input: `{"kind":"file","name":"private-query"}`, Result: agent.FindPrivate, CallID: "find-latest"},
+		{Tool: "find_path", Input: `{"kind":"file","name":"shared-query"}`, Result: pathsearch.SharedPrefix + "# shared source", CallID: "shared-latest"},
 	}
 	a.workspaceResult(query{kind: "resume"}, update{session: session})
 	rows := strings.Join(a.rows, "\n")
 	if !strings.Contains(rows, "Tool · calculate") || strings.Index(rows, "Tool · calculate") >= strings.LastIndex(rows, "Assistant\n") {
 		t.Fatal("completed checkpoint omitted its latest run's call", rows)
 	}
-	if !strings.Contains(rows, "Local search · Complete (private results not saved)") || strings.Contains(rows, "private-query") || strings.Contains(rows, "guess matches") {
-		t.Fatal("resumed search did not show status only", rows)
+	if !strings.Contains(rows, "Local search · Complete (private results not saved)") || !strings.Contains(rows, "Local search · File excerpt recorded for sharing") ||
+		strings.Contains(rows, "private-query") || strings.Contains(rows, "shared-query") || strings.Contains(rows, "# shared source") || strings.Contains(rows, "guess matches") {
+		t.Fatal("resumed searches did not distinguish private status from recorded excerpts", rows)
 	}
 	typeKeys(&a, "blocked")
 	if a.busy() || a.chat.draft != "blocked" || !strings.Contains(a.notice, "read-only") {

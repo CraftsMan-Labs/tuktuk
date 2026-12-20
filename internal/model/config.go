@@ -23,9 +23,12 @@ import (
 )
 
 const (
-	configName = "models.json"
-	secretName = ".model-binding-key"
-	openAIBase = "https://api.openai.com/v1"
+	configName      = "models.json"
+	secretName      = ".model-binding-key"
+	openAIBase      = "https://api.openai.com/v1"
+	sharingAsk      = "ask"
+	sharingSelected = "selected"
+	sharingPrivate  = "private"
 )
 
 var (
@@ -45,13 +48,14 @@ type config struct {
 }
 
 type grant struct {
-	Mode       string                     `json:"mode"`
-	URL        string                     `json:"url"`
-	Key        string                     `json:"key"`
-	Models     []string                   `json:"models"`
-	Inspection inspectionPolicy           `json:"pii_patterns,omitzero"`
-	Workspaces map[string]workspace.Grant `json:"workspaces,omitempty"`
-	governance modelGovernance
+	Mode        string                     `json:"mode"`
+	URL         string                     `json:"url"`
+	Key         string                     `json:"key"`
+	Models      []string                   `json:"models"`
+	Inspection  inspectionPolicy           `json:"pii_patterns,omitzero"`
+	Workspaces  map[string]workspace.Grant `json:"workspaces,omitempty"`
+	FileSharing map[string]string          `json:"file_sharing,omitempty"`
+	governance  modelGovernance
 }
 
 func load(root *os.Root) (*config, error) {
@@ -116,6 +120,11 @@ func parseConfig(raw []byte, profile deployment.Profile) (*config, error) {
 			}
 			slices.Sort(w.Files)
 			slices.Sort(w.Tools)
+		}
+		for model, mode := range g.FileSharing {
+			if !g.allows(model) || mode != sharingAsk && mode != sharingSelected && mode != sharingPrivate {
+				return nil, ErrConfig
+			}
 		}
 		c.Accounts[name] = g
 	}
@@ -226,9 +235,17 @@ func (g grant) allows(name string) bool {
 	return ok
 }
 
+func (g grant) sharing(name string) string {
+	if mode, ok := g.FileSharing[name]; ok {
+		return mode
+	}
+	return sharingAsk
+}
+
 func (g grant) same(other grant) bool {
 	return g.Mode == other.Mode && g.URL == other.URL && g.Key == other.Key &&
 		slices.Equal(g.Models, other.Models) && g.Inspection.same(other.Inspection) &&
+		maps.Equal(g.FileSharing, other.FileSharing) &&
 		maps.EqualFunc(g.Workspaces, other.Workspaces, sameWorkspace) && g.governance.same(other.governance)
 }
 

@@ -58,6 +58,7 @@ func prepareNative(input TextRequest, p nativePolicy) (*nativeTurn, error) {
 		n.tools = a.Tools
 	}
 	for _, o := range a.History {
+		shared := sharedFind(o)
 		for _, metadata := range [...]string{o.Tool, o.CallID} {
 			if err := p.final(metadata); err != nil {
 				return nil, err
@@ -83,6 +84,9 @@ func prepareNative(input TextRequest, p nativePolicy) (*nativeTurn, error) {
 				return nil, err
 			}
 			if nameDecision == actionRedact {
+				if shared {
+					return nil, ErrGovernanceBlocked
+				}
 				q.Name = redactionMarker
 			}
 			if err := p.final(q.Name); err != nil {
@@ -113,13 +117,45 @@ func prepareNative(input TextRequest, p nativePolicy) (*nativeTurn, error) {
 				return nil, err
 			}
 		}
-		result, err := p.prepareResult(o.Result)
+		result := o.Result
+		if shared {
+			err = p.checkSharedResult(result)
+		} else {
+			result, err = p.prepareResult(result)
+		}
 		if err != nil {
 			return nil, err
 		}
 		n.history = append(n.history, nativeObservation{tool: o.Tool, id: o.CallID, result: result, args: args})
 	}
 	return n, nil
+}
+
+// A shared excerpt is an exact consented snapshot, not a redaction target.
+// Inspect both the envelope and the raw source, including decoded JSON data.
+func (p nativePolicy) checkSharedResult(result string) error {
+	if !p.active() {
+		return nil
+	}
+	if err := p.final(result); err != nil {
+		return err
+	}
+	check := func(text string) error {
+		prepared, err := p.prepareResult(text)
+		if err == nil && prepared != text {
+			return ErrGovernanceBlocked
+		}
+		return err
+	}
+	source := strings.TrimPrefix(result, pathsearch.SharedPrefix)
+	if err := check(source); err != nil {
+		return err
+	}
+	// Inspect both forms: the marker may be server-added or part of the file.
+	if raw, truncated := strings.CutSuffix(source, pathsearch.SharedTruncatedSuffix); truncated {
+		return check(raw)
+	}
+	return nil
 }
 
 func (p nativePolicy) prepareResult(result string) (string, error) {

@@ -45,6 +45,8 @@ This example redacts a synthetic case identifier from model input, denies text c
 
 Test with synthetic text and inspect the receiving system. A model prompt containing `CASE-0123` arrives with `[REDACTED]` instead. Add `DO_NOT_SEND` and check that no prompt arrives, even if it overlaps a redaction. Agent turns also inspect decoded goals, tool inputs and results, prior drafts, review feedback, and edit fields. Redacting an agent field replaces the entire field. A rule that would redact instructions, tool names, or protocol markup blocks the turn instead.
 
+For [explicit file sharing](API-V1.md#review-and-share-one-file), check the raw approved excerpt, retained tool history and assembled provider request. Block dispatch if policy would require rewriting the approved snapshot rather than sending the reviewed bytes. Inspection protects egress; it does not scrub approved text already committed to the plaintext journal.
+
 Check that `record-case` can receive a body containing `CASE-0123` unchanged. The same body sent under another action or to another URL is blocked. Test escaped JSON keys and values as well as ordinary text. Existing `pii_patterns` always deny a match in the original input, regardless of the named policy. The final model prompt is checked again after redaction; a new disallowed match blocks it. Changing a policy or grant while a model account is being resolved prevents dispatch under the old approval. Effect dispatch and recovery use the current policy.
 
 Policy errors do not contain matched input or pattern text. Keep access controls and approval requirements in place; pattern rules do not prove that unclassified text is safe or cover arbitrary encodings of a value.

@@ -146,7 +146,7 @@ func (a *console) modelConsent(accounts []model.Account) error {
 					if !account.LocalFind {
 						return errors.New("Private local search is not allowed")
 					}
-					details = append(details, "Private local searches require separate review; only status reaches the model.")
+					details = append(details, "Local searches require separate review.", findPrivacyNotice(sharesFiles(account.FileSharing[m.Model])))
 				}
 				details = append(details, "Subsequent requests can include staged tool inputs and results.")
 			} else {

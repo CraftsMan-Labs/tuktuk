@@ -832,7 +832,7 @@ function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: Reado
     if (model) card.append(model.panel);
     if (run.planId === "chat" && task.phase === "find") {
       const panel = el("section","","task-model task-find");
-      const heading = el("h4","Private local search");
+      const heading = el("h4","Local search review");
       heading.id = findHeading(task.id);
       heading.tabIndex = -1;
       panel.setAttribute("aria-labelledby",heading.id);

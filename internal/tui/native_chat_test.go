@@ -99,10 +99,15 @@ func TestNativeChatConsentLiveToolsAndSequentialFind(t *testing.T) {
 	a.openChat()
 	a.showModels([]model.Account{account})
 	a.handle(key{name: "enter"})
-	a.handle(key{name: "\x07"})
-	if !strings.Contains(strings.Join(a.frame(), "\n"), "Tools / up to 4 calls / Ctrl-G") || a.busy() {
-		t.Fatal("toggle was not visible or started a request")
+	if frame := strings.Join(a.frame(), "\n"); !strings.Contains(frame, "Tools / up to 4 calls / Ctrl-G") ||
+		!strings.Contains(frame, "Enter reviews chat history") || a.busy() {
+		t.Fatal("model selection did not default to review with tools", frame)
 	}
+	a.handle(key{name: "\x07"})
+	if frame := strings.Join(a.frame(), "\n"); !strings.Contains(frame, "Enter sends chat history") || strings.Contains(frame, "Enter reviews chat history") {
+		t.Fatal("text-only toggle did not update the header", frame)
+	}
+	a.handle(key{name: "\x07"})
 	typeKeys(&a, question)
 	if a.layer != "chat-consent" || a.busy() || len(a.chat.messages) != 0 {
 		t.Fatal("submitted without inspecting native consent")
@@ -160,8 +165,8 @@ func TestNativeChatConsentLiveToolsAndSequentialFind(t *testing.T) {
 	a.openModels()
 	a.handle(key{name: "down"})
 	a.handle(key{name: "enter"})
-	if a.chat.tools || len(a.chat.messages) != 0 || strings.Contains(strings.Join(a.rows, "\n"), "local**/") {
-		t.Fatal("tool mode or tool data crossed a model switch")
+	if !a.chat.toolsEnabled() || len(a.chat.messages) != 0 || strings.Contains(strings.Join(a.rows, "\n"), "local**/") {
+		t.Fatal("model switch did not default to tools or clear old tool data")
 	}
 }
 
@@ -194,7 +199,6 @@ func TestNativeChatRefusesSubstitutedPreview(t *testing.T) {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(encoded(nativeView("pending", "model", 2, m))))}, nil
 			}}
 			a.openChat()
-			a.handle(key{name: "\x07"})
 			typeKeys(&a, "Question")
 			a.handle(key{name: "end"})
 			typeKeys(&a, "authorize")
@@ -230,7 +234,7 @@ func TestNativeChatStreamOutputLimitResetsAtCommittedTool(t *testing.T) {
 	}
 }
 
-func TestTerminalRecoversBrowserFindAndCancelsApprovedScan(t *testing.T) {
+func TestTerminalRecoversBrowserFindAndCancelsPrivateReviewScan(t *testing.T) {
 	m := &engine.ModelPreview{
 		Account: "browser", Model: "demo", Binding: strings.Repeat("a", 64), Seq: 5, Prompt: `["Request from browser"]`,
 		Agent: &agent.Preview{Turn: 1, MaxTurns: 4, Tools: []string{"find_path"},
@@ -242,10 +246,17 @@ func TestTerminalRecoversBrowserFindAndCancelsApprovedScan(t *testing.T) {
 	scanning := make(chan struct{})
 	a.api = api{"http://127.0.0.1:1", "operator", func(r *http.Request, _ time.Duration) (*http.Response, error) {
 		switch r.URL.Path {
-		case "/api/ui/find":
-			var req engine.FindDecision
-			if err := json.UnmarshalRead(r.Body, &req); err != nil || req.RunID != "native" || req.TaskID != "native" || req.Seq != 5 || req.Scope != "machine" {
-				t.Errorf("recovery did not approve the pinned browser proposal: %+v (%v)", req, err)
+		case "/api/v1/models":
+			account := model.Account{
+				Account: m.Account, Binding: m.Binding, Models: []string{m.Model}, Status: "ready",
+				LocalFind: true, Mode: "local", FileSharing: map[string]string{m.Model: "ask"},
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(encoded([]model.Account{account})))}, nil
+		case "/api/ui/find/review":
+			var req findReviewRequest
+			if err := json.UnmarshalRead(r.Body, &req, json.RejectUnknownMembers(true)); err != nil ||
+				req.RunID != "native" || req.TaskID != "native" || req.Seq != 5 || req.Scope != "machine" || req.Token != "" {
+				t.Errorf("recovery did not scan the pinned browser proposal: %+v (%v)", req, err)
 			}
 			close(scanning)
 			<-r.Context().Done()
@@ -265,6 +276,7 @@ func TestTerminalRecoversBrowserFindAndCancelsApprovedScan(t *testing.T) {
 		t.Fatal("run inspector did not expose search review")
 	}
 	a.handle(key{name: "f"})
+	receiveFindTest(t, a)
 	if a.screen != "chat" || !a.findActive() || a.busy() || a.chat.latestFind().bound.callID != "browser-call" {
 		t.Fatal("opened neither a pinned inline review nor a safe idle chat")
 	}

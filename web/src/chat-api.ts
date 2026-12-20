@@ -8,7 +8,15 @@ interface ChatView extends Summary { tasks: Task[] }
 export interface ToolScope { tools: string[]; maxTurns: number; workspace?: string }
 export interface ChatPreview { runId: string; taskId: string; seq: number; prompt: string; scope?: ToolScope }
 export type FindRequest = {kind: "folder" | "file" | "any"; name: string};
-export type FindDecision = "home" | "machine" | "reject";
+export type FindScope = "home" | "machine";
+export type FindDecision = {scope: FindScope | "reject"; token?: never} |
+  {scope: "share" | "private"; token: string};
+export interface FindFile {path: string; token: string}
+export interface FindScan {text: string; ticket: string; mode: "ask" | "selected"; files: FindFile[]}
+export interface FindSnapshot {result: string; token: string}
+
+export const sharedFind = (call: Observation) =>
+  call.tool === "find_path" && call.result.startsWith("Shared file excerpt:\n");
 export interface BoundFind { seq: number; callId: string; request: FindRequest; turn: number }
 type WaitingChat = {state: "find"; find: BoundFind; calls: Observation[]};
 export type ChatResult = WaitingChat | {state: "completed"; answer: string; calls: Observation[]} |
@@ -240,19 +248,66 @@ function readResult(view: ChatView, preview: ChatPreview, destination: Destinati
   return {state:"stopped",warning:task.model?.warning || "The execution did not record a complete reply.",calls};
 }
 
-// Only 401 proves credentials were rejected before a decision was submitted.
+// Credentials rejected before a decision was submitted.
 export class FindLoginError extends Error {}
+export class FindReviewExpired extends Error {}
 
-export async function decideFind(preview: ChatPreview, destination: Destination, find: BoundFind,
-    scope: FindDecision, code: string, signal: AbortSignal) {
+const validFindToken = (token: unknown): token is string => typeof token === "string" && /^[a-f0-9]{64}$/.test(token);
+
+function findPost(path: string, preview: ChatPreview, find: BoundFind, action: object, code: string, signal: AbortSignal) {
   const {runId,taskId} = preview;
-  const {seq} = find;
-  const response = await fetch("/api/ui/find?summary=1", {
+  return fetch(`/api/ui/find${path}`, {
     method:"POST",mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",signal,
     headers:{"Content-Type":"application/json",Authorization:`Bearer ${code}`},
-    body:JSON.stringify({runId,taskId,seq,commandId:crypto.randomUUID(),scope}),
+    body:JSON.stringify({runId,taskId,seq:find.seq,...action}),
   });
+}
+
+function checkFindLogin(response: Response) {
   if (response.status === 401) throw new FindLoginError("Enter the correct server login code.");
+}
+
+function checkFindReview(response: Response) {
+  if (response.status === 409) throw new FindReviewExpired("This file review is no longer current. Search again for fresh results, or inspect the run.");
+  if (response.status === 403) throw new FindReviewExpired("File sharing is no longer available for this run. Check the model access or inspect the run.");
+}
+
+async function requestFindReview(preview: ChatPreview, find: BoundFind, action: {scope: FindScope} | {token: string},
+    code: string, signal: AbortSignal) {
+  const response = await findPost("/review",preview,find,action,code,signal);
+  checkFindLogin(response);
+  checkFindReview(response);
+  if (response.status === 429) throw Error("A local search is already running. Wait for it to finish before trying again.");
+  if (!response.ok) throw responseError(response,"Local file review");
+  return response.json();
+}
+
+export async function scanFind(preview: ChatPreview, find: BoundFind, scope: FindScope, code: string, signal: AbortSignal): Promise<FindScan> {
+  const result = await requestFindReview(preview,find,{scope},code,signal) as Partial<FindScan> | null;
+  if (!result || typeof result.text !== "string" || !result.text || !validFindToken(result.ticket) ||
+      (result.mode !== "ask" && result.mode !== "selected") || !Array.isArray(result.files) || result.files.length > 20 ||
+      !result.files.every(file => file && typeof file.path === "string" && file.path.startsWith("/") && validFindToken(file.token))) {
+    throw Error("The server did not return a valid private search result.");
+  }
+  return result as FindScan;
+}
+
+export async function previewFind(preview: ChatPreview, find: BoundFind, token: string, code: string, signal: AbortSignal): Promise<FindSnapshot> {
+  const snapshot = await requestFindReview(preview,find,{token},code,signal) as Partial<FindSnapshot> | null;
+  if (!snapshot || typeof snapshot.result !== "string" || !snapshot.result || promptBytes(snapshot.result) > 8192 ||
+      !validFindToken(snapshot.token)) {
+    throw Error("The server did not return a valid text preview.");
+  }
+  return snapshot as FindSnapshot;
+}
+
+export async function decideFind(preview: ChatPreview, destination: Destination, find: BoundFind,
+    decision: FindDecision, code: string, signal: AbortSignal) {
+  const {seq} = find;
+  const {scope} = decision;
+  const response = await findPost("?summary=1",preview,find,{commandId:crypto.randomUUID(),...decision},code,signal);
+  checkFindLogin(response);
+  if (decision.token) checkFindReview(response);
   if (!response.ok) throw responseError(response,"Local search decision");
   const {text,view} = await response.json() as {text: string; view: ChatView};
   if (typeof text !== "string" || (scope === "reject" && text)) throw Error("The search decision returned an invalid reply.");

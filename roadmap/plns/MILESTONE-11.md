@@ -17,6 +17,6 @@ Use private staged files and synthetic inputs. The workspace is single-writer, n
 
 ## Read-only chat follow-on
 
-`find` matches a relative glob against explicitly granted staged paths rather than walking a checkout. `search` still matches literal contents. Workflow agents may list the staged `find` tool; opt-in chat can offer it and other staged reads only for the exact local account/model grant shown in the preview. An ancestor directory match grants no additional paths. These observations are replayed from bounded recorded results and may go back to the bound model, subject to inspection.
+`find` matches a relative glob against explicitly granted staged paths rather than walking a checkout. `search` still matches literal contents. Workflow agents may list the staged `find` tool; chat can offer it and other staged reads only for the exact local account/model grant shown in the preview. An ancestor directory match grants no additional paths. These observations are replayed from bounded recorded results and may go back to the bound model, subject to inspection.
 
-Chat must not expose `edit_file` or `run_check`. Its separate `find_path` tool is a private, operator-approved name lookup, not a way to widen staged access. See the [API decision contract](API-V1.md#decide-a-chat-lookup).
+Chat must not expose `edit_file` or `run_check`. Its separate `find_path` tool pauses for an operator-approved name lookup. Sharing one matching file requires its own explicit decision and does not widen staged access or let the model choose a host path. See the [API decision contract](API-V1.md#decide-a-chat-lookup).

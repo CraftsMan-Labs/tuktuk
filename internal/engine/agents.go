@@ -176,7 +176,11 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 	if s.Chat {
 		switch t.Phase {
 		case "find":
-			return r.findDecision(t, c.Actor, r.readFindDecision(c))
+			var result string
+			if c.Observation != nil && c.Decision == "share" {
+				result = c.Observation.Result
+			}
+			return r.findDecision(t, c.Actor, c.CommandID, c.findReceipt(), result)
 		case "find_apply":
 			return t.findFinished(c.Resolution)
 		}

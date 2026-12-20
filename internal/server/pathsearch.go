@@ -83,6 +83,10 @@ func (a *api) findDecision(w http.ResponseWriter, r *http.Request, decision engi
 		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
+	if decision.Scope == "share" || decision.Scope == "private" {
+		a.findDisclosure(w, r, decision)
+		return
+	}
 	// The engine owns the review and replay, including resolving the exact
 	// pinned query. No search resources are used to service a replay.
 	view, text, err := a.commands(r).DecideFind(policy.Operator, decision, func(run context.Context, q pathsearch.Query) (string, error) {
@@ -98,6 +102,9 @@ func (a *api) findDecision(w http.ResponseWriter, r *http.Request, decision engi
 		defer stop()
 		return a.scanPath(ctx, decision.Scope, q)
 	})
+	if err == nil {
+		a.findReviews.discard(findReviewTarget{decision.RunID, decision.TaskID, decision.Seq})
+	}
 	if r.Context().Err() != nil {
 		w.WriteHeader(http.StatusRequestTimeout)
 		return
@@ -112,52 +119,69 @@ func (a *api) findDecision(w http.ResponseWriter, r *http.Request, decision engi
 }
 
 func (a *api) scanPath(ctx context.Context, scope string, q pathsearch.Query) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
+	hit, err := a.scanPaths(ctx, scope, q, false)
+	return hit.text, err
+}
+
+type pathScan struct {
+	text     string
+	complete bool
+	files    []pathsearch.Candidate
+}
+
+func (a *api) scanPaths(ctx context.Context, scope string, q pathsearch.Query, review bool) (pathScan, error) {
 	root := "/"
 	if scope == "home" {
 		var err error
 		root, err = os.UserHomeDir()
 		if err != nil || !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
-			return "", errSearchHome
+			return pathScan{}, errSearchHome
 		}
 	}
-	slot := a.searchSlot
+	hit, err := localSearch(ctx, a.searchSlot, 45*time.Second, func(scan context.Context) pathScan {
+		if review {
+			text, complete, files := pathsearch.FindFilesExcept(scan, root, q, a.root.Name())
+			return pathScan{text, complete, files}
+		}
+		text, complete := pathsearch.FindResult(scan, root, q)
+		return pathScan{text, complete, nil}
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return pathScan{text: "Partial results: search time limit reached before the filesystem responded."}, errSearchIncomplete
+	}
+	if err == nil && !hit.complete {
+		err = errSearchIncomplete
+	}
+	return hit, err
+}
+
+// A filesystem syscall may stall despite cancellation. Hold the slot until
+// it exits, without making the request or shutdown wait for that syscall.
+func localSearch[T any](ctx context.Context, slot chan struct{}, timeout time.Duration, work func(context.Context) T) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	select {
 	case slot <- struct{}{}:
 	default:
-		return "", errSearchBusy
+		return zero, errSearchBusy
 	}
-
-	const timeout = 45 * time.Second
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// Allow a canceled walk to return its partial results. A filesystem
-	// syscall may stall despite cancellation; keep the slot until it exits
-	// but don't hold the request (or server shutdown) waiting for it.
+	// Allow the walk to report partial results before the request returns.
 	scan, stop := context.WithTimeout(ctx, timeout-time.Second)
 	defer stop()
-	type searchResult struct {
-		text     string
-		complete bool
-	}
-	result := make(chan searchResult, 1)
+	done := make(chan T, 1)
 	go func() {
-		text, complete := pathsearch.FindResult(scan, root, q)
+		result := work(scan)
 		<-slot
-		result <- searchResult{text, complete}
+		done <- result
 	}()
 	select {
-	case hit := <-result:
-		if !hit.complete {
-			return hit.text, errSearchIncomplete
-		}
-		return hit.text, nil
+	case hit := <-done:
+		return hit, nil
 	case <-ctx.Done():
-		if ctx.Err() == context.DeadlineExceeded {
-			return "Partial results: search time limit reached before the filesystem responded.", errSearchIncomplete
-		}
-		return "", ctx.Err()
+		return zero, ctx.Err()
 	}
 }

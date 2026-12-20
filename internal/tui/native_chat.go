@@ -58,7 +58,7 @@ func (a *console) reviewChat(p *chatPreview) {
 		"Tool inputs and results may be sent back to this model.",
 	}
 	if slices.Contains(p.request.Tools, "find_path") {
-		a.lines = append(a.lines, "Machine and home searches require separate review. Matches stay private.")
+		a.lines = append(a.lines, "Machine and home searches require separate review.", findPrivacyNotice(d.localFind && sharesFiles(d.fileSharing)))
 	}
 	if p.workspace != "" {
 		a.lines = append(a.lines, "Staged read-only grant  "+p.workspace)
@@ -135,6 +135,8 @@ func (c *conversation) addToolCall(call *agent.Observation, after int) {
 				return
 			}
 		}
+		c.entries = append(c.entries, transcriptEntry{after: after, findStatus: findStatus(call.Result)})
+		return
 	}
 	c.entries = append(c.entries, transcriptEntry{after: after, call: call})
 }
@@ -146,13 +148,14 @@ func (c *conversation) addToolCalls(calls []agent.Observation, after int) {
 	}
 }
 
-func (t *transcriptLayout) toolCall(call *agent.Observation) int {
+func (t *transcriptLayout) toolCall(entry transcriptEntry) int {
 	t.fittingWidth = 1
-	if call.Tool == "find_path" {
-		t.wrap("Local search · "+privateFindStatus(call.Result), "", "  ", transcriptLocal, true, nil)
+	if entry.findStatus != "" {
+		t.wrap("Local search · "+entry.findStatus, "", "  ", transcriptLocal, true, nil)
 		t.add("", transcriptBody)
 		return t.finishWidth()
 	}
+	call := entry.call
 	t.wrap("Tool · "+chatSafe(call.Tool), "", "  ", transcriptLocal, false, nil)
 	for i, text := range [2]string{call.Input, call.Result} {
 		prefix := "  Input: "
@@ -168,7 +171,7 @@ func (t *transcriptLayout) toolCall(call *agent.Observation) int {
 	return t.finishWidth()
 }
 
-func privateFindStatus(result string) string {
+func findStatus(result string) string {
 	switch result {
 	case agent.FindPrivate:
 		return "Complete (private results not saved)"
@@ -177,6 +180,9 @@ func privateFindStatus(result string) string {
 	case agent.FindIncomplete:
 		return "Incomplete"
 	default:
+		if pathsearch.ValidShared(result) {
+			return sharedFindStatus
+		}
 		return "Status unavailable"
 	}
 }
@@ -203,6 +209,7 @@ func (a *console) finishChat(v *engine.View, decidedSeq int) {
 			a.failChat("Find review mismatch. Inspect /runs; do not resend.")
 			return
 		}
+		f.mode = c.target.fileSharing
 		a.openFindTurn(f)
 	case t.Model != nil && t.Model.Warning != "":
 		a.failChat(t.Model.Warning)
@@ -228,6 +235,7 @@ func (a *console) failChat(notice string) {
 
 type findBinding struct {
 	runID, taskID, callID string
+	account, name, input  string
 	seq, remaining        int
 }
 
@@ -255,7 +263,7 @@ func pendingFind(v *engine.View) *findTurn {
 		remaining = min(remaining, *v.ModelAttemptsRemaining)
 	}
 	return &findTurn{
-		bound:  &findBinding{runID: v.ID, taskID: t.ID, callID: f.CallID, seq: m.Seq, remaining: remaining},
+		bound:  &findBinding{runID: v.ID, taskID: t.ID, callID: f.CallID, account: m.Account, name: m.Model, input: f.Input, seq: m.Seq, remaining: remaining},
 		target: findRequest{Kind: target.Kind, Name: target.Name}, state: findReview,
 	}
 }
@@ -284,22 +292,61 @@ func (a *console) recoverFind() {
 	}
 	a.stopRequest()
 	c.resetSession()
-	c.target, c.messages, c.runID = d, messages, a.view.ID
+	c.setDestination(d)
+	c.messages, c.runID = messages, a.view.ID
 	c.addToolCalls(t.ToolCalls, len(messages))
+	f.mode = d.fileSharing
 	a.openChat()
 	a.openFindTurn(f)
+	if f.target.Kind != "folder" && !ok {
+		a.load(query{kind: "find-models"})
+	}
 }
 
-func (a *console) decideFind(f findTurn, scope string) {
+func (a *console) decideFind(f findTurn, scope, token string) {
 	b := f.bound
-	f.target.Scope, f.state = scope, findSearching
-	if scope == "reject" {
-		f.state = findDeclining
+	f.state = findSearching
+	f.scan, f.preview = nil, nil
+	switch scope {
+	case "share":
+	case "private":
+		f.path = ""
+	default:
+		f.target.Scope = scope
+		if scope == "reject" {
+			f.state = findDeclining
+		}
 	}
 	a.setFind(f)
 	a.load(query{kind: "find-decision", id: b.runID, findDecision: engine.FindDecision{
-		RunID: b.runID, TaskID: b.taskID, Seq: b.seq, CommandID: home.Token(16), Scope: scope,
+		RunID: b.runID, TaskID: b.taskID, Seq: b.seq, CommandID: home.Token(16), Scope: scope, Token: token,
 	}})
+}
+
+func (a *console) cancelBoundFind(f findTurn) {
+	f.state = findCanceled
+	f.scan, f.preview, f.output = nil, nil, ""
+	if f.target.Scope == "reject" {
+		f.target.Scope = ""
+	}
+	if a.pending.kind != "find-decision" || a.pending.findDecision.Scope != "share" {
+		f.path = ""
+	}
+	a.setFind(f)
+	b := f.bound
+	cmd := engine.CancelRequest{TaskID: b.taskID, CommandID: home.Token(16)}
+	a.load(query{kind: "find-cancel", id: b.runID, command: &action{
+		verb: "cancel", path: "runs/" + b.runID + "/cancel", id: cmd.CommandID, body: []byte(encoded(cmd)),
+	}})
+}
+
+func (b *findBinding) recordedResult(calls []agent.Observation) string {
+	for _, call := range calls {
+		if call.Tool == "find_path" && call.CallID == b.callID && call.Input == b.input {
+			return call.Result
+		}
+	}
+	return ""
 }
 
 func (a *console) boundFindResult(q query, u update) {
@@ -309,17 +356,26 @@ func (a *console) boundFindResult(q query, u update) {
 		u.err = errors.New("Invalid find receipt")
 	}
 	if u.err != nil {
+		f.path = ""
 		f.state, f.output = findFailed, u.err.Error()
 		a.setFind(f)
 		a.failChat("Find receipt not confirmed. Ctrl-O inspects the run; do not resend.")
 		return
 	}
-	if q.kind == "find-decision" {
-		f.state, f.output = findComplete, u.findText
+	result := f.bound.recordedResult(u.view.Tasks[0].ToolCalls)
+	f.outcome = findStatus(result)
+	if f.outcome != sharedFindStatus {
+		f.path = ""
+	}
+	if u.findText != "" {
+		f.output = u.findText
+	}
+	if q.kind == "find-decision" || result != "" {
+		f.state = findComplete
 		switch {
-		case q.findDecision.Scope == "reject":
+		case result == agent.FindDeclined:
 			f.state, f.output = findCanceled, ""
-		case u.findText == "":
+		case result == agent.FindPrivate && f.output == "" && q.findDecision.Scope != "private":
 			f.state = findUnavailable
 		}
 	} else if u.view.Status == "completed" {
@@ -333,7 +389,7 @@ func (a *console) boundFindResult(q query, u update) {
 		return
 	}
 	a.finishChat(u.view, f.bound.seq)
-	if follow && f.output != "" {
+	if follow && !a.findActive() && (f.output != "" || f.path != "") {
 		a.scroll = min(a.maxScroll(), heading)
 	}
 }

@@ -73,6 +73,7 @@ export interface ModelAccount {
   labels?: Record<string,string>;
   workspaces?: Record<string,WorkspaceGrant>;
   localFind?: boolean;
+  fileSharing?: Record<string,"ask" | "selected" | "private">;
   binding: string;
   status: "ready" | "disabled" | "unavailable" | "no-models" | "sign-in-required" | "consent-required";
 }

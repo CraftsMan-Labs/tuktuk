@@ -71,6 +71,9 @@ func Connect(ctx context.Context, root *os.Root, account string, setup bool, pre
 		return Account{}, err
 	}
 	a, _, err := providers.resolve(ctx, root, p, account, g)
+	if err == nil {
+		a.setFindSharing(p, g)
+	}
 	return a, err
 }
 
@@ -109,7 +112,7 @@ func (s service) enroll(ctx context.Context, root *os.Root, allowed func() bool)
 		return Account{}, ErrBinding
 	}
 	a := Account{Account: firstAccount, Mode: g.Mode, URL: g.URL, Identity: identity, Models: names, Labels: labels, Status: "ready"}
-	a.LocalFind = p.allowsPathSearch()
+	a.setFindSharing(p, current)
 	a.Binding = bind(p, current, a)
 	return a, nil
 }

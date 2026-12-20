@@ -121,7 +121,7 @@ type run struct {
 	modelCommands     map[command]ModelRequest
 	workspaceCmds     map[command]WorkspaceDecision
 	agentReviews      map[command]AgentReview
-	findCommands      map[command]FindDecision
+	findCommands      map[command]findReceipt
 	activeWork        map[*task]context.CancelFunc
 	modelAttempts     int
 	startCommandID    string

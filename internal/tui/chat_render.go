@@ -5,13 +5,15 @@ import "fmt"
 type chatMasthead struct {
 	width        int
 	model        destination
+	textOnly     bool
 	title, scope string
 }
 
 func (a *console) chatHeading(n int) (string, string) {
-	d, h := a.chat.target, &a.masthead
-	if h.width != n || h.model != d {
-		h.width, h.model = n, d
+	c, h := &a.chat, &a.masthead
+	d := c.target
+	if h.width != n || h.model != d || h.textOnly != c.textOnly {
+		h.width, h.model, h.textOnly = n, d, c.textOnly
 		badge := "No model selected"
 		h.scope = a.rule(n)
 		if d.binding != "" {
@@ -20,9 +22,17 @@ func (a *console) chatHeading(n int) (string, string) {
 			case d.mode == "":
 				h.scope = "Read-only session / Ctrl-P choose model"
 			case mode != "":
-				h.scope = mode + " / sends history"
-				if n >= 60 {
-					h.scope = mode + " / Enter sends chat history"
+				action, short := "Enter sends chat history", "sends history"
+				if !c.textOnly {
+					action, short = "Enter reviews chat history", "reviews history"
+				}
+				switch {
+				case len(mode)+3+len(action) <= n:
+					h.scope = mode + " / " + action
+				case len(mode)+3+len(short) <= n:
+					h.scope = mode + " / " + short
+				default:
+					h.scope = action
 				}
 			default:
 				h.scope = "Enter sends chat history"
@@ -90,10 +100,13 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 	} else if n < len(status) {
 		status = "^P models   ^R sessions   ^T activity"
 	}
-	toolMode := "Tools off / Ctrl-G"
-	if c.tools {
+	toolMode := "Select a model to use chat tools"
+	switch {
+	case c.toolsEnabled():
 		toolMode = "Tools / up to 4 calls / Ctrl-G"
 		hints = "Enter review   Ctrl-J newline   PgUp/PgDn transcript"
+	case c.textOnly && c.target.mode != "":
+		toolMode = "Text only / Ctrl-G for tools"
 	}
 	if c.target.binding != "" && c.target.mode == "" {
 		hints = "Read-only   ^J newline  Alt-Up/Down history"
@@ -103,6 +116,9 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 		status, hints = f.scopeHint(), "PgUp/PgDn scroll   Esc cancel"
 		if f.bound != nil {
 			hints = "PgUp/PgDn scroll   Esc decline"
+			if f.target.Kind != "folder" {
+				hints = "PgUp/PgDn  ^R refresh sharing  Esc decline"
+			}
 		}
 		if a.scroll < a.maxScroll() {
 			status = "PgDn to finish reviewing the search"
@@ -110,10 +126,34 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 		if a.notice != "" {
 			status = a.notice
 		}
+		if a.pending.kind == "find-models" {
+			status = "Checking file sharing for this model..."
+		}
+	case f != nil && (f.state == findChoices || f.state == findShareReview):
+		status, hints = f.fileReviewHint(), "PgUp/PgDn   ^R rescan   Esc cancel run"
+		if f.state == findShareReview {
+			hints = "PgUp/PgDn   ^R rescan   Esc file choices"
+		}
+		if a.scroll < a.maxScroll() {
+			status = "PgDn to finish review"
+		}
+		if a.notice != "" {
+			status = a.notice
+		}
+	case f != nil && f.state == findScanning:
+		status, hints = "Searching privately; model is paused...", "PgUp/PgDn scroll   Esc cancel run"
+	case f != nil && f.state == findPreviewing:
+		status, hints = "Reading preview privately; model is paused...", "PgUp/PgDn scroll   Esc cancel run"
 	case f != nil && f.state == findSearching:
 		status, hints = "Searching the server filesystem...", "PgUp/PgDn scroll   Esc abort"
 		if f.bound != nil {
 			status, hints = "Searching, then continuing with the model...", "PgUp/PgDn scroll   Esc cancel run"
+			switch a.pending.findDecision.Scope {
+			case "share":
+				status = "Sharing, then continuing with the model..."
+			case "private":
+				status = "Keeping results private; continuing..."
+			}
 		}
 	case f != nil && f.state == findDeclining:
 		status, hints = "Declining and continuing with the model...", "PgUp/PgDn scroll   Esc cancel run"

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"tuktuk/internal/agent"
+	"tuktuk/internal/pathsearch"
 	"tuktuk/internal/workspace"
 )
 
@@ -121,6 +122,16 @@ func TestNativeHistoryPolicyBeforeDispatch(t *testing.T) {
 			agent.Observation{Tool: "text_stats", Input: "never-share", Result: `{"data":"\u006eever-share"}`, CallID: "call_1"}, nil},
 		{"do not send operator results", "nevermatch", "nevermatch", "allow",
 			agent.Observation{Tool: "find_path", Input: findArgs, Result: "/private/matches/gummy", CallID: "call_1"}, errContractInput},
+		{"reject a shared folder result", "nevermatch", "nevermatch", "allow",
+			agent.Observation{Tool: "find_path", Input: findArgs, Result: pathsearch.SharedPrefix + "file content", CallID: "call_1"}, errContractInput},
+		{"inspect raw excerpt before serialization", "^never-share$", "nevermatch", "allow",
+			agent.Observation{Tool: "find_path", Input: `{"kind":"any","name":"gummy.py"}`, Result: pathsearch.SharedPrefix + "never-share", CallID: "call_1"}, ErrSensitiveInput},
+		{"deny source before a truncation marker", "nevermatch", "^never-share$", "deny",
+			agent.Observation{Tool: "find_path", Input: `{"kind":"file","name":"gummy.py"}`, Result: pathsearch.SharedPrefix + "never-share" + pathsearch.SharedTruncatedSuffix, CallID: "call_1"}, ErrGovernanceBlocked},
+		{"do not send a modified excerpt", "nevermatch", "^never-share$", "redact",
+			agent.Observation{Tool: "find_path", Input: `{"kind":"file","name":"gummy.py"}`, Result: pathsearch.SharedPrefix + `{"field":"\u006eever-share"}`, CallID: "call_1"}, ErrGovernanceBlocked},
+		{"do not change the shared file's call arguments", "nevermatch", "^never-share$", "redact",
+			agent.Observation{Tool: "find_path", Input: `{"kind":"file","name":"never-share"}`, Result: pathsearch.SharedPrefix + "file content", CallID: "call_1"}, ErrGovernanceBlocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := testRoot(t)
@@ -169,24 +180,40 @@ func TestNativeStagedFindHistoryRequiresCurrentPaths(t *testing.T) {
 	root := testRoot(t)
 	writeConfig(t, root, config{Accounts: map[string]grant{
 		"lab": {Mode: "local", URL: "http://127.0.0.1:1234/v1", Models: []string{"demo"},
-			Workspaces: map[string]workspace.Grant{"demo": {ID: "work", Files: []string{"granted/main.go"}, Tools: []string{"find"}}}},
+			Workspaces: map[string]workspace.Grant{"demo": {ID: "work", Files: []string{"granted/main.go"}, Tools: []string{"find", "read_file"}}}},
 	}})
+	posts := 0
 	s := service{transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.Method != http.MethodGet {
-			t.Fatal("disclosure to provider after workspace grant exclusion")
+		if req.Method == http.MethodGet {
+			return wireResponse(http.StatusOK, localCatalog)
 		}
-		return wireResponse(http.StatusOK, localCatalog)
+		posts++
+		var body struct {
+			Input        []turnInput `json:"input"`
+			Instructions string      `json:"instructions"`
+		}
+		if err := json.UnmarshalRead(req.Body, &body); err != nil || !slices.Equal(body.Input, []turnInput{{Role: "user", Content: "Find main.go and explain it"}}) ||
+			!strings.Contains(body.Instructions, "use find to locate the file, then read_file with the exact relative path") {
+			t.Fatalf("staged file guidance did not reach the provider: %+v, %v", body, err)
+		}
+		return wireResponse(http.StatusOK, `{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"find","arguments":"{\"pattern\":\"main.go\"}"}]}`)
 	})}
 	accounts, err := s.list(t.Context(), root)
 	if err != nil || len(accounts) != 1 || accounts[0].Binding == "" {
 		t.Fatalf("account list: %+v, %v", accounts, err)
 	}
-	const prompt = `["Find Go files"]`
-	out, err := s.infer(t.Context(), root, TextRequest{Account: "lab", Model: "demo", Binding: accounts[0].Binding, Prompt: prompt, Chat: true,
-		Agent: &AgentContext{Goal: prompt, Tools: []string{"find_path", "find"}, Workspace: "work", Turn: 2, MaxTurns: 3,
-			History: []agent.Observation{{Tool: "find", Input: "*.go", Result: "removed/old.go", CallID: "call_1"}}}})
-	if !errors.Is(err, ErrNotAllowed) || out != (TextOutput{}) {
-		t.Fatalf("out-of-grant staged discovery history: %+v, %v", out, err)
+	const prompt = `["Find main.go and explain it"]`
+	input := TextRequest{Account: "lab", Model: "demo", Binding: accounts[0].Binding, Prompt: prompt, Chat: true,
+		Agent: &AgentContext{Goal: prompt, Tools: []string{"find_path", "find", "read_file"}, Workspace: "work", Turn: 1, MaxTurns: 3}}
+	out, err := s.infer(t.Context(), root, input)
+	if err != nil || posts != 1 || out.Call == nil || *out.Call != (agent.Observation{Tool: "find", Input: "main.go", CallID: "call_1"}) {
+		t.Fatalf("staged discovery: %+v, %v, %d posts", out, err, posts)
+	}
+	input.Agent.Turn++
+	input.Agent.History = []agent.Observation{{Tool: "find", Input: "main.go", Result: "removed/main.go", CallID: "call_1"}}
+	out, err = s.infer(t.Context(), root, input)
+	if !errors.Is(err, ErrNotAllowed) || out != (TextOutput{}) || posts != 1 {
+		t.Fatalf("out-of-grant staged discovery history: %+v, %v, %d posts", out, err, posts)
 	}
 }
 
