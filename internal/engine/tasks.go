@@ -272,6 +272,7 @@ func (r *run) install(event store.Event, c change) {
 	t.approval = 0
 	t.installEffect(event.Seq, c)
 	r.installReview(t, c)
+	previousModel := t.model
 	r.installModel(t, event.Seq, c)
 	if c.Kind == "effect.resolved" {
 		if r.resolutions == nil {
@@ -317,6 +318,9 @@ func (r *run) install(event store.Event, c change) {
 	}
 	r.modern = true
 	r.updateStatus()
+	if r.agents != nil {
+		r.trackAgent(t, previousModel, event.Seq, c)
+	}
 }
 
 func (r *run) updateStatus() {

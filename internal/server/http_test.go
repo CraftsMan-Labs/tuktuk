@@ -81,6 +81,9 @@ func TestLocalAPI(t *testing.T) {
 	call(403, "plugins/notes/export", "", "", false)
 	call(403, "plugins/import", "{}", origin, false)
 	call(403, "plugins/cards", "", "", false)
+	call(403, "plugins/builtins", "", "", false)
+	call(403, "plugins/builtins/memory/run", `{"op":"open"}`, origin, false)
+	call(403, "plugins/builtins/memory/permission", `{"permission":"memory:scoped","enabled":true}`, origin, false)
 	call(403, "plugins/notes/preview", "", "", false)
 	call(403, "plugins/preview", "archive", origin, false)
 	for _, action := range []string{"disable", "remove", "update"} {

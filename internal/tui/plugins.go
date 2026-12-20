@@ -14,6 +14,7 @@ type pluginPanel struct {
 	index   int
 	current extensions.Preview
 	request pluginRequest
+	tools   builtinPanel
 }
 
 func appendWidgets(lines []string, widgets []extensions.Widget) []string {
@@ -102,6 +103,10 @@ func (a *console) pluginResult(req *pluginRequest, u update) {
 
 func (a *console) pluginKey(k key) {
 	p := &a.plugins
+	if p.tools.active {
+		a.builtinKey(k)
+		return
+	}
 	if a.busy() {
 		if k.name == "esc" && (a.pending.plugin.verb == "list" || a.pending.plugin.verb == "preview" || a.pending.plugin.verb == "archive") {
 			a.stopRequest()
@@ -128,6 +133,8 @@ func (a *console) pluginKey(k key) {
 			p.index = max(0, p.index-1)
 		case "down", "j", "wheel-down":
 			p.index = max(0, min(len(p.cards)-1, p.index+1))
+		case "b":
+			a.openBuiltins()
 		case "r":
 			a.openPlugins()
 		case "l":

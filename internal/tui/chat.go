@@ -16,7 +16,8 @@ type destination struct {
 }
 
 type conversation struct {
-	target destination
+	target      destination
+	draftSource modelKey
 	composer
 	catalog
 	partial, runID string
@@ -45,6 +46,10 @@ func (c *conversation) resetSession() {
 
 func (a *console) chatKey(k key) bool {
 	c := &a.chat
+	if a.layer == "find-review" || a.layer == "find-results" {
+		a.findKey(k)
+		return false
+	}
 	if a.layer == "provider" {
 		a.providerKey(k)
 		return false
@@ -122,6 +127,9 @@ func (a *console) chatKey(k key) bool {
 			return false
 		case "\t", "enter":
 			c.draft = matches[c.slash].name
+			if k.name == "\t" && c.draft == "/find" {
+				c.draft += " "
+			}
 			c.cursor = len(c.draft)
 			c.slash = 0
 			if k.name == "\t" {
@@ -154,6 +162,33 @@ func (a *console) chatKey(k key) bool {
 func (a *console) sendChat() bool {
 	c := &a.chat
 	text := strings.TrimSpace(c.draft)
+	target, findCommand := parseFindCommand(c.draft)
+	if !findCommand {
+		target = parseFindSentence(c.draft)
+	} else if target.Name == "" {
+		a.notice = "/find [folder|file|any] NAME; quote spaces"
+		return false
+	}
+	if target.Name != "" {
+		if c.recall != 0 {
+			c.recallDraft(-c.recall)
+		} else {
+			c.replaceDraft(0, len(c.draft), "")
+		}
+		c.goal = 0
+		a.openFind(target)
+		return false
+	}
+	if rest, ok := strings.CutPrefix(text, "/omt"); ok && (rest == "" || strings.ContainsRune(" \t\r\n", rune(rest[0]))) {
+		queryText := strings.TrimSpace(rest)
+		if len(queryText) > 256 {
+			a.notice = "Workspace search must be 256 bytes or fewer"
+			return false
+		}
+		c.draft, c.cursor = "", 0
+		a.openOMT(queryText)
+		return false
+	}
 	if strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "//") {
 		switch text {
 		case "/quit", "/exit":
@@ -171,6 +206,8 @@ func (a *console) sendChat() bool {
 			a.openProvider()
 		case "/plugins":
 			a.openPlugins()
+		case "/tools":
+			a.openBuiltins()
 		case "/resume":
 			a.openWorkspace("sessions")
 		case "/activity":
@@ -182,6 +219,7 @@ func (a *console) sendChat() bool {
 			return false
 		}
 		c.draft, c.cursor = "", 0
+		c.draftSource = modelKey{}
 		return false
 	}
 	if text == "" {
@@ -189,6 +227,10 @@ func (a *console) sendChat() bool {
 	}
 	if c.target.binding == "" {
 		a.notice = "Ctrl-P to choose a model or sign in"
+		return false
+	}
+	if c.draftSource.binding != "" && c.target.modelKey() != c.draftSource {
+		a.notice = "This draft can only use its original model account. Choose it or clear the draft."
 		return false
 	}
 	message := c.draft
@@ -205,7 +247,11 @@ func (a *console) sendChat() bool {
 		a.notice = "Resumed read-only. Ctrl-P: select the original model to continue."
 		return false
 	}
-	c.rememberDraft()
+	// A destination-bound draft must not be recalled in a different chat.
+	if c.draftSource.binding == "" {
+		c.rememberDraft()
+	}
+	c.draftSource = modelKey{}
 	c.runID = ""
 	c.messages = messages
 	c.draft, c.cursor = "", 0
@@ -218,6 +264,9 @@ func (a *console) sendChat() bool {
 func (a *console) chatResult(q query, u update) {
 	c := &a.chat
 	switch q.kind {
+	case "find":
+		a.findResult(u)
+		return
 	case "provider":
 		a.providerResult(u.err)
 		return
@@ -258,6 +307,9 @@ func (a *console) chatResult(q query, u update) {
 		c.messages = append(c.messages, *t.Output)
 		a.notice = ""
 		a.transcript()
+		if target, _ := parseFindCommand(*t.Output); target.Name != "" {
+			a.openFind(target)
+		}
 		return
 	} else if t.Model != nil && t.Model.Warning != "" {
 		a.notice = t.Model.Warning

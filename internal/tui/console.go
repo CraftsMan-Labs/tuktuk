@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -39,8 +40,10 @@ type console struct {
 	input, signal, key     string
 	action                 *action
 	chat                   conversation
+	find                   findPanel
 	provider               providerForm
 	plugins                pluginPanel
+	omtStyle               omtStyle
 }
 
 func (a *console) loop(ctx context.Context, keys <-chan key, resize <-chan os.Signal, out io.Writer) error {
@@ -63,6 +66,8 @@ func (a *console) loop(ctx context.Context, keys <-chan key, resize <-chan os.Si
 			a.width, a.height, a.previous = w, h, nil
 			if a.screen == "chat" && (a.layer == "" || a.layer == "picker") {
 				a.transcript()
+			} else if a.plugins.tools.active && (a.plugins.mode == "catalog" || a.plugins.mode == "bundles" || a.plugins.mode == "tool" || a.plugins.mode == "workspace") {
+				a.builtinMenu(true)
 			} else {
 				a.scroll = 0
 				a.rebuild()
@@ -74,6 +79,9 @@ func (a *console) loop(ctx context.Context, keys <-chan key, resize <-chan os.Si
 			} else if a.screen == "detail" && a.layer == "" {
 				a.rebuild()
 			}
+		case <-a.plugins.tools.refresh:
+			a.plugins.tools.refresh = nil
+			a.runBuiltinHome()
 		case u := <-a.results:
 			a.receive(u)
 		case k, ok := <-keys:
@@ -185,7 +193,7 @@ func (a *console) edit(k key) {
 }
 
 func (a *console) handle(k key) bool {
-	if a.screen != "chat" || a.layer == "picker" || a.layer == "sessions" || a.layer == "activity" || a.layer == "model-info" {
+	if a.screen != "chat" || a.layer == "picker" || a.layer == "sessions" || a.layer == "activity" || a.layer == "model-info" || a.layer == "find-review" || a.layer == "find-results" {
 		switch k.name {
 		case "wheel-up":
 			k.name = "up"
@@ -202,6 +210,10 @@ func (a *console) handle(k key) bool {
 	}
 	if a.layer == "plugins" {
 		a.pluginKey(k)
+		return false
+	}
+	if a.layer == "" && !a.busy() && a.omtStyle.key != "" && name == a.omtStyle.key {
+		a.openOMT("")
 		return false
 	}
 	if a.layer == "" && !a.busy() && (name == "\x02" || a.screen != "chat" && name == "p") {
@@ -300,7 +312,7 @@ func (a *console) confirm(k key) {
 	a.load(query{kind: "submit", command: cmd, id: id})
 }
 
-func (a *console) typedApproval(k key, verb string) bool {
+func (a *console) typedApproval(k key, verbs ...string) bool {
 	if k.name == "paste" {
 		a.notice = "Type the confirmation yourself"
 		return false
@@ -317,7 +329,7 @@ func (a *console) typedApproval(k key, verb string) bool {
 	a.notice = ""
 	switch k.name {
 	case "enter":
-		if a.input != verb {
+		if !slices.Contains(verbs, a.input) {
 			a.notice = "Confirmation does not match"
 			a.input = ""
 			return false

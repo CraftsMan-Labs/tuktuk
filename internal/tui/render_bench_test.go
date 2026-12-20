@@ -68,6 +68,35 @@ func BenchmarkTerminalRender(b *testing.B) {
 			}
 		}
 	})
+	b.Run("streaming", func(b *testing.B) {
+		a := benchmarkChat(90)
+		src := strings.Repeat("## API Response\n- Process **ready**; store `user_id` for 東京.\n> Verify the latest connection.\n\n```go\nreturn result, nil\n```\n\n", 65)
+		var samples []string
+		end, i := 0, 0
+		for line := range strings.Lines(src) {
+			end += len(line)
+			if i%5 == 0 {
+				samples = append(samples, src[:end])
+			}
+			i++
+		}
+		if len(samples[len(samples)-1]) != len(src) {
+			samples = append(samples, src)
+		}
+
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, text := range samples {
+				a.chat.partial = text
+				a.transcript()
+				if err := a.draw(io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+			a.chat.partial = ""
+			a.transcript()
+		}
+	})
 	for _, task := range []string{"navigate", "open", "filter"} {
 		name := "warm-model-picker"
 		if task != "navigate" {

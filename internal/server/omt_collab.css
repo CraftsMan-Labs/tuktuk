@@ -1,0 +1,69 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+:root {
+  color-scheme: dark;
+  --paper: #1b221a;
+  --well: #111711;
+  --ink: #f0ecd9;
+  --muted: #c1c8b1;
+  --rule: #455042;
+  --signal: #e3f275;
+  font: 1rem/1.55 Georgia, serif;
+}
+body {
+  margin: 0;
+  background: var(--well);
+  color: var(--ink);
+  min-height: 100vh;
+  padding: clamp(.75rem, 5vw, 4rem);
+}
+main {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: clamp(1rem, 5vw, 3rem);
+  border: 1px solid var(--rule);
+  border-top: .4rem solid var(--signal);
+  background: var(--paper);
+}
+header { margin: 0 0 1.8rem; overflow-wrap: anywhere; }
+h1 { font-size: clamp(2.25rem, 7vw, 4rem); line-height: 1.06; margin: .7rem 0 .5rem; font-weight: normal; }
+p { margin: 0; }
+.masthead, .mode, label, button, .stamp, #position {
+  font-family: ui-monospace, monospace;
+  font-size: .82rem;
+}
+.masthead { color: var(--signal); letter-spacing: .13em; }
+.mode { color: var(--signal); margin-bottom: .9rem; }
+.aside, #connection, #submission, .stamp { color: var(--muted); }
+.aside { margin: .9rem 0; }
+form { display: grid; gap: .6rem; }
+.form-row { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+input, textarea, button { font-size: 1rem; }
+input, textarea {
+  border: 1px solid var(--rule);
+  background: var(--well);
+  color: var(--ink);
+  padding: .7rem;
+}
+input { flex: 1 1 12rem; min-width: 0; }
+textarea { resize: vertical; width: 100%; font: inherit; }
+button {
+  cursor: pointer;
+  padding: .55rem .9rem;
+  min-height: 2.75rem;
+  font-size: .84rem;
+  border: 1px solid var(--signal);
+  background: var(--signal);
+  color: var(--well);
+}
+button:disabled { opacity: .5; cursor: default; }
+button:not(:disabled):hover { background: var(--ink); border-color: var(--ink); }
+:focus-visible { outline: .16rem solid var(--signal); outline-offset: .18rem; }
+#frames { list-style: none; margin: .5rem 0 1.25rem; padding: 0; }
+#frames li { padding: .8rem 0; border-bottom: 1px solid var(--rule); overflow-wrap: anywhere; }
+.stamp { margin-bottom: .25rem; }
+.frame-text { white-space: pre-wrap; }
+.playback { margin-bottom: 1rem; }
+.leave { margin-top: 1.25rem; background: transparent; border-color: var(--rule); color: var(--ink); }
+.leave:not(:disabled):hover { color: var(--well); }
+EOF

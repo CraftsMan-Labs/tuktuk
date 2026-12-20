@@ -14,7 +14,7 @@ endef
 
 .DEFAULT_GOAL := build
 PREFIX ?= $(HOME)/.local
-.PHONY: build install web check
+.PHONY: build install web check perf adoption
 build: web
 	@$(offline); \
 	offline go build -mod=readonly ./cmd/tuktuk
@@ -36,3 +36,13 @@ check: web
 	offline go build -mod=readonly -trimpath -buildvcs=false -ldflags=-buildid= \
 		-o "$$work/tuktuk" ./cmd/tuktuk; \
 	offline go run -mod=readonly ./release/qualify artifact "$$work/tuktuk"
+
+perf:
+	@./release/bench/render.sh
+
+adoption:
+	@$(offline); \
+	gh api 'repos/CraftsMan-Labs/tuktuk/traffic/clones' \
+		--jq '"GitHub clones (last 14 days): \(.count) total, \(.uniques) unique"'; \
+	gh api --paginate --slurp 'repos/CraftsMan-Labs/tuktuk/issues?state=all&per_page=100' > "$$work/issues.json"; \
+	offline go run -mod=readonly ./release/adoption count < "$$work/issues.json"

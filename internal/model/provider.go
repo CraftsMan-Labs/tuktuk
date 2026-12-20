@@ -169,11 +169,12 @@ type turnInput struct {
 }
 
 type turnRequest struct {
-	Model           string      `json:"model"`
-	Input           []turnInput `json:"input"`
-	Store           bool        `json:"store"`
-	Stream          bool        `json:"stream"`
-	MaxOutputTokens int         `json:"max_output_tokens,omitzero"`
+	Model           string         `json:"model"`
+	Input           []turnInput    `json:"input"`
+	Store           bool           `json:"store"`
+	Stream          bool           `json:"stream"`
+	MaxOutputTokens int            `json:"max_output_tokens,omitzero"`
+	Tools           jsontext.Value `json:"tools,omitzero"`
 }
 
 // The text adapter uses one bound account and credential; it never falls
@@ -220,6 +221,9 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 	if err != nil {
 		return TextOutput{}, err
 	}
+	if input.Chat && p.allowsPathSearch() {
+		turn.Tools = searchTools(g.Mode, turn.Input[len(turn.Input)-1].Content)
+	}
 	a, bearer, err := s.resolveBound(ctx, root, p, account, g, name, input.Binding)
 	if err != nil {
 		return TextOutput{}, err
@@ -240,7 +244,7 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 	if input.Chat {
 		onDelta = input.OnDelta
 	}
-	text, err := s.respond(ctx, g, bearer, turn, input.MaxOutputTokens, func() error {
+	text, err := s.respond(ctx, root, account, g, bearer, turn, input.MaxOutputTokens, func() error {
 		return checkCurrent(root, p, account, g)
 	}, onDelta)
 	return TextOutput{Text: text}, err
@@ -326,10 +330,15 @@ func Endpoint(mode, base string) string {
 	return base + "/responses"
 }
 
-func (s service) respond(ctx context.Context, g grant, bearer string, r turnRequest, configuredCap int, check func() error, onDelta func(context.Context, string)) (string, error) {
+func (s service) respond(ctx context.Context, root *os.Root, account string, g grant, bearer string, r turnRequest, configuredCap int, check func() error, onDelta func(context.Context, string)) (string, error) {
+	session := getUsageSession(root)
 	var payload any = r
 	if g.Mode == "custom" || g.Mode == "anthropic" {
-		payload = completionRequest{Model: r.Model, Messages: r.Input, Stream: r.Stream, MaxTokens: r.MaxOutputTokens}
+		request := completionRequest{Model: r.Model, Messages: r.Input, Stream: r.Stream, MaxTokens: r.MaxOutputTokens, Tools: r.Tools}
+		if session != nil && session.completionUsage && r.Stream && g.Mode == "custom" {
+			request.StreamOptions = &completionStreamOptions{IncludeUsage: true}
+		}
+		payload = request
 	}
 	body, err := json.Marshal(payload)
 	if err != nil || ctx.Err() != nil {
@@ -345,6 +354,11 @@ func (s service) respond(ctx context.Context, g grant, bearer string, r turnRequ
 	} else if r.Stream {
 		accept = "text/event-stream, application/json"
 	}
+	var usage *usageSample
+	if session != nil {
+		usage = new(usageSample)
+		defer func() { session.record(root, usageKey{account, r.Model, g.Mode}, *usage) }()
+	}
 	res, err := s.exchange(ctx, http.MethodPost, Endpoint(g.Mode, g.URL), g.Mode, bearer, body, accept)
 	if err != nil {
 		return "", ErrUncertain
@@ -356,25 +370,26 @@ func (s service) respond(ctx context.Context, g grant, bearer string, r turnRequ
 		}
 		return "", ErrUncertain
 	}
+	search := len(r.Tools) != 0
 	if r.Stream {
 		contentType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-		if chatgpt || contentType == "text/event-stream" {
+		if contentType == "text/event-stream" || chatgpt && contentType != "application/json" {
 			if g.Mode == "anthropic" {
-				return readAnthropicStream(ctx, res.Body, configuredCap, onDelta)
+				return readAnthropicStream(ctx, res.Body, search, configuredCap, onDelta, usage)
 			}
 			if g.Mode == "custom" {
-				return readCompletionStream(ctx, res.Body, configuredCap, onDelta)
+				return readCompletionStream(ctx, res.Body, search, configuredCap, onDelta, usage)
 			}
-			return readStream(ctx, res.Body, configuredCap, onDelta)
+			return readStream(ctx, res.Body, search, configuredCap, onDelta, usage)
 		}
 	}
 	if g.Mode == "anthropic" {
-		return readAnthropicMessage(res.Body, configuredCap)
+		return readAnthropicMessage(res.Body, search, configuredCap, usage)
 	}
 	if g.Mode == "custom" {
-		return readCompletion(res.Body, configuredCap)
+		return readCompletion(res.Body, search, configuredCap, usage)
 	}
-	return readResponse(res.Body, configuredCap)
+	return readResponse(res.Body, search, configuredCap, usage)
 }
 
 type wireError struct {
@@ -436,29 +451,44 @@ func checkOutputTokens(raw jsontext.Value, configuredCap int) error {
 	return nil
 }
 
-func readResponse(body io.Reader, configuredCap int) (string, error) {
-	var result struct {
-		Status string         `json:"status"`
-		Usage  jsontext.Value `json:"usage"`
-		Output []struct {
-			Type    string `json:"type"`
-			Role    string `json:"role"`
-			Content []struct {
-				Type string  `json:"type"`
-				Text *string `json:"text"`
-			} `json:"content"`
-		} `json:"output"`
-	}
-	if err := readJSON(body, maxResponseBytes, &result); errors.Is(err, ErrOutputLimit) {
-		return "", outputLimit()
-	} else if err != nil || result.Status != "completed" {
-		return "", ErrUncertain
-	}
-	if err := checkOutputTokens(result.Usage, configuredCap); err != nil {
-		return "", err
-	}
-	var text strings.Builder
-	for _, item := range result.Output {
+type responseItem struct {
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+	Status    string `json:"status"`
+	Role      string `json:"role"`
+	Content   []struct {
+		Type string  `json:"type"`
+		Text *string `json:"text"`
+	} `json:"content"`
+}
+
+type responseResult struct {
+	Status string         `json:"status"`
+	Error  wireError      `json:"error"`
+	Usage  jsontext.Value `json:"usage"`
+	Output []responseItem `json:"output"`
+}
+
+func (item responseItem) isTool() bool {
+	return strings.HasSuffix(item.Type, "_call") || strings.HasSuffix(item.Type, "_call_output")
+}
+
+// Inspect the same complete output shape in JSON and terminal SSE snapshots.
+// A stream that already delivered text need not build another copy of it.
+func (r responseResult) collect(search bool, text *strings.Builder) (int, error) {
+	callIndex, size := -1, 0
+	for i := range r.Output {
+		item := &r.Output[i]
+		if item.isTool() {
+			if !search || item.Type != "function_call" || callIndex >= 0 ||
+				(item.Status != "" && item.Status != "completed") {
+				return -1, ErrUncertain
+			}
+			callIndex = i
+		}
 		if item.Type != "message" || item.Role != "assistant" {
 			continue
 		}
@@ -467,13 +497,42 @@ func readResponse(body io.Reader, configuredCap int) (string, error) {
 				continue
 			}
 			if part.Text == nil {
-				return "", ErrUncertain
+				return -1, ErrUncertain
 			}
-			if len(*part.Text) > MaxOutputBytes-text.Len() {
-				return "", outputLimit()
+			if len(*part.Text) > MaxOutputBytes-size {
+				return -1, outputLimit()
 			}
-			text.WriteString(*part.Text)
+			size += len(*part.Text)
+			if text != nil {
+				text.WriteString(*part.Text)
+			}
 		}
+	}
+	return callIndex, nil
+}
+
+func readResponse(body io.Reader, search bool, configuredCap int, usage *usageSample) (string, error) {
+	var result responseResult
+	if err := readJSON(body, maxResponseBytes, &result); errors.Is(err, ErrOutputLimit) {
+		return "", outputLimit()
+	} else if err != nil {
+		return "", ErrUncertain
+	}
+	usage.capture(result.Usage, usageResponses)
+	if result.Status != "completed" {
+		return "", ErrUncertain
+	}
+	if err := checkOutputTokens(result.Usage, configuredCap); err != nil {
+		return "", err
+	}
+	var text strings.Builder
+	callIndex, err := result.collect(search, &text)
+	if err != nil {
+		return "", err
+	}
+	if callIndex >= 0 {
+		call := &result.Output[callIndex]
+		return searchProposal(call.Name, []byte(call.Arguments))
 	}
 	return completed(&text)
 }
@@ -530,37 +589,138 @@ func appendDelta(ctx context.Context, text *strings.Builder, delta string, onDel
 	return nil
 }
 
-func readStream(ctx context.Context, body io.Reader, configuredCap int, onDelta func(context.Context, string)) (string, error) {
+type responseStreamCall struct {
+	index                           *int
+	id, callID, name                string
+	args                            strings.Builder
+	finalArgs                       string
+	seen, added, argsDone, itemDone bool
+}
+
+func (c *responseStreamCall) identify(index *int, id, callID, name string) bool {
+	if index != nil {
+		if *index < 0 || c.index != nil && *index != *c.index {
+			return false
+		}
+		c.index = index
+	}
+	if !mergeCallField(&c.id, id) || !mergeCallField(&c.callID, callID) || !mergeCallField(&c.name, name) {
+		return false
+	}
+	c.seen = true
+	return true
+}
+
+func mergeCallField(field *string, value string) bool {
+	if value == "" {
+		return true
+	}
+	if *field != "" && *field != value {
+		return false
+	}
+	*field = value
+	return true
+}
+
+func (c *responseStreamCall) matchesArguments(args string) bool {
+	return len(args) <= maxFindArgs && (c.args.Len() == 0 || c.args.String() == args) &&
+		(!(c.argsDone || c.itemDone) || c.finalArgs == args)
+}
+
+func readStream(ctx context.Context, body io.Reader, search bool, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (string, error) {
+	var call responseStreamCall
 	var text strings.Builder
 	err := scanEvents(body, func(data []byte) (bool, error) {
 		var event struct {
-			Type     string    `json:"type"`
-			Delta    *string   `json:"delta"`
-			Code     string    `json:"code"`
-			Error    wireError `json:"error"`
-			Response struct {
-				Status string         `json:"status"`
-				Error  wireError      `json:"error"`
-				Usage  jsontext.Value `json:"usage"`
-			} `json:"response"`
+			Type        string         `json:"type"`
+			Delta       *string        `json:"delta"`
+			Code        string         `json:"code"`
+			OutputIndex *int           `json:"output_index"`
+			ItemID      string         `json:"item_id"`
+			Name        string         `json:"name"`
+			Arguments   *string        `json:"arguments"`
+			Item        responseItem   `json:"item"`
+			Error       wireError      `json:"error"`
+			Response    responseResult `json:"response"`
 		}
 		if json.Unmarshal(data, &event) != nil || event.Type == "" {
 			return false, ErrUncertain
 		}
 		switch event.Type {
+		case "response.output_item.added", "response.output_item.done":
+			if !event.Item.isTool() {
+				break
+			}
+			item := &event.Item
+			if !search || item.Type != "function_call" || item.Name != findPathTool || call.itemDone ||
+				!call.identify(event.OutputIndex, item.ID, item.CallID, item.Name) {
+				return false, ErrUncertain
+			}
+			if event.Type == "response.output_item.added" {
+				if call.added || call.argsDone || call.args.Len() != 0 || len(item.Arguments) > maxFindArgs {
+					return false, ErrUncertain
+				}
+				call.added = true
+			} else {
+				if (item.Status != "" && item.Status != "completed") || !call.matchesArguments(item.Arguments) {
+					return false, ErrUncertain
+				}
+				call.itemDone, call.finalArgs = true, item.Arguments
+			}
+		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
+			if !search || call.argsDone || call.itemDone ||
+				!call.identify(event.OutputIndex, event.ItemID, "", event.Name) {
+				return false, ErrUncertain
+			}
+			if event.Type == "response.function_call_arguments.delta" {
+				if event.Delta == nil || len(*event.Delta) > maxFindArgs-call.args.Len() {
+					return false, ErrUncertain
+				}
+				call.args.WriteString(*event.Delta)
+			} else {
+				if event.Arguments == nil || !call.matchesArguments(*event.Arguments) {
+					return false, ErrUncertain
+				}
+				call.argsDone, call.finalArgs = true, *event.Arguments
+			}
 		case "response.output_text.delta":
 			if event.Delta == nil {
 				return false, ErrUncertain
 			}
 			return false, appendDelta(ctx, &text, *event.Delta, onDelta)
 		case "response.completed":
+			usage.capture(event.Response.Usage, usageResponses)
 			if event.Response.Status != "" && event.Response.Status != "completed" {
 				return false, ErrUncertain
 			}
-			return true, checkOutputTokens(event.Response.Usage, configuredCap)
+			if err := checkOutputTokens(event.Response.Usage, configuredCap); err != nil {
+				return false, err
+			}
+			var missingText *strings.Builder
+			if text.Len() == 0 {
+				missingText = &text
+			}
+			index, err := event.Response.collect(search, missingText)
+			if err != nil {
+				return false, err
+			}
+			if index >= 0 {
+				// Compatible providers may send the completed call only here.
+				item := &event.Response.Output[index]
+				if item.Name != findPathTool || !call.identify(&index, item.ID, item.CallID, item.Name) ||
+					!call.matchesArguments(item.Arguments) {
+					return false, ErrUncertain
+				}
+				call.itemDone, call.finalArgs = true, item.Arguments
+			} else if call.seen && (!call.itemDone || event.Response.Output != nil) {
+				return false, ErrUncertain
+			}
+			return true, nil
 		case "response.incomplete":
+			usage.capture(event.Response.Usage, usageResponses)
 			return false, fmt.Errorf("%w: provider reported incomplete output", ErrUncertain)
 		case "response.failed", "error":
+			usage.capture(event.Response.Usage, usageResponses)
 			for _, code := range [...]string{event.Response.Error.Code, event.Error.Code, event.Code} {
 				if reason := chatGPTFailure(code); reason != nil {
 					return false, fmt.Errorf("%w: %w", ErrUncertain, reason)
@@ -572,6 +732,9 @@ func readStream(ctx context.Context, body io.Reader, configuredCap int, onDelta 
 	})
 	if err != nil {
 		return "", err
+	}
+	if call.itemDone {
+		return searchProposal(call.name, []byte(call.finalArgs))
 	}
 	return completed(&text)
 }

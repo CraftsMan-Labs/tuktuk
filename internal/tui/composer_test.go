@@ -99,7 +99,7 @@ func TestLiveTranscriptAnchorsScrollAndShowsActualExecution(t *testing.T) {
 	}
 	a.handle(key{name: "\x07"})
 	frame := strings.Join(a.frame(), "\n")
-	for _, text := range []string{"streaming (not saved)", "# Working", "- A list", "> A quote", "[code: sh]", `\x1b]52;malicious\a \u202e`, a.chat.runID} {
+	for _, text := range []string{"streaming (not saved)", "Working", "• A list", "│ A quote", "code · sh", `\x1b]52;malicious\a \u202e`, a.chat.runID} {
 		if !strings.Contains(frame, text) {
 			t.Errorf("transcript omitted %q from %q", text, frame)
 		}
@@ -174,5 +174,104 @@ func TestReadOnlyTranscriptStatusSurvivesTyping(t *testing.T) {
 	if !strings.Contains(frame, "Read-only session") || !strings.Contains(frame, "Saved answer") ||
 		!strings.Contains(frame, "unsent draft") || strings.Contains(frame, "Enter send") || a.busy() {
 		t.Fatalf("resumed binding did not stay visibly read-only: %q", frame)
+	}
+}
+
+func TestComposerShowsLiteralUnicodeAndEscapesControls(t *testing.T) {
+	a := console{height: 14, width: 54, plain: true}
+	a.openChat()
+	draft := "e\u0301 猫 👩🏽‍💻 **bold** `code`\t\x1b[31m\u202e"
+	a.handle(key{name: "paste", text: draft})
+	raw := strings.Join(a.frame(), "\n")
+	if want := "> e\u0301 猫 👩🏽‍💻 **bold** `code`" + `\t\x1b[31m\u202e`; !strings.Contains(raw, want) ||
+		strings.ContainsAny(raw, "\t\x1b\u202e") || a.chat.draft != draft {
+		t.Fatalf("composer changed the draft or rendered it unsafely: draft %q, frame %q", a.chat.draft, raw)
+	}
+	if a.caret != 44 {
+		t.Fatalf("caret column = %d, want 44 after the literal draft", a.caret)
+	}
+}
+
+func TestComposerEditsWholeClusters(t *testing.T) {
+	a := console{height: 14, width: 54, plain: true}
+	a.openChat()
+	a.handle(key{name: "paste", text: "e\u0301 👩🏽‍💻🇧🇷"})
+	a.handle(key{name: "left"})
+	a.handle(key{name: "backspace"})
+	if got := a.chat.draft; got != "e\u0301 🇧🇷" || a.chat.cursor != len("e\u0301 ") {
+		t.Fatalf("backspace split the ZWJ cluster: draft %q, cursor %d", got, a.chat.cursor)
+	}
+	a.handle(key{name: "delete"})
+	a.handle(key{name: "word-left"})
+	a.handle(key{name: "right"})
+	if got := a.chat.draft; got != "e\u0301 " || a.chat.cursor != len("e\u0301") {
+		t.Fatalf("delete or movement split a cluster: draft %q, cursor %d", got, a.chat.cursor)
+	}
+	a.handle(key{name: "\x17"})
+	if got := a.chat.draft; got != " " {
+		t.Fatalf("Ctrl-W split the combining sequence: draft %q", got)
+	}
+}
+
+func TestComposerEditReanchorsCaretWhenClustersJoin(t *testing.T) {
+	a := console{height: 14, width: 54, plain: true}
+	a.openChat()
+	a.handle(key{name: "paste", text: "e\n\u0301!"})
+	a.handle(key{name: "home"})
+	a.handle(key{name: "backspace"})
+	if got := a.chat.draft; got != "e\u0301!" || a.chat.cursor != len("e\u0301") {
+		t.Fatalf("joining lines stranded the caret inside a cluster: draft %q, cursor %d", got, a.chat.cursor)
+	}
+	a.handle(key{name: "backspace"})
+	if got := a.chat.draft; got != "!" {
+		t.Fatalf("backspace after joining lines left part of a cluster: draft %q", got)
+	}
+}
+
+func TestComposerVerticalMovementKeepsCellColumnAcrossWrap(t *testing.T) {
+	a := console{height: 24, width: 48, plain: true}
+	a.openChat()
+	prefix := strings.Repeat("a", 40)
+	a.handle(key{name: "paste", text: prefix + "猫\u0301xy\n短\nb👩🏽‍💻cd"})
+	a.handle(key{name: "left"})
+	frame := strings.Join(a.frame(), "\n")
+	if !strings.Contains(frame, "| "+prefix) || !strings.Contains(frame, "| 猫\u0301xy") {
+		t.Fatalf("wrapped draft lost part of a wide cluster: %q", frame)
+	}
+	for _, step := range []struct {
+		key, row string
+		column   int
+	}{
+		{"up", "短", 7},
+		{"up", "猫\u0301xy", 9},
+		{"up", prefix, 9},
+		{"down", "猫\u0301xy", 9},
+		{"down", "短", 7},
+		{"down", "b👩🏽‍💻cd", 9},
+	} {
+		a.handle(key{name: step.key})
+		frame := strings.Join(a.frame(), "\n")
+		if !strings.Contains(frame, "> "+step.row) || a.caret != step.column {
+			t.Fatalf("%s to %q: caret column %d, want %d; frame %q", step.key, step.row, a.caret, step.column, frame)
+		}
+	}
+}
+
+func TestComposerReflowsClusterExtendedByTypingAtWrap(t *testing.T) {
+	a := console{height: 14, width: 48, plain: true}
+	a.openChat()
+	prefix := strings.Repeat("a", 40)
+	a.handle(key{name: "paste", text: prefix + "1"})
+	a.frame()
+	for _, r := range "\ufe0f\u20e3" {
+		a.handle(key{name: string(r), text: string(r)})
+		a.frame()
+	}
+	if frame := strings.Join(a.frame(), "\n"); !strings.Contains(frame, "> 1\ufe0f\u20e3") || a.caret != 7 {
+		t.Fatalf("extending the last cluster did not reflow it: caret %d, frame %q", a.caret, frame)
+	}
+	a.handle(key{name: "backspace"})
+	if frame := strings.Join(a.frame(), "\n"); !strings.Contains(frame, "> "+prefix) || a.chat.draft != prefix {
+		t.Fatalf("removing the cluster did not restore the previous row: draft %q, frame %q", a.chat.draft, frame)
 	}
 }

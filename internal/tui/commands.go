@@ -16,7 +16,10 @@ var shortcuts = []shortcut{
 	{"/branch", "Continue from an earlier turn"},
 	{"/activity", "Active tasks and approvals"},
 	{"/provider", "Add an API provider"},
-	{"/plugins", "Inspector cards and permissions"},
+	{"/plugins", "Inspector cards and built-in tools"},
+	{"/tools", "Browse built-in plugins"},
+	{"/omt", "Search the agent workspace"},
+	{"/find", "Find a folder or file by exact name"},
 	{"/quit", "Exit TukTuk"},
 }
 

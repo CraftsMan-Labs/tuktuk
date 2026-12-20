@@ -14,8 +14,8 @@ var help = []string{
 	"RUNS AND WORKFLOWS", "j/k or arrows    Move selection or scroll", "Enter            Open run or choose workflow", "/                Filter by name, status or run ID", "n                New run; enter JSON or leave empty for {}", "Esc              Dismiss / clear filter / return to runs", "r                Refresh; return to live history", "q                Quit without stopping server work", "", "RUN INSPECTOR", "Tab / Shift-Tab  Next / previous task", "[ / ]            Earlier / later event page", "PgUp / PgDn      Scroll one screen", "g / G            First / last line", "c                Cancel selected task and its children", "a / x            Approve or accept / reject", "e                Edit effect body for re-review", "m                Discover accounts, then review model access", "v                Return draft or proposal with feedback", "s                Supply signal name, key and JSON value", "y / u            Resolve as applied / not applied after checking receiver", "", "SAFETY", "Review the exact target and data. Scroll with arrows or Space, then type the requested word and press Enter. Esc discards the review. Ctrl-U clears input. Pasted text cannot confirm actions.", "Quoted text uses ASCII escapes. The terminal never interprets provider control sequences. Closing a pending command does not undo it. Check run history before trying again.",
 }
 
-// Screen coordinates are byte offsets in printable ASCII. Never pass terminal
-// controls, bidirectional overrides or variable-width text to the row writer.
+// Approval and operations surfaces show ASCII-escaped text. Only the ordinary
+// chat transcript and composer use the Unicode display path.
 func printable(s string) string {
 	for i := range len(s) {
 		if s[i] < ' ' || s[i] > '~' {
@@ -29,17 +29,29 @@ func fit(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	if n <= 3 {
-		return s[:max(0, n)]
-	}
-	return s[:n-3] + "..."
+	text, _ := fitCells(s, n)
+	return text
 }
+
+func fitCells(s string, n int) (string, int) {
+	if n <= 0 {
+		return "", 0
+	}
+	end, width := measureCells(s, n)
+	if end == len(s) || n <= 3 {
+		return s[:end], width
+	}
+	end, width = measureCells(s, n-3)
+	return s[:end] + "...", width + 3
+}
+
 func align(left, right string, n int) string {
-	if len(right)+4 >= n {
+	rightWidth := cellWidth(right)
+	if rightWidth+4 >= n {
 		return fit(left, n)
 	}
-	left = fit(left, n-len(right)-2)
-	return left + strings.Repeat(" ", n-len(left)-len(right)) + right
+	left, leftWidth := fitCells(left, n-rightWidth-2)
+	return left + strings.Repeat(" ", n-leftWidth-rightWidth) + right
 }
 func (a *console) room() int {
 	if a.screen == "chat" && a.layer == "" {
@@ -288,7 +300,7 @@ func (a *console) dock() string {
 		return "j/k move    PgUp/PgDn page"
 	}
 	text := printable(a.input)
-	if n := a.width - len(prompt) - 10; len(text) > n {
+	if n := max(3, a.width-len(prompt)-10); len(text) > n {
 		text = "..." + text[len(text)-n+3:]
 	}
 	return prompt + " > " + text + "_"
@@ -296,6 +308,8 @@ func (a *console) dock() string {
 
 type paintedRow struct {
 	text, style, line string
+	mode              paintMode
+	theme             paintTheme
 }
 
 type renderer struct {
@@ -307,6 +321,7 @@ type renderer struct {
 	masthead      chatMasthead
 
 	painted   []paintedRow
+	bodyPaint []paintedRow
 	nextFrame []string
 	padding   string
 	divider   string
@@ -341,43 +356,55 @@ func (a *console) renderFrame() []string {
 	if len(a.padding) != n {
 		a.padding = strings.Repeat(" ", n)
 		clear(a.painted)
+		clear(a.bodyPaint)
 	}
 	if len(a.painted) != a.height {
 		a.painted = make([]paintedRow, a.height)
 	}
+	theme := paintColor
+	if a.plain || a.omtStyle.theme == "plain" {
+		theme = paintPlain
+	} else if a.omtStyle.theme == "amber" {
+		theme = paintAmber
+	}
 	set := func(i int, s, style string) {
-		if a.plain {
-			style = ""
-		}
-		cached := &a.painted[i]
-		if cached.line == "" || cached.text != s || cached.style != style {
-			text := fit(printable(s), n)
-			var line string
-			if style == "" {
-				line = "  " + text
-			} else {
-				line = "\x1b[" + style + "m  " + text + a.padding[:n-len(text)] + "  \x1b[0m"
-			}
-			*cached = paintedRow{s, style, line}
-		}
-		frame[i] = cached.line
+		frame[i] = a.painted[i].paint(s, style, a.padding, paintASCII, theme)
 	}
 	if a.layer == "plugins" || a.layer == "provider" {
 		a.drawTools(set, n)
 		return frame
 	}
 	if a.screen == "chat" {
-		a.drawChat(set, n)
+		setComposer := func(i int, s, style string) {
+			frame[i] = a.painted[i].paint(s, style, a.padding, paintUnicode, theme)
+		}
+		setTranscript := func(i, row int) {
+			// Two viewportfuls cover normal step/page scrolling without tying the
+			// paint cache to conversation length.
+			if len(a.bodyPaint) != 2*a.height {
+				a.bodyPaint = make([]paintedRow, 2*a.height)
+			}
+			cached := &a.bodyPaint[row%len(a.bodyPaint)]
+			if theme != paintPlain {
+				if styled := a.chatLayout.styledRow(row, theme == paintAmber); styled != "" {
+					frame[i] = cached.paint(styled, "", a.padding, paintTrusted, theme)
+					return
+				}
+			}
+			style := transcriptStyles[a.chatLayout.styles[row]]
+			frame[i] = cached.paint(a.rows[row], style, a.padding, paintUnicode, theme)
+		}
+		a.drawChat(set, setComposer, setTranscript, n)
 		// Only the fixed, validated OpenAI authorization URL may become a
 		// terminal hyperlink. Neither model output nor account labels reach it.
-		if a.layer == "browser" && !a.plain {
+		if a.layer == "browser" && !a.plain && a.omtStyle.theme != "plain" {
 			frame[a.height-2] = "  \x1b]8;;" + a.chat.link + "\x1b\\\x1b[4;36mOpen auth.openai.com\x1b[0m\x1b]8;;\x1b\\"
 		}
 		return frame
 	}
 	title, status := a.title()
 	set(0, align("TUKTUK   /   OPERATIONS", "LOCAL   v1", n), "1;7")
-	set(1, align(title, status, n), "1;36")
+	set(1, align(printable(title), printable(status), n), "1;36")
 	set(2, a.rule(n), "2")
 	if a.layer != "" && a.layer != "filter" && a.layer != "help" && a.layer != "confirm" {
 		if a.layer == "start" {
@@ -416,7 +443,7 @@ func (a *console) renderFrame() []string {
 				if n < 65 {
 					when = ""
 				}
-				line = align(when+r.PlanID, fmt.Sprintf("%-10s  %.8s", r.Status, r.ID), n-2)
+				line = align(when+printable(r.PlanID), printable(fmt.Sprintf("%-10s  %.8s", r.Status, r.ID)), n-2)
 			}
 			if first+i == a.index {
 				set(3+i, "> "+line, "1;7;36")
@@ -437,17 +464,30 @@ func (a *console) draw(out io.Writer) error {
 	if a.previous == nil {
 		patch = append(patch, "\x1b[2J"...)
 	}
+	lastTouched := -2
 	for i, line := range frame {
 		if line == "" && i < len(a.painted) {
 			a.painted[i] = paintedRow{}
 		}
-		if i < len(a.previous) && line == a.previous[i] {
+		var old string
+		if i < len(a.previous) {
+			old = a.previous[i]
+		}
+		if line == old {
 			continue
 		}
-		patch = append(patch, "\x1b["...)
-		patch = strconv.AppendInt(patch, int64(i+1), 10)
-		patch = append(patch, ";1H\x1b[K"...)
+		if i == lastTouched+1 {
+			patch = append(patch, "\x1b[E"...)
+		} else {
+			patch = append(patch, "\x1b["...)
+			patch = strconv.AppendInt(patch, int64(i+1), 10)
+			patch = append(patch, ";1H"...)
+		}
 		patch = append(patch, line...)
+		if old != "" {
+			patch = append(patch, "\x1b[K"...)
+		}
+		lastTouched = i
 	}
 	if a.caret != 0 {
 		if a.caretRow == 0 {
@@ -465,6 +505,9 @@ func (a *console) draw(out io.Writer) error {
 	}
 	a.lastCaret, a.lastCaretRow = a.caret, a.caretRow
 	a.nextFrame, a.previous = a.previous, frame
+	if cap(a.nextFrame) < len(frame) {
+		a.nextFrame = make([]string, len(frame))
+	}
 	a.patch = patch
 	if len(patch) == 0 {
 		return nil

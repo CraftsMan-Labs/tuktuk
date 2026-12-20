@@ -1,20 +1,21 @@
 # TukTuk
 
-Run a JSON workflow from the terminal, review it in the browser and resume it after a server restart. The Linux executable includes the server, CLI and web assets. No Pi, Node.js, model or external service is required at runtime.
+Run a JSON workflow from the terminal, review it in the browser and resume it after a server restart. The Linux executable includes the server, CLI and web assets. No Pi or Node.js is required at runtime. Workflows without model steps and local file searches do not need a model or external service.
 
 **Use synthetic data.** The journal stores workflows, inputs, signals, prompts and output in plaintext. Deployment controls do not constitute approval for classified use.
 
 ## Build and start
 
-On Linux x86-64, use Go 1.27, Node.js 22.19 or newer, npm and Make. From the project root:
+TukTuk is distributed as source on GitHub. There are no public binary releases or packages. On Linux x86-64, install Git, Go 1.27, Node.js 22.19 or newer, npm and Make, then build from `main`:
 
 ```sh
-npm ci --ignore-scripts
-make install
-tuktuk
+git clone --branch main https://github.com/CraftsMan-Labs/tuktuk.git &&
+  cd tuktuk &&
+  npm ci --ignore-scripts &&
+  make install
 ```
 
-`make install` puts the executable in `~/.local/bin`. With that directory on your `PATH`, type `tuktuk` from any directory. It opens the terminal console and reuses a running server. Otherwise it starts a local server for this session. Quitting the owning console shuts that server down, including connections from other clients. Durable runs resume on the next launch.
+`make install` puts the executable in `~/.local/bin` by default. Add that directory to your `PATH` and run `tuktuk` from any directory. It opens the terminal console and reuses a running server. Otherwise it starts a local server for this session. Quitting the owning console shuts that server down, including connections from other clients. Durable runs resume on the next launch.
 
 For independent server lifetime, run `tuktuk serve` separately. The `restricted` and `air-gapped` profiles require an existing managed server and never start one from the console. Use `make` instead of `make install` for a project-local build.
 
@@ -24,15 +25,48 @@ Run `make check` with the approved TypeScript packages installed and a C compile
 
 The server binds a random port on `127.0.0.1`. It creates `~/.tuktuk` with mode `0700`. An existing home must be private, owned by you and free of symlinks. To isolate an installation, set `TUKTUK_HOME` to the same absolute path in every terminal. Only one server can hold that home at a time.
 
-In a second terminal, run `./tuktuk web`. Open the printed URL and enter the login code. Treat the code as a credential: it also authorizes CLI operations. Never put it in a URL. The server issues an in-memory browser session. After a restart, run `./tuktuk web` again for the new URL and code.
+In a second terminal, run `tuktuk web`. Open the printed URL and enter the login code. Treat the code as a credential: it also authorizes CLI operations. Never put it in a URL. The server issues an in-memory browser session. After a restart, run `tuktuk web` again for the new URL and code.
 
 For a new local client, discover supported versions with `GET /api` and use the [v1 operator API](roadmap/plns/API-V1.md) at `/api/v1`. Existing `/api` clients still work. Signed webhook paths have not changed.
 
 **Development policy:** The [foundation is frozen at milestone 28](roadmap/decision.md#foundation-freeze-after-milestone-28). Build new capabilities through workflows, [inspector packages](#add-a-live-inspector-card) or [signed integrations](#receive-signed-events) first.
 
+## Reinstall from GitHub
+
+Stop the old server by quitting the console that started it or by stopping the separate `tuktuk serve` process (Ctrl-C if it runs in the foreground). With the server stopped, make a private backup of the TukTuk home. Keep that directory in place: it holds your runs, workflows, settings and credentials. For a system-managed server, follow your site's approved build and deployment procedure; the local install does not update the managed binary.
+
+From your existing checkout of the GitHub repository:
+
+```sh
+git switch main &&
+  git pull --ff-only origin main &&
+  npm ci --ignore-scripts &&
+  make install
+```
+
+If you installed with a custom `PREFIX`, pass the same value to `make install`. If your `main` has local commits or changes, use a fresh checkout to build exactly what is on GitHub: keep the old checkout and follow [Build and start](#build-and-start) in a different parent directory.
+
+Restart with `tuktuk` (or `tuktuk serve` if you run the server separately), using the same `TUKTUK_HOME` and launch settings as before. Reconnect browser clients with `tuktuk web`.
+
+## Report an installation (optional)
+
+TukTuk does not send installation or plugin telemetry. If you want to report an installation, run this in the checkout with the current server running:
+
+```sh
+tuktuk plugin list | go run ./release/adoption preview
+```
+
+Review the installed and enabled built-in plugin IDs in the preview. Opening the prefilled link sends the draft to GitHub; no issue is posted until you submit it. The issue and the GitHub account that posts it are public. To omit plugin details from the public report, set both lines in the draft to `Installed: -` and `Enabled: -`. Leave the title and `TukTuk adoption v1` line unchanged, and do not add any lines. Skip the report if you do not want to share it.
+
+Edit your existing issue to update the report rather than posting another. If an account has duplicates, only its newest valid report (by issue number) is used. Close that issue to withdraw from the counts; closing does not make the issue private or restore an older report.
+
+Maintainers can run `make adoption` with an authenticated GitHub CLI (`gh`) and write access to the repository. It prints GitHub's clone traffic for the last 14 days, not installs, and separately counts voluntary reporting accounts and their reported installed and enabled plugins. These are aggregate counts, not a census of installations or a measure of plugin use.
+
 ## Terminal console
 
 Run `tuktuk` to open the console, or `tuktuk tui` to connect only to an existing server using the same `TUKTUK_HOME`. The console uses the local v1 API. It needs a terminal of at least 48 columns by 10 rows. Set `NO_COLOR=1` for plain text.
+
+Drag to select text and use your terminal’s copy shortcut (usually Ctrl-Shift-C). PgUp/PgDn scroll the transcript. To let TukTuk handle the mouse wheel instead, start it with `TUKTUK_MOUSE=1 tuktuk`. In that mode, most terminals let you select text with Shift-drag.
 
 Type `/` to see commands. Use the arrows to select, Tab to complete, Enter to run, or Esc to dismiss.
 
@@ -42,13 +76,15 @@ On a fresh home, signing in creates private `models.json` with the `connected` p
 
 For a provider API key, enter `/provider` or press Ctrl-N in the model picker. Choose Chat Completions, Responses or Anthropic Messages, then enter an account name, base URL and exact model IDs. Review the destination and charges, scroll to the end, type `save` and press Enter. Enter the key at the hidden prompt. Enter saves the account and refreshes the catalog. Shift-Tab goes back and Esc cancels before submission. Never paste the key into chat. See [custom accounts](#add-a-custom-account) for browser and CLI setup.
 
-Enter `/plugins` or press Ctrl-B to [manage inspector cards](#move-a-card-to-another-installation) without leaving the terminal. Press `l` in the plugin list for the live inspector. The run detail view also shows enabled cards below the journal.
+Use `/tools` for [built-in plugins](#use-built-in-plugins). Enter `/plugins` or press Ctrl-B to [manage inspector cards](#move-a-card-to-another-installation). From that list, `b` opens the built-ins and `l` shows live cards. Run details also show enabled cards below the journal.
 
 Press Ctrl-P or enter `/model` to list models available to your [configured accounts](#run-a-model-step) and permitted by local policy. Type to filter by name, ID, account or provider. Use the arrows or PgUp/PgDn to move, Ctrl-U to clear the search, Tab to inspect the destination, and Enter to select. Esc returns to your draft. The picker keeps recent choices and a catalog in memory. Ctrl-R in the picker refreshes it. Each send still checks current access.
 
-**Enter on a message authorizes one request** with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. Chat does not read the working directory or run tools.
+**Enter on an ordinary chat message authorizes one model request** with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. A direct [local search](#find-a-file-or-folder) opens a separate review instead of sending a model request.
 
 Use Ctrl-J for a newline, PgUp/PgDn to scroll, Ctrl-U to clear a draft, `/new` to clear the conversation, or `/quit` to exit. The encoded conversation must fit 16 KiB. Changing model or account binding resets the conversation. This does not delete previous runs.
+
+Chat shows printable Unicode directly and displays control characters as escapes.
 
 | In chat | Action |
 | --- | --- |
@@ -73,7 +109,7 @@ Enter `/runs` for the workflow console. Esc from run history returns to chat. Us
 | `y`, `u` | Record an uncertain write as applied or not applied **after checking the receiver** |
 | `?`, Esc, `q` | Help, back or quit. Ctrl-C exits during entry. |
 
-Use bracketed paste for JSON or feedback, not confirmations. Ctrl-U clears an entry. The console escapes non-ASCII and control characters. Review the complete text before typing the requested word. Closing the client does not undo a command. Check run history before retrying an interrupted request. Keep the terminal, its logs and any multiplexer sessions private.
+Use bracketed paste for JSON or feedback, not confirmations. Ctrl-U clears an entry. On review screens, non-ASCII and control characters appear as escapes. Read the complete text before typing the requested word. Closing the client does not undo a command. Check run history before retrying an interrupted request. Keep the terminal, its logs and any multiplexer sessions private.
 
 For performance measurements and deployment review, see [foundation qualification](roadmap/plns/FOUNDATION-26-28.md). Local checks cannot authorize a classified deployment.
 
@@ -86,6 +122,18 @@ Open **Models** to [add an API provider](#add-a-custom-account) or **Connect Cha
 In **Workflows**, filter runs by workflow, status or ID. Choose **New run** to search workflows, supply JSON or [deliver a signed event](#receive-signed-events). Use **Send signal** on a task to [review and deliver a signal](#wait-for-a-signal).
 
 Use the activity button in the header to inspect active tasks or filter to approvals. Opening a task never approves it. In **Appearance**, export a layout or import one and choose **Save layout**. The JSON file contains only a version, theme, accent, density and desktop inspector preference. Use **Cards** to [move inspector cards](#move-a-card-to-another-installation) separately.
+
+## Find a file or folder
+
+In terminal chat or browser **Conversations**, enter `/find folder gummy`, `/find file "meeting notes.txt"` or `/find gummy` (either kind). You can also ask “find a folder named gummy on this computer” or “fund the folder called gummy in this machine.” Use one literal base name, not a path or a glob. Direct lookups work without a model selected or configured and do not contact a provider.
+
+Check the proposed kind and name, then choose **Home** (the server user’s home directory) or **Machine** (from `/` on the server). In the terminal, scroll through the review if needed, then type `home` or `machine` and press Enter. Press Esc to cancel. In the browser, choose a scope and enter the server login code when prompted, or cancel. Use the code only in the credential field, never in chat. No scope is selected for you, even if the request says “this machine.”
+
+The search reads directory entries, not file contents, and skips symlinks. **Machine** excludes `/proc`, `/sys`, `/dev` and `/run` and respects the server account’s filesystem permissions. It matches names without regard to case. The deadline, entry and result limits or inaccessible directories can leave results incomplete.
+
+Other prompts follow the normal chat flow and go to the selected provider. For a lookup request that goes through chat, a compatible provider can propose `find_path`, shown as a `/find` action after the reply completes. The proposal never runs automatically. Search results, including matching paths, stay in the local client, outside the chat transcript and history. TukTuk never sends those results to the provider or makes a second model call for the search.
+
+Local search is available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles disable search and do not offer `find_path` to the provider.
 
 ## Route a synthetic case
 
@@ -470,6 +518,72 @@ TukTuk records intent before sending. If the process stops before it records an 
 An expired key, changed grant or inconclusive check requires review. Restarting does not retry a recorded uncertain result. Cancellation cannot undo a write or remove the need to reconcile it.
 
 Check the receiver’s records against the key and request digest. If the result is unknown, leave the task pending. Otherwise use the browser or `./tuktuk resolve <run-id> <task-id> <intent-seq> <applied|notApplied>`. Use the run ID for the root task. `applied` continues the workflow unless cancellation intervenes; `notApplied` fails the task. Neither resends the request. The API accepts `POST /api/runs/{id}/resolve` with `taskId`, `intentSeq`, `resolution` and a fresh `commandId`. A stale resolution returns 409.
+
+## Use built-in plugins
+
+Open **Workspace → Plugins** in the browser and enter the server login code, or type `/tools` in the terminal. Select a plugin, review its permission and enable it. Open it from the list. In the terminal, use the arrows and Enter to choose actions, PgUp/PgDn to scroll, `r` to reload the plugin’s home screen, `d` to disable it and Esc to go back. Type the requested word to confirm a change. Pasting cannot confirm.
+
+The six original plugins come installed. The other modules ship in the executable and need a local install before you enable them. All start disabled. Permissions apply to the whole TukTuk home and survive restart. Disabling a plugin blocks new requests, but cannot recall work already sent. Browser **Lock** clears the code without disabling plugins. Restricted and air-gapped deployments block all plugins. Imported `.tuk` cards cannot use built-in permissions.
+
+Keep the configuration files below in `$TUKTUK_HOME` (default `~/.tuktuk`) with mode `0600`, owned by the server user. The examples use fictional prices and local services.
+
+| Plugin | What to configure and expect |
+| --- | --- |
+| Usage monitor | Collect provider-reported tokens, cache reads and writes, and costs from the time you enable it. Missing figures stay unknown. Disabling or restarting clears the counters. |
+| Git | Put `{"project":"/home/you/src/project"}` in `git-repos.json`. Only grant trusted checkout roots, including their Git metadata and configuration. Requires `/usr/bin/git` 2.45+ and a real `.git` directory. Browse branches, changed files and staged or unstaged diffs. Diffs omit untracked files and submodule changes. |
+| File Explorer | Use a local model’s existing `workspaces` grant in `models.json`, for example `"workspaces":{"demo":{"id":"sample","files":["src/main.go"],"tools":["read_file"]}}`. Stage the file at `workspaces/sample/src/main.go`. Only approved readable files appear. Previews show up to 4 KiB. |
+| Agent Monitor | Start a [workflow with an agent step](#run-a-bounded-agent). Inspect progress, review status and up to 8 KiB of an answer. Recent results cover up to 24 agent steps. |
+| Memory | Put `{"personal":"write","reference":"read"}` in `memory-scopes.json`. Write includes read access. Removing a scope hides its plaintext notes without deleting them. Select **Prepare note for draft**, then **Add to draft** (`c` in the terminal). Review the draft before sending it to a model. |
+| MCP | Put `{"servers":{"local":{"url":"http://127.0.0.1:8123/mcp","tools":["echo"]}}}` in `mcp.json`. Use a trusted Streamable HTTP service with HTTPS or a loopback IP. Set `token` inside the server entry if it needs bearer authentication. Browse an allowed tool, inspect its schema, enter a JSON object and review the destination and arguments before confirming. A call can change external state. Check the service before repeating an uncertain call. |
+
+The Usage and Agent monitor home screens refresh every five seconds while open. For estimated costs, put rates in USD per million tokens in `usage-pricing.json`, then re-enable Usage monitor:
+
+```json
+{"usd_per_million":{"demo":{"input":2,"output":8,"cache_read":0.5,"cache_write":2.5}}}
+```
+
+Only specify separate cache rates for categories the provider reports. If an estimate needs a missing token count, the monitor reports the cost as unknown. Set `"chat_completions_include_usage":false` at the top level of that file if your Chat Completions server rejects `stream_options.include_usage`.
+
+### Install oh-my-tuktuk modules
+
+With the server running, choose individual modules or a bundle in **Plugins**. From a second terminal, for example:
+
+```sh
+./tuktuk plugin install oh-my-tuktuk/minimal
+./tuktuk plugin install omt-marketplace
+./tuktuk plugin list
+```
+
+Open `/tools` or **Workspace → Plugins**, review each permission and enable the modules you want. Open **Marketplace** to search the local catalog or check a bundle’s contents. Use `/omt` for the workspace. A module may require separate operator configuration, an approved service or a local executable. Read its setup instructions before sending data or starting work.
+
+| Bundle | Selection |
+| --- | --- |
+| `minimal` | Workspace, sessions, context, models and usage |
+| `developer` | Workspace, planner, files, Git, terminal, language server, debugger, evaluation and forge |
+| `agents` | Workspace, agent monitor, planner, advisor, vibe, models, memory, skills, rules and MCP |
+| `research` | Workspace, research, browser, search, evaluation, context and media |
+| `full` | All modules, including collaboration and marketplace. Equivalent to `tuktuk plugin install oh-my-tuktuk`. |
+
+`plugin update oh-my-tuktuk` selects the modules in the running build. It does not download code. Upgrade the executable to get new implementations. Installation and updates preserve matching permissions but never grant new ones. Use `plugin disable omt-marketplace` to revoke access or `plugin remove omt-marketplace` to uninstall it locally. Removal does not delete configuration, notes or journal history. **Removing a bundle removes its shared members too**, even if you installed them separately.
+
+#### Configure optional capabilities
+
+Keep these files private in `$TUKTUK_HOME`. Open the corresponding module for its configuration format. The **Usage monitor** asks for permission again after upgrading. Its live counters still reset; `usage-budgets.json` adds advisory thresholds and an opt-in option to save history manually.
+
+| Module | Setup and boundaries |
+| --- | --- |
+| Sessions and context | Allow exact account/model pairs in `omt-sessions.json`. Review the destination before resuming, branching or preparing a shorter draft. |
+| Models | Define roles and presets in `omt-models.json`. Reasoning levels are stored preferences, not provider overrides. |
+| Planner and Advisor | Create plans locally. Choose the reviewer in `omt-advisor.json` and authorize each model call separately in Workflows. |
+| Skills and rules | Review private catalogs in `omt-skills-catalog.json` and `omt-rules-catalog.json`. Prepare text for the draft explicitly. |
+| Files and Git | Search and edit within staged grants. A staged edit does not update the original checkout. Git writes require `git-writes.json` in addition to the repository grant. |
+| Terminal and evaluation | Configure pinned local images in `omt-runtime.json`. Requires rootless Podman and delegated cgroup v2. Containers have no network or checkout mounts. |
+| Research | Define fixtures and variants in `omt-research.json`. Run built-in text experiments or provide a pinned local benchmark image. |
+| Browser and search | Configure a dedicated WebDriver service in `omt-browser.json` and SearXNG in `omt-search.json`. Enforce browser network limits and session expiry at the service. |
+| Forge and media | Configure approved repositories in `omt-forge.json` and media providers in `omt-media.json`. Stage image and audio files in `omt-media-inputs/`. Voice uses recorded turns, not a live microphone. |
+| Collaboration | Share selected messages on the local server. Give guests a room invitation, never your server login code. Controllers can post messages, not authorize tools. |
+
+For imported cards named `omt-*`, use `tuktuk plugin enable card/<id>` to distinguish them from built-ins.
 
 ## Add a live inspector card
 

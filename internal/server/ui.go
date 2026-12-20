@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"tuktuk/internal/builtin"
 	"tuktuk/internal/extensions"
 	"tuktuk/internal/home"
 )
@@ -80,9 +81,16 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) (<-chan struct{}, erro
 	if err != nil {
 		return nil, err
 	}
+	tools, err := builtin.NewManager(builtin.Host{Root: a.root, Engine: a.engine})
+	if err != nil {
+		return nil, err
+	}
+	a.builtinRoutes(mux, tools)
+	a.collabRoutes(mux)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer tools.Close()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Collaboration · TukTuk</title>
+  <link rel="stylesheet" href="/collab/screen.css">
+  <script src="/collab/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="masthead">TUKTUK / COLLABORATION</p>
+      <h1 id="room-title">Guest access</h1>
+      <p id="connection" role="status">Open an invitation to join a shared room.</p>
+    </header>
+    <section id="entry" aria-label="Join with an invitation">
+      <form id="join">
+        <label for="invitation">Invitation code</label>
+        <div class="form-row">
+          <input id="invitation" type="password" autocomplete="off" spellcheck="false" maxlength="75" required>
+          <button>Join</button>
+        </div>
+      </form>
+      <p class="aside">An invitation grants access to one room or replay. It does not log you in as the operator.</p>
+    </section>
+    <section id="session" aria-label="Shared session" hidden>
+      <p id="mode" class="mode"></p>
+      <section id="playback" aria-label="Replay controls" hidden>
+        <div class="form-row playback">
+          <button id="previous" type="button">Previous</button>
+          <button id="play" type="button">Play</button>
+          <button id="next" type="button">Next</button>
+          <p id="position" aria-live="polite"></p>
+        </div>
+      </section>
+      <ol id="frames" aria-label="Messages"></ol>
+      <p id="empty" class="aside">No messages yet.</p>
+      <form id="compose" hidden>
+        <label for="message">Post to everyone in this room</label>
+        <textarea id="message" rows="4" maxlength="2048" required></textarea>
+        <div class="form-row">
+          <button id="send">Send</button>
+          <p id="submission" role="status"></p>
+        </div>
+      </form>
+      <button class="leave" id="leave" type="button">Leave session</button>
+    </section>
+    <noscript>JavaScript is required for guest access. You can also use the collaboration HTTP endpoints from a terminal.</noscript>
+  </main>
+</body>
+</html>

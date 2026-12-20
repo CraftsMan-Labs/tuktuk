@@ -33,7 +33,7 @@ func (a *console) chatHeading(n int) (string, string) {
 	return h.title, h.scope
 }
 
-func (a *console) drawChat(set func(int, string, string), n int) {
+func (a *console) drawChat(set, setComposer func(int, string, string), setTranscript func(int, int), n int) {
 	if a.layer == "picker" || a.pending.kind == "models" {
 		a.drawModels(set, n)
 		return
@@ -67,12 +67,18 @@ func (a *console) drawChat(set func(int, string, string), n int) {
 				set(6, "/provider Add an API provider", "36")
 			}
 			if room > 5 {
-				set(7, "/plugins  Inspector cards", "36")
+				set(7, "/plugins  Cards   /tools  Built-ins", "36")
+			}
+			if room > 6 {
+				set(8, "/find     Find a folder or file by name", "36")
 			}
 		}
 	} else {
-		for i, s := range a.rows[a.scroll:min(len(a.rows), a.scroll+room)] {
-			set(i+2, s, transcriptStyles[a.chatLayout.styles[a.scroll+i]])
+		if t := &a.chatLayout; len(t.inline) != 0 && !a.plain && a.omtStyle.theme != "plain" && len(t.inlinePaint) != 2*a.height {
+			t.inlinePaint = make([]transcriptPaint, 2*a.height)
+		}
+		for i := a.scroll; i < min(len(a.rows), a.scroll+room); i++ {
+			setTranscript(i-a.scroll+2, i)
 		}
 	}
 
@@ -108,12 +114,15 @@ func (a *console) drawChat(set func(int, string, string), n int) {
 				}
 				set(statusRow-count+i, fmt.Sprintf("%s%-10s%s", prefix, cmd.name, cmd.hint), style)
 			}
-			status, hints = "", "Up/Down move   Tab fill   Enter run   Esc close"
+			if a.notice == "" {
+				status = ""
+			}
+			hints = "Up/Down move   Tab fill   Enter run   Esc close"
 		}
 	}
 	set(statusRow, status, "33")
 	set(statusRow+1, a.rule(n), "2;36")
-	a.drawComposer(set, statusRow+2, height)
+	a.drawComposer(setComposer, statusRow+2, height)
 	set(a.height-1, hints, "2")
 }
 
@@ -129,7 +138,12 @@ func (a *console) chatBusyStatus() string {
 		return "Opening run history..."
 	case "page":
 		return "Opening execution..."
+	case "find":
+		return "Searching the server filesystem..."
 	default:
+		if a.chat.partial != "" {
+			return "Receiving reply..."
+		}
 		return "Waiting for reply..."
 	}
 }
@@ -155,6 +169,15 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 	case "browser":
 		title, badge = "TUKTUK   /   Sign in", "ChatGPT"
 		status, hints = "", "u show link   PgDn scroll   Esc cancel"
+	case "find-review":
+		title, badge = "TUKTUK   /   Find path", "NOT SENT"
+		status, hints = "Type home or machine, then Enter", "PgUp/PgDn scroll   Esc cancel"
+	case "find-results":
+		title, badge = "TUKTUK   /   Find path", "RESULT"
+		status, hints = "", "PgUp/PgDn scroll   Esc back"
+		if a.busy() {
+			badge, hints = "SEARCHING", "Esc cancel search"
+		}
 	}
 	set(0, align(title, fit(badge, n-19), n), "1;36")
 	for i, s := range a.rows[a.scroll:min(len(a.rows), a.scroll+a.room())] {
@@ -173,5 +196,8 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 	}
 	set(a.height-4, status, "33")
 	set(a.height-3, a.rule(n), "2;36")
+	if a.layer == "find-review" && a.scroll == a.maxScroll() {
+		set(a.height-2, "> "+a.input+"_", "1")
+	}
 	set(a.height-1, hints, "2")
 }

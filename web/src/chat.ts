@@ -2,7 +2,9 @@ import { el, evidenceField, modelPrompt } from "./presentation.js";
 import type { ModelAccount } from "./state.js";
 import { allowedDestination, pinPreview, promptBytes, promptLimit, readSession, readSessions, sameDestination,
   sendPreview, validBinding, type ChatPreview, type Destination, type SessionItem } from "./chat-api.js";
-import { chatText, readableText } from "./chat-text.js";
+import { chatText, readableText, streamText } from "./chat-text.js";
+import type { BuiltinCheckpoint } from "./builtins.js";
+import { createFindReview, findCommand, findDraft } from "./chat-find.js";
 
 interface Options {
   catalog: {accounts?: ModelAccount[]; busy: boolean; message: string; error: string};
@@ -16,6 +18,7 @@ const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getEle
 const button = (id: string) => get<HTMLButtonElement>(id);
 const errorText = (error: unknown, fallback: string) => readableText(error instanceof Error ? error.message : fallback);
 const wording = (node: HTMLElement, value: string) => { if (node.textContent !== value) node.textContent = value; };
+const workspaceCommand = (value:string) => /^\/omt(?:\s+([\s\S]*))?$/.exec(value.trim());
 const titleFrom = (message: string) => {
   const title = readableText(message).replace(/\s+/g," ").trim();
   return title.length > 76 ? `${title.slice(0,75)}…` : title;
@@ -42,7 +45,6 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   const empty = get("chat-empty");
   const viewport = get("chat-viewport");
   const transcript = get("chat-messages");
-  const progress = get("chat-progress");
   const lastExecution = get("chat-execution");
   const inspector = get("chat-inspector");
   const history = button("chat-history-toggle");
@@ -55,6 +57,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   const form = get<HTMLFormElement>("chat-composer");
   const reviewButton = button("chat-review-open");
   const modelButton = button("chat-model-open");
+  const modelLabel = get("chat-model-label");
   const clear = button("chat-clear");
   const guide = get("chat-guide");
   const error = get("chat-error");
@@ -70,6 +73,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   const reviewEvidence = get("chat-review-evidence");
   const reviewError = get("chat-review-error");
   const authorize = button("chat-authorize");
+  const find = createFindReview();
 
   let active = false;
   let listStarted = false;
@@ -78,6 +82,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   let nextOffset = 0;
   let messages: string[] = [];
   let target: Destination | undefined;
+  let draftSource: Destination | undefined;
   let checkpoint: string | undefined;
   let branch = false;
   let pending: Pending | undefined;
@@ -93,7 +98,11 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     history.setAttribute("aria-expanded",String(open));
   };
   const scrollEnd = () => { viewport.scrollTop = viewport.scrollHeight; };
-  const nearEnd = () => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
+  const selectingTranscript = () => {
+    const selection = document.getSelection();
+    return selection && !selection.isCollapsed &&
+      (viewport.contains(selection.anchorNode) || viewport.contains(selection.focusNode));
+  };
   const currentAccount = () => {
     const selection = target;
     return selection && catalog.accounts?.find(account => allowedDestination(account,selection));
@@ -109,9 +118,13 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   function updateComposer() {
     const account = currentAccount();
     const label = target && account?.labels && Object.hasOwn(account.labels,target.model) ? account.labels[target.model] : target?.model;
-    wording(modelButton, label ? readableText(label) : "Choose model");
+    wording(modelLabel, label ? readableText(label) : "Choose model");
     modelButton.title = target ? readableText(`${target.account} / ${target.model}`) : "Choose a model";
-    reviewButton.disabled = Boolean(busy || mustInspect || !account || !draft.value.trim());
+    const workspace = workspaceCommand(draft.value) !== null;
+    const localSearch = findDraft(draft.value);
+    reviewButton.disabled = Boolean(busy || (!workspace && (mustInspect || (!localSearch && (!account || !draft.value.trim())))));
+    wording(reviewButton,workspace ? "Open workspace" : localSearch ? "Review local search" : "Review request");
+    reviewButton.setAttribute("aria-controls",workspace ? "workspace-dialog" : localSearch ? "chat-find" : "chat-review");
     draft.readOnly = Boolean(busy || mustInspect);
     modelButton.disabled = Boolean(busy);
     fresh.disabled = Boolean(busy);
@@ -121,10 +134,12 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       : busy === "sending" ? "Waiting for the recorded reply. Provisional text cannot be reused."
       : busy === "opening" ? "Opening the completed conversation…"
       : mustInspect ? "Check the execution before deciding whether to send another request."
-      : !target ? "Choose a model to review your message."
+      : workspace ? "Enter opens Agent workspace without sending a message."
+      : localSearch ? "Enter reviews a local search. No model is contacted."
+      : !target ? "Choose a model to review a message, or use /find to search without one."
       : !account ? messages.length ? "Refresh the catalog. This conversation can only use its original account and model access."
       : "Refresh the catalog or choose a currently available model."
-      : "Ctrl/⌘ + Enter to review · Enter adds a line";
+      : "Ctrl/⌘ + Enter to review · Enter adds a line · /find reviews a local search";
     wording(guide,hint);
   }
 
@@ -149,22 +164,28 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     if (id && state) inspector.append(el("p",`${state} · #${id.slice(0,8)}`,"chat-inspector-state"),inspectButton(id));
   }
 
-  function renderHeading() {
-    wording(heading,messages.length ? titleFrom(messages[0]) || "Conversation" : "Talk to a model.");
+  function renderHeading(inFlight?: string) {
+    const first = messages[0] ?? inFlight;
+    wording(heading,first === undefined ? "Talk to a model." : titleFrom(first) || "Conversation");
     wording(description,branch ? "Branch from a completed turn. The original conversation is unchanged."
-      : messages.length ? "Completed messages only · same model access required" : "Choose where each request goes. Review exactly what it contains.");
-    empty.hidden = Boolean(messages.length || busy === "sending");
-    viewport.setAttribute("aria-label",messages.length ? "Conversation transcript" : "Conversation");
+      : first === undefined ? "Choose where each request goes. Review exactly what it contains." : "Follow-up requests use the original model access.");
+    empty.hidden = first !== undefined;
+    viewport.setAttribute("aria-label",first === undefined ? "Conversation" : "Conversation transcript");
   }
 
   function changeConversation() {
-    return !busy && !review.open && (!draft.value || window.confirm("Discard the unsent draft and switch conversations?"));
+    return !busy && !review.open && !find.active && (!draft.value || window.confirm("Discard the unsent draft and switch conversations?"));
   }
 
   function messagePair(index: number) {
-    const turn = index / 2 + 1;
     const pair = el("li","","chat-turn");
     pair.append(message(messages[index],false),message(messages[index+1],true));
+    pair.append(turnActions(index));
+    return pair;
+  }
+
+  function turnActions(index: number) {
+    const turn = index / 2 + 1;
     const actions = el("div","","chat-turn-actions");
     const fork = el("button","Branch from here","chat-branch");
     fork.type = "button";
@@ -188,15 +209,27 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       actions.append(details);
     }
     actions.append(fork);
-    pair.append(actions);
-    return pair;
+    return actions;
   }
 
   function message(text: string, assistant: boolean) {
     const article = el("article","",assistant ? "chat-message chat-answer" : "chat-message chat-question");
     const name = el("h3",assistant ? "Assistant" : "You");
     article.append(name,chatText(text,assistant));
+    if (assistant) appendSearchProposal(article,text);
     return article;
+  }
+
+  function appendSearchProposal(article: HTMLElement, text: string) {
+    const proposal = findCommand(text);
+    if (proposal && proposal !== "invalid") {
+      const control = el("button","Review local search","chat-find-proposal");
+      control.type = "button";
+      control.setAttribute("aria-haspopup","dialog");
+      control.setAttribute("aria-controls","chat-find");
+      control.onclick = () => { if (!busy) find.show(proposal,control); };
+      article.append(control);
+    }
   }
 
   function rebuild() {
@@ -213,6 +246,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   function resetDraft() {
     mustInspect = false;
     pending = undefined;
+    draftSource = undefined;
     draft.value = "";
     error.textContent = "";
   }
@@ -326,6 +360,10 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
 
   function choose(model: Destination) {
     if (!catalog.accounts?.some(account => allowedDestination(account,model))) return;
+    if (draftSource && !sameDestination(draftSource,model)) {
+      modelError.textContent = "This draft can only use its original model account. Clear it or start a new chat to switch.";
+      return;
+    }
     const switching = messages.length && (!target || !sameDestination(target,model));
     if (switching) {
       if (mustInspect || !window.confirm("Start a new chat with this model? Your draft stays, but previous messages will not be sent.")) return;
@@ -411,6 +449,10 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
 
   async function prepareReview() {
     if (reviewButton.disabled || review.open || !target) return;
+    if (draftSource && !sameDestination(draftSource,target)) {
+      error.textContent = "This draft can only use its original model account.";
+      return;
+    }
     const account = currentAccount();
     if (!account) return;
     const destination = target;
@@ -455,60 +497,95 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     error.textContent = "";
     const {preview,destination,draft:text} = submission;
     execution = {id:preview.runId,state:"Request authorized"};
-    renderHeading();
+    renderHeading(text);
     renderExecution();
     updateComposer();
-    const label = el("h3","Awaiting recorded reply");
+    const pair = el("li","","chat-turn");
+    pair.id = "chat-progress";
+    const label = el("h3","Assistant");
     label.tabIndex = -1;
-    const draftAnswer = el("div","","chat-text chat-delta");
-    const provisional = document.createTextNode("");
-    draftAnswer.append(provisional);
-    const reply = el("article","","chat-message chat-answer chat-provisional");
-    reply.append(label,el("p","Live text is provisional until TukTuk records a reply.","chat-provisional-note"),draftAnswer);
-    progress.replaceChildren(message(text,false),reply);
-    label.focus({preventScroll:true});
-    scrollEnd();
+    const badge = el("span","Awaiting recorded reply","chat-live-badge");
+    badge.setAttribute("role","status");
+    label.append(badge);
+    const draftAnswer = el("div","","chat-text");
+    const writeDelta = streamText(draftAnswer);
+    const reply = el("article","","chat-message chat-answer");
+    reply.append(label,draftAnswer);
+    pair.append(message(text,false),reply);
+    transcript.append(pair);
+    if (active) {
+      label.focus({preventScroll:true});
+      scrollEnd();
+    }
+    const shouldFollow = () => {
+      if (!active || draftAnswer.contains(document.activeElement)) return false;
+      const gap = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      return gap <= 2 && !selectingTranscript();
+    };
     let frame = 0;
+    let received = "";
     let buffered = "";
     const push = (delta: string) => {
       buffered += delta;
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        const follow = active && nearEnd();
-        provisional.appendData(readableText(buffered));
+        const follow = shouldFollow();
+        if (!received) wording(badge,"Provisional");
+        writeDelta(buffered);
+        received += buffered;
         buffered = "";
         if (follow) scrollEnd();
       });
     };
+    let answer: string | undefined;
+    let failureMessage = "";
     try {
-      const answer = await sendPreview(preview,destination.binding,push);
+      answer = await sendPreview(preview,destination.binding,push);
+    } catch (failure) {
+      failureMessage = errorText(failure,"The model request could not be confirmed.");
+    }
+
+    cancelAnimationFrame(frame);
+    const follow = shouldFollow();
+    const focused = document.activeElement;
+    const focusWasInTurn = pair.contains(focused);
+    if (answer !== undefined) {
+      if ((received || buffered) && answer.startsWith(received) && answer.startsWith(buffered,received.length)) {
+        // Keep already-rendered blocks, selection and nested scroll positions.
+        if (answer.length > received.length) writeDelta(answer.slice(received.length));
+        writeDelta("");
+      } else {
+        draftAnswer.replaceWith(chatText(answer,true));
+      }
+      badge.remove();
+      label.removeAttribute("tabindex");
+      pair.removeAttribute("id");
+      appendSearchProposal(reply,answer);
       const index = messages.length;
       messages.push(text,answer);
       checkpoint = preview.runId;
       turnRuns.set(messages.length / 2,preview.runId);
       execution = {id:preview.runId,state:"Recorded reply"};
       resetDraft();
-      transcript.append(messagePair(index));
+      pair.append(turnActions(index));
       markCurrentSession();
       void loadHistory();
-    } catch (failure) {
+    } else {
+      pair.remove();
       mustInspect = true;
       execution = {id:preview.runId,state:"Reply not confirmed"};
-      error.textContent = `${errorText(failure,"The model request could not be confirmed.")} No provisional reply was kept. Check the execution before sending again; it may already have incurred usage.`;
-    } finally {
-      cancelAnimationFrame(frame);
-      const follow = active && nearEnd();
-      const hadFocus = document.activeElement === label;
-      progress.replaceChildren();
-      busy = undefined;
-      renderHeading();
-      renderExecution();
-      updateComposer();
-      if (follow) scrollEnd();
-      if (active && hadFocus) (mustInspect ? lastExecution.querySelector<HTMLElement>("button") : draft)?.focus({preventScroll:true});
-      void refreshRuns();
+      error.textContent = `${failureMessage} No provisional reply was kept. Check the execution before sending again; it may already have incurred usage.`;
     }
+    busy = undefined;
+    renderHeading();
+    renderExecution();
+    updateComposer();
+    if (follow) scrollEnd();
+    if (active && (focused === label || (focusWasInTurn && !focused?.isConnected)) && !selectingTranscript()) {
+      (mustInspect ? lastExecution.querySelector<HTMLElement>("button") : draft)?.focus({preventScroll:true});
+    }
+    void refreshRuns();
   }
 
   fresh.onclick = () => {
@@ -536,12 +613,42 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   draft.onfocus = () => openHistory(false);
   draft.oninput = () => { error.textContent = ""; updateComposer(); };
   draft.onkeydown = event => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    if (event.key === "Enter" && !event.isComposing &&
+      (event.ctrlKey || event.metaKey || !event.shiftKey && (workspaceCommand(draft.value) || findDraft(draft.value)))) {
       event.preventDefault();
       form.requestSubmit();
     }
   };
-  form.onsubmit = event => { event.preventDefault(); void prepareReview(); };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (busy || document.querySelector("dialog[open]")) return;
+    const localSearch = findDraft(draft.value);
+    if (localSearch) {
+      if (mustInspect) return;
+      if (localSearch === "invalid") {
+        error.textContent = 'Use /find [folder|file|any] NAME with one base name, not a path. Put names with spaces in double quotes.';
+        return;
+      }
+      error.textContent = "";
+      find.show(localSearch,document.activeElement === draft ? draft : reviewButton,() => {
+        resetDraft();
+        updateComposer();
+        return draft;
+      });
+      return;
+    }
+    const command = workspaceCommand(draft.value);
+    if (!command) { void prepareReview(); return; }
+    const query = command[1] ?? "";
+    if (promptBytes(query)>256) {
+      error.textContent = "Workspace search must be 256 bytes or fewer.";
+      return;
+    }
+    draft.value = "";
+    error.textContent = "";
+    updateComposer();
+    document.dispatchEvent(new CustomEvent("tuktuk:omt",{detail:query}));
+  };
   clear.onclick = () => { resetDraft(); updateComposer(); draft.focus(); };
   unlock.onclick = () => { mustInspect = false; updateComposer(); draft.focus(); };
   modelButton.onclick = () => {
@@ -594,8 +701,44 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   renderExecution();
 
   return {
+    appendContext(text:string) {
+      if (busy || mustInspect || review.open || find.active) return false;
+      const next = draft.value + (draft.value ? "\n\n" : "") + "Context:\n" + text;
+      if (promptBytes(next)>promptLimit) return false;
+      draft.value = next;
+      error.textContent = "";
+      updateComposer();
+      queueMicrotask(() => draft.focus());
+      return true;
+    },
+    applyCheckpoint(source:BuiltinCheckpoint, context:string) {
+      if (busy || mustInspect || review.open || find.active || draft.value ||
+          !/^[a-zA-Z0-9_-]{1,64}$/.test(source.id) || !validBinding(source.binding) ||
+          !source.account || !source.model) return false;
+      const restored = source.messages ?? [];
+      const next = context ? "Context:\n"+context : "";
+      if (next ? restored.length || promptBytes(JSON.stringify([next])) > promptLimit
+        : !restored.length || restored.length % 2 || !restored.every(text => typeof text === "string")) return false;
+      resetDraft();
+      target = {account:source.account,model:source.model,binding:source.binding};
+      messages = restored.slice();
+      branch = Boolean(source.fork);
+      checkpoint = next || branch ? undefined : source.id;
+      execution = {id:source.id,state:next ? "Source checkpoint" : branch ? "Branch point" : "Recorded reply"};
+      turnRuns.clear();
+      if (checkpoint) turnRuns.set(messages.length / 2,checkpoint);
+      if (next) {
+        draftSource = target;
+        draft.value = next;
+      }
+      openHistory(false);
+      rebuild();
+      queueMicrotask(() => draft.focus());
+      return true;
+    },
     setActive(value: boolean) {
       active = value;
+      if (!active && find.active) find.close(false);
       panel.hidden = navigation.hidden = inspector.hidden = !value;
       if (active && !listStarted) void loadHistory();
     },

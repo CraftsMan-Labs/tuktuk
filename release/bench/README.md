@@ -1,4 +1,23 @@
-# Benchmark a TukTuk executable
+# TukTuk benchmarks
+
+## Rendering
+
+From the TukTuk module root:
+
+```sh
+make perf                      # Both; same as ./release/bench/render.sh all
+./release/bench/render.sh tui  # Terminal only
+./release/bench/render.sh web  # Browser only
+```
+
+The terminal benchmark needs only Go 1.27. The browser benchmark first runs `make web` offline: it needs Linux x86-64, Make, Go 1.27, and the project's pinned TypeScript compiler already installed in `node_modules`. It also needs Node.js 22.19+ and a sandboxed, headless Chrome or Chromium. The default executable is `chromium` on `PATH`; set `CHROME_BIN=/path/to/chrome` to use another. Neither benchmark needs a running TukTuk server, model, or credentials.
+
+- **Terminal:** 90-turn history; typing, scrolling, idle redraw, history reflow, and streamed Markdown. Go reports `ns/op`, `B/op`, and `allocs/op`. A streaming operation renders one entire synthetic response in chunks. Output goes to a discard writer; this does not measure terminal paint.
+- **Browser:** p50 and p95 in `ms/response` for settled and streamed Markdown rendering, including forced layout. Streaming includes all chunk appends and final settlement. Workload size and final DOM element count provide context; the element count is not a heap measurement. Timings exclude browser startup, paint, and network latency.
+
+Use the same machine and tool versions when comparing runs. These short synthetic measurements are for comparison, not timing gates.
+
+## Benchmark a TukTuk executable
 
 Run this command from the TukTuk module root on Linux x86-64 with Go 1.27 and `/proc` available. Supply an existing, trusted TukTuk executable that supports the v1 API. The command does not build it.
 
@@ -11,7 +30,7 @@ The benchmark launches `tuktuk serve` twice in a new mode-`0700` directory under
 
 The command writes one JSON report on success. On failure it reports the error on stderr and exits nonzero. It stops each server and removes the temporary home, including on handled interrupts. The benchmark has a 30-second deadline, with limits of five seconds for readiness and two seconds for each HTTP request. Shutdown sends `SIGTERM`, allows two seconds for a graceful exit, then kills an unresponsive child and waits up to two seconds to reap it.
 
-## What the report measures
+### What the report measures
 
 | JSON field | Measurement |
 | --- | --- |

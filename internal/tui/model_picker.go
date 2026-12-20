@@ -304,6 +304,10 @@ func (a *console) selectModel() {
 	if d.binding == "" {
 		return
 	}
+	if c.draftSource.binding != "" && c.draft != "" && d.modelKey() != c.draftSource {
+		a.notice = "This draft can only use its original model account. Clear the draft to switch."
+		return
+	}
 	if d.modelKey() != c.target.modelKey() {
 		c.resetSession()
 	}

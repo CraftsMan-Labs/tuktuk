@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"tuktuk/internal/builtin"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/extensions"
 	"tuktuk/internal/model"
@@ -40,6 +41,9 @@ type update struct {
 	session  engine.Session
 	cards    []extensions.CardInfo
 	preview  extensions.Preview
+	tools    []builtin.Info
+	toolPage builtin.Page
+	findText string
 }
 
 type query struct {
@@ -51,6 +55,8 @@ type query struct {
 	search, taskID string
 	decisions      bool
 	plugin         *pluginRequest
+	tool           builtin.Request
+	find           findRequest
 }
 
 func (s api) open(ctx context.Context, path string, body []byte, stream bool) (*http.Response, error) {
@@ -109,8 +115,12 @@ func (s api) request(ctx context.Context, path string, body []byte, dest any) er
 
 func (s api) fetch(ctx context.Context, q query) (u update) {
 	switch q.kind {
+	case "find":
+		u.findText, u.err = s.findPaths(ctx, q.find)
 	case "provider":
 		u.err = s.saveProvider(ctx, q.command.body)
+	case "catalog", "permission", "tool", "distribution":
+		u.err = s.fetchBuiltin(ctx, q, &u)
 	case "plugins":
 		u.err = s.pluginAction(ctx, q.plugin, &u)
 	case "sessions", "activity", "resume":
@@ -211,6 +221,10 @@ func (a *console) receive(u update) {
 		return
 	}
 	a.stopRequest()
+	if q.kind == "catalog" || q.kind == "permission" || q.kind == "tool" || q.kind == "distribution" {
+		a.builtinResult(q, u)
+		return
+	}
 	if q.kind == "plugins" {
 		a.pluginResult(q.plugin, u)
 		return

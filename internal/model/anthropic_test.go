@@ -92,7 +92,7 @@ func TestAnthropicIncompleteOrOverBudget(t *testing.T) {
 		strings.Replace(anthropicEvents, `"message_stop"`, `"error","error":{"message":"private"}`, 1),
 		strings.Replace(anthropicEvents, `"index":1`, `"index":2`, 1),
 	} {
-		out, err := readAnthropicStream(t.Context(), strings.NewReader(body), 10, nil)
+		out, err := readAnthropicStream(t.Context(), strings.NewReader(body), false, 10, nil, nil)
 		if out != "" || !errors.Is(err, ErrUncertain) || strings.Contains(err.Error(), "private") {
 			t.Fatal("unsafe stream outcome", out, err)
 		}
@@ -102,7 +102,7 @@ func TestAnthropicIncompleteOrOverBudget(t *testing.T) {
 		if strings.Contains(body, "tool_use") {
 			cap = 10
 		}
-		if out, err := readAnthropicMessage(strings.NewReader(body), cap); out != "" || !errors.Is(err, ErrUncertain) {
+		if out, err := readAnthropicMessage(strings.NewReader(body), false, cap, nil); out != "" || !errors.Is(err, ErrUncertain) {
 			t.Fatal("unsafe message outcome", out, err)
 		}
 	}

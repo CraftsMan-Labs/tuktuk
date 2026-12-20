@@ -47,6 +47,10 @@ func TestDeploymentRestart(t *testing.T) {
 			probe("POST", "/api/plugins/privatewidget/enable", 403)
 			probe("GET", "/api/plugins/privatewidget/export", 403)
 			probe("GET", "/api/plugins/cards", 403)
+			probe("GET", "/api/plugins/builtins", 403)
+			probe("POST", "/api/plugins/builtins/distribution", 403)
+			probe("POST", "/api/plugins/builtins/mcp/permission", 403)
+			probe("POST", "/api/plugins/builtins/mcp/run", 403)
 			probe("POST", "/api/plugins/preview", 403)
 			for _, action := range []string{"disable", "remove", "update"} {
 				probe("POST", "/api/plugins/privatewidget/"+action, 403)

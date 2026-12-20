@@ -23,13 +23,15 @@ func (a *console) drawTools(set func(int, string, string), n int) {
 		case keyStep:
 			hints = "Enter save and refresh   Esc cancel"
 		}
+	} else if p.tools.active {
+		title, status, prompt, hints = a.builtinHints()
 	} else {
 		title = "Plugins   /   " + p.mode
 		hints = "PgUp/PgDn scroll   Esc back"
 		switch p.mode {
 		case "list":
 			status = "Arrows select   Enter preview"
-			hints = "i import   l live   r refresh   Esc back"
+			hints = "b tools   i import   l live   r refresh   Esc"
 		case "preview":
 			if p.current.State == "enabled" {
 				status = "x export"
@@ -78,6 +80,8 @@ func (a *console) drawTools(set func(int, string, string), n int) {
 		status, hints = "Saving provider...", ""
 		if a.pending.plugin != nil {
 			status = "Working: " + a.pending.plugin.verb + "..."
+		} else if p.tools.active {
+			status, hints = "Loading plugin...", "Esc detach"
 		}
 	case a.notice != "":
 		status = a.notice

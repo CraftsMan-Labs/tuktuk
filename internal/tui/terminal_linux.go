@@ -106,11 +106,17 @@ func Run(url, secret string, send Sender) (err error) {
 	if err = ioctl(os.Stdin, syscall.TCSETS, unsafe.Pointer(&raw)); err != nil {
 		return err
 	}
+	// Mouse reporting also takes button presses away from native text selection.
+	enter, leave := "\x1b[?1049h\x1b[?25l\x1b[?2004h", "\x1b[?2004l\x1b[?25h\x1b[?1049l"
+	if os.Getenv("TUKTUK_MOUSE") == "1" {
+		enter += "\x1b[?1006h\x1b[?1000h"
+		leave = "\x1b[?1000l\x1b[?1006l" + leave
+	}
 	defer func() {
-		_, reset := io.WriteString(os.Stdout, "\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+		_, reset := io.WriteString(os.Stdout, "\x1b[0m"+leave)
 		err = errors.Join(err, reset, ioctl(os.Stdin, syscall.TCSETS, unsafe.Pointer(&saved)))
 	}()
-	if _, err = io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1006h\x1b[?1000h"); err != nil {
+	if _, err = io.WriteString(os.Stdout, enter); err != nil {
 		return err
 	}
 	keys := make(chan key, 16)
@@ -177,6 +183,7 @@ var sequences = map[string]string{
 	"[5~": "pgup", "[6~": "pgdn", "[Z": "backtab", "[3~": "delete",
 	"[H": "home", "[1~": "home", "OH": "home",
 	"[F": "end", "[4~": "end", "OF": "end",
+	"OQ": "f2", "[12~": "f2", "OS": "f4", "[14~": "f4",
 	"[1;3A": "history-up", "[1;3B": "history-down",
 	"[1;5C": "word-right", "[1;5D": "word-left",
 	"[1;5H": "scroll-top", "[1;5F": "scroll-bottom",

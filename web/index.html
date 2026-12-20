@@ -80,9 +80,9 @@
             <div id="chat-empty">
               <strong>Start with a question, a note, or a draft.</strong>
               <p>Completed turns can be reopened in the terminal or browser. Every reply takes a separate authorization.</p>
+              <p>To find a file or folder on this server without a model, try <code>/find folder gummy</code>.</p>
             </div>
-            <ol id="chat-messages" aria-label="Completed turns" role="list"></ol>
-            <div id="chat-progress"></div>
+            <ol id="chat-messages" aria-label="Conversation turns" role="list"></ol>
           </div>
         </div>
         <div class="chat-composer-shell">
@@ -93,8 +93,8 @@
             <label for="chat-draft">Message</label>
             <textarea id="chat-draft" rows="3" placeholder="Write a message…" aria-describedby="chat-guide"></textarea>
             <div class="chat-composer-actions">
-              <button id="chat-model-open" type="button" aria-haspopup="dialog" aria-controls="chat-model-picker">Choose model</button>
-              <button id="chat-clear" type="button" hidden>Clear draft</button>
+              <button id="chat-model-open" type="button" aria-haspopup="dialog" aria-controls="chat-model-picker"><span id="chat-model-label">Choose model</span></button>
+              <button id="chat-clear" type="button" aria-label="Clear draft" hidden>Clear</button>
               <button id="chat-review-open" type="submit" class="primary" aria-haspopup="dialog" aria-controls="chat-review">Review request</button>
             </div>
           </form>
@@ -230,7 +230,7 @@
     <div class="model-dialog-heading">
       <small>Conversation / Authorization</small>
       <h2 id="chat-review-title">Authorize one request?</h2>
-      <p id="chat-review-description">Review the destination and exact prompt, including any previous turns. Policy may block or redact the prompt. No tools or workflow inputs are shared.</p>
+      <p id="chat-review-description">Review the destination and exact prompt, including any previous turns. Policy may block or redact the prompt. For relevant requests, the model may be shown how to propose a local search, but it cannot run one or see its results. Workflow inputs are not added automatically.</p>
     </div>
     <div id="chat-review-evidence"></div>
     <p id="chat-review-error" role="alert"></p>
@@ -238,6 +238,41 @@
       <button id="chat-review-back" type="button" autofocus>Back to draft</button>
       <button id="chat-authorize" type="button" class="primary">Authorize one request</button>
     </footer>
+  </dialog>
+  <dialog id="chat-find" class="model-dialog" aria-labelledby="chat-find-title" aria-describedby="chat-find-description">
+    <div class="model-dialog-heading">
+      <small>Conversation / On this server</small>
+      <h2 id="chat-find-title">Review local search</h2>
+      <p id="chat-find-description">This read-only search runs on the server, not on a model. Results stay in this dialog and are not saved in conversation history.</p>
+    </div>
+    <dl class="model-evidence chat-find-evidence">
+      <div><dt>Kind</dt><dd id="chat-find-kind"></dd></div>
+      <div><dt>Exact name</dt><dd><code id="chat-find-name"></code></dd></div>
+    </dl>
+    <form id="chat-find-form" method="dialog" autocomplete="off">
+      <div id="chat-find-fields">
+        <fieldset class="chat-find-scope" aria-describedby="chat-find-policy">
+          <legend>Where to search?</legend>
+          <label><input id="chat-find-home" type="radio" name="scope" value="home" required> Home</label>
+          <label><input id="chat-find-machine" type="radio" name="scope" value="machine"> Machine</label>
+        </fieldset>
+        <p id="chat-find-policy">The search respects server permissions and does not follow symbolic links. Machine search excludes <code>/proc</code>, <code>/sys</code>, <code>/dev</code>, and <code>/run</code>.</p>
+        <label for="chat-find-code">Server login code
+          <input id="chat-find-code" type="password" autocomplete="off" required aria-describedby="chat-find-code-description">
+        </label>
+        <p id="chat-find-code-description">Use the same code as in Plugins. It authorizes this search only and is never sent to a model.</p>
+      </div>
+      <p id="chat-find-status" role="status"></p>
+      <p id="chat-find-error" role="alert"></p>
+      <section id="chat-find-result" aria-labelledby="chat-find-result-title" hidden>
+        <h3 id="chat-find-result-title" tabindex="-1">Local search results</h3>
+        <pre id="chat-find-text" tabindex="0" aria-labelledby="chat-find-result-title"></pre>
+      </section>
+      <footer>
+        <button id="chat-find-cancel" type="button" autofocus>Cancel</button>
+        <button id="chat-find-approve" type="submit" class="primary">Approve search</button>
+      </footer>
+    </form>
   </dialog>
 </body>
 </html>

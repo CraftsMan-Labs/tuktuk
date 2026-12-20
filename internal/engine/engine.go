@@ -54,6 +54,7 @@ type engineState struct {
 	now          func() time.Time
 	wake         chan struct{}
 	quota        *store.Quota
+	agents       *agentMonitor
 }
 
 type creation struct {
@@ -123,6 +124,7 @@ type run struct {
 	activeWork        map[*task]context.CancelFunc
 	modelAttempts     int
 	startCommandID    string
+	agents            *agentMonitor
 }
 
 func Open(root *os.Root) (*Engine, error) {
@@ -150,6 +152,7 @@ func openContext(ctx context.Context, root *os.Root, now func() time.Time) (open
 		return nil, err
 	}
 	e := replayEngine(root)
+	e.agents = new(agentMonitor)
 	e.quota, err = store.OpenQuota(root)
 	if err != nil {
 		return nil, err
@@ -238,6 +241,7 @@ func (e *Engine) replayEvent(id string, history *store.Journal, event store.Even
 			return errors.New("duplicate start command")
 		}
 		r.history = history
+		r.agents = e.agents
 		e.runs[id], e.starts[key] = r, r
 		return nil
 	}
@@ -379,6 +383,7 @@ func (e *Engine) createRun(key command, planID, hash string, input, metadata, ra
 		e.failedStarts[key] = err
 		return nil, false, err
 	}
+	r.agents = e.agents
 	e.runs[r.ID], e.starts[key] = r, r
 	if !r.deadline().IsZero() {
 		e.reschedule()

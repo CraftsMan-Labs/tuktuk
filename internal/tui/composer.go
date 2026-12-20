@@ -2,7 +2,6 @@ package tui
 
 import (
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -51,7 +50,7 @@ func (c *conversation) recallDraft(step int) {
 
 func (a *console) composerKey(k key) bool {
 	c := &a.chat
-	lo, hi, insert := c.cursor, c.cursor, k.text
+	at, insert := c.cursor, k.text
 	if k.name != "up" && k.name != "down" {
 		c.goal = 0
 	}
@@ -62,63 +61,49 @@ func (a *console) composerKey(k key) bool {
 			step = 1
 		}
 		lines := a.draftLines(a.width - 7)
-		i := caretLine(lines, c.cursor)
+		i := caretLine(lines, at)
 		if len(lines) == 1 {
 			c.recallDraft(-step)
 		} else if next := i + step; next >= 0 && next < len(lines) {
 			if c.goal == 0 {
-				c.goal = draftColumns(c.draft[lines[i].start:c.cursor]) + 1
+				c.goal = lines[i].column(c.draft, at) + 1
 			}
-			end := lines[next].end
+			line := lines[next]
+			end := line.end
 			if next+1 < len(lines) && lines[next+1].start == end {
 				// At a soft wrap the shared boundary belongs to the next row.
-				_, size := utf8.DecodeLastRuneInString(c.draft[lines[next].start:end])
-				end -= size
+				end = line.last
 			}
-			c.cursor = lines[next].start + draftOffset(c.draft[lines[next].start:end], c.goal-1)
+			c.cursor = line.start + draftOffset(c.draft[line.start:end], c.goal-1)
 		}
 	case "history-up":
 		c.recallDraft(1)
 	case "history-down":
 		c.recallDraft(-1)
 	case "left":
-		_, size := utf8.DecodeLastRuneInString(c.draft[:lo])
-		c.cursor -= size
+		c.cursor = a.draftLeft(at)
 	case "right":
-		_, size := utf8.DecodeRuneInString(c.draft[hi:])
+		size, _ := nextChatCell(c.draft[at:])
 		c.cursor += size
 	case "word-left":
-		c.cursor = wordLeft(c.draft[:lo])
+		c.cursor = wordLeft(c.draft[:at])
 	case "word-right":
-		text := c.draft[hi:]
-		word := false
-		for i, r := range text {
-			if unicode.IsSpace(r) {
-				if word {
-					text = text[:i]
-					break
-				}
-			} else {
-				word = true
-			}
-		}
-		c.cursor += len(text)
+		c.cursor += wordRight(c.draft[at:])
 	case "home", "\x01":
-		c.cursor = strings.LastIndexByte(c.draft[:lo], '\n') + 1
+		c.cursor = strings.LastIndexByte(c.draft[:at], '\n') + 1
 	case "end", "\x05":
-		if i := strings.IndexByte(c.draft[hi:], '\n'); i >= 0 {
+		if i := strings.IndexByte(c.draft[at:], '\n'); i >= 0 {
 			c.cursor += i
 		} else {
 			c.cursor = len(c.draft)
 		}
 	case "backspace":
-		_, size := utf8.DecodeLastRuneInString(c.draft[:lo])
-		c.replaceDraft(lo-size, hi, "")
+		c.replaceDraft(a.draftLeft(at), at, "")
 	case "delete":
-		_, size := utf8.DecodeRuneInString(c.draft[hi:])
-		c.replaceDraft(lo, hi+size, "")
+		size, _ := nextChatCell(c.draft[at:])
+		c.replaceDraft(at, at+size, "")
 	case "\x17": // Ctrl-W
-		c.replaceDraft(wordLeft(c.draft[:lo]), hi, "")
+		c.replaceDraft(wordLeft(c.draft[:at]), at, "")
 	case "\x15": // Ctrl-U
 		c.replaceDraft(0, len(c.draft), "")
 	case "oversize":
@@ -140,23 +125,75 @@ func (a *console) composerKey(k key) bool {
 		if k.name == "paste" && strings.ContainsRune(insert, '\r') {
 			insert = strings.ReplaceAll(strings.ReplaceAll(insert, "\r\n", "\n"), "\r", "\n")
 		}
-		c.replaceDraft(lo, hi, insert)
+		c.replaceDraft(at, at, insert)
 	}
 	a.notice = ""
 	return true
 }
 
 func (c *conversation) replaceDraft(start, end int, insert string) {
-	if start != end || insert != "" {
-		c.draft = c.draft[:start] + insert + c.draft[end:]
-		c.cursor = start + len(insert)
+	if start == end && insert == "" {
+		return
+	}
+	s := c.draft[:start] + insert + c.draft[end:]
+	c.draft, c.cursor = s, start+len(insert)
+	if s == "" {
+		c.draftSource = modelKey{}
+		return
+	}
+	// Editing can join the two sides into one cluster, for example when
+	// deleting a newline before a combining mark. Advance to its boundary.
+	if at := c.cursor; at > 0 && at < len(s) && s[at-1] != '\n' && s[at] != '\n' &&
+		(s[at-1] >= utf8.RuneSelf || s[at] >= utf8.RuneSelf) {
+		c.cursor = strings.LastIndexByte(s[:at], '\n') + 1
+		for c.cursor < at {
+			size, _ := nextChatCell(s[c.cursor:])
+			c.cursor += size
+		}
+	}
+}
+
+func (a *console) draftLeft(at int) int {
+	if at == 0 {
+		return 0
+	}
+	s := a.chat.draft
+	if s[at-1] == '\n' || s[at-1] < utf8.RuneSelf && (at == 1 || s[at-2] < utf8.RuneSelf) {
+		return at - 1
+	}
+	lines := a.draftLines(a.width - 7)
+	line := lines[caretLine(lines, at-1)]
+	if at == line.end {
+		return line.last
+	}
+	for i := line.start; ; {
+		size, _ := nextChatCell(s[i:])
+		if i+size >= at {
+			return i
+		}
+		i += size
 	}
 }
 
 func wordLeft(s string) int {
-	word := false
-	for len(s) > 0 {
-		r, size := utf8.DecodeLastRuneInString(s)
+	start, word := 0, false
+	for i := 0; i < len(s); {
+		r, _ := utf8.DecodeRuneInString(s[i:])
+		space := unicode.IsSpace(r)
+		if !space && !word {
+			start = i
+		}
+		word = !space
+		size, _ := nextChatCell(s[i:])
+		i += size
+	}
+	return start
+}
+
+func wordRight(s string) int {
+	i, word := 0, false
+	for i < len(s) {
+		r, _ := utf8.DecodeRuneInString(s[i:])
 		if unicode.IsSpace(r) {
 			if word {
 				break
@@ -164,14 +201,23 @@ func wordLeft(s string) int {
 		} else {
 			word = true
 		}
-		s = s[:len(s)-size]
+		size, _ := nextChatCell(s[i:])
+		i += size
 	}
-	return len(s)
+	return i
 }
 
 type draftLine struct {
 	start, end int // Byte offsets in the unescaped draft.
-	text       string
+	last       int // Start of the final cluster, or start for an empty row.
+	columns    int
+}
+
+func (l draftLine) column(s string, at int) int {
+	if at == l.end {
+		return l.columns
+	}
+	return draftColumns(s[l.start:at])
 }
 
 type draftLayout struct {
@@ -181,78 +227,63 @@ type draftLayout struct {
 }
 
 func (a *console) draftLines(width int) []draftLine {
-	// Each escaped rune must fit even while the small-screen fallback is active.
+	// One visible escape can occupy up to ten columns.
 	width = max(10, width)
 	draft, layout := a.chat.draft, &a.editorLayout
-	if layout.width == width && layout.text == draft {
-		return layout.lines
+	keep, start := 0, 0
+	if layout.width == width {
+		if layout.text == draft {
+			return layout.lines
+		}
+		shared := min(len(draft), len(layout.text))
+		if layout.text[:shared] == draft[:shared] {
+			keep = caretLine(layout.lines, shared)
+			// The final cluster may change width, including at a soft wrap.
+			if keep > 0 && layout.lines[keep-1].end == layout.lines[keep].start {
+				keep--
+			}
+			start = layout.lines[keep].start
+		}
 	}
-	clear(layout.lines)
-	layout.width, layout.text, layout.lines = width, draft, layout.lines[:0]
-	start, cols := 0, 0
-	for i, r := range draft {
-		if r == '\n' {
-			layout.add(start, i)
-			start, cols = i+1, 0
+	layout.width, layout.text = width, draft
+	lines, cols, last := layout.lines[:keep], 0, start
+	for i := start; i < len(draft); {
+		if draft[i] == '\n' {
+			lines = append(lines, draftLine{start, i, last, cols})
+			i++
+			start, cols, last = i, 0, i
 			continue
 		}
-		w := runeColumns(r)
+		size, w := nextChatCell(draft[i:])
 		if cols+w > width {
-			layout.add(start, i)
+			lines = append(lines, draftLine{start, i, last, cols})
 			start, cols = i, 0
 		}
-		cols += w
+		last, cols = i, cols+w
+		i += size
 	}
-	layout.add(start, len(draft))
+	layout.lines = append(lines, draftLine{start, len(draft), last, cols})
 	return layout.lines
-}
-
-func (d *draftLayout) add(start, end int) {
-	s := d.text[start:end]
-	for i, r := range s {
-		if r >= ' ' && r <= '~' {
-			continue
-		}
-		var b strings.Builder
-		b.Grow(len(s))
-		b.WriteString(s[:i])
-		for _, r := range s[i:] {
-			if r >= ' ' && r <= '~' {
-				b.WriteByte(byte(r))
-			} else {
-				var buf [12]byte
-				q := strconv.AppendQuoteRuneToASCII(buf[:0], r)
-				b.Write(q[1 : len(q)-1])
-			}
-		}
-		s = b.String()
-		break
-	}
-	d.lines = append(d.lines, draftLine{start, end, s})
-}
-
-func runeColumns(r rune) int {
-	if r >= ' ' && r <= '~' {
-		return 1
-	}
-	var buf [12]byte
-	return len(strconv.AppendQuoteRuneToASCII(buf[:0], r)) - 2
 }
 
 func draftColumns(s string) int {
 	cols := 0
-	for _, r := range s {
-		cols += runeColumns(r)
+	for len(s) != 0 {
+		size, width := nextChatCell(s)
+		cols += width
+		s = s[size:]
 	}
 	return cols
 }
 
 func draftOffset(s string, col int) int {
-	for i, r := range s {
-		col -= runeColumns(r)
-		if col < 0 {
+	for i := 0; i < len(s); {
+		size, width := nextChatCell(s[i:])
+		if col < width {
 			return i
 		}
+		col -= width
+		i += size
 	}
 	return len(s)
 }
@@ -292,7 +323,7 @@ func (a *console) drawComposer(set func(int, string, string), top, height int) {
 		case j == height-1 && first+height < len(lines):
 			prefix = "v "
 		}
-		set(top+j, prefix+line.text, "1")
+		set(top+j, prefix+chatSafe(c.draft[line.start:line.end]), "1")
 	}
-	a.caret, a.caretRow = 5+draftColumns(c.draft[lines[i].start:c.cursor]), top+i-first+1
+	a.caret, a.caretRow = 5+lines[i].column(c.draft, c.cursor), top+i-first+1
 }

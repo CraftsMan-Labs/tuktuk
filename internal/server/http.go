@@ -35,6 +35,7 @@ type api struct {
 	sessions     sync.Map
 	profile      deployment.Profile
 	log          *audit.Log
+	searchSlot   chan struct{}
 }
 
 type serviceHandler struct {
@@ -51,7 +52,7 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (*servi
 	if err != nil {
 		return nil, nil, err
 	}
-	a := &api{root: root, host: host, secret: secret, profile: profile, log: log}
+	a := &api{root: root, host: host, secret: secret, profile: profile, log: log, searchSlot: make(chan struct{}, 1)}
 	if err := log.Record(string(profile), "server.open", 0); err != nil {
 		return nil, nil, err
 	}
@@ -68,6 +69,7 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (*servi
 	mux := http.NewServeMux()
 	mux.Handle("GET /", web.Handler())
 	mux.HandleFunc("GET "+apiRoot, discoverAPI)
+	mux.HandleFunc("POST /api/ui/find", a.audited("local.find", a.requireBearer(a.findPath)))
 	a.operatorRoutes(mux, apiRoot)
 	v1 := http.NewServeMux()
 	a.operatorRoutes(v1, apiV1)

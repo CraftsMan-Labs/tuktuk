@@ -39,10 +39,10 @@ function download(archive: Blob, id: string) {
   }
 }
 
-export function cardsPanel() {
+export function pluginSession(title:string, intro:string, submitLabel:string, list:()=>void, back:()=>boolean, onReset:()=>void) {
   const panel = el("section","","workspace-cards");
-  panel.ariaLabel = "Inspector cards";
-  const heading = el("h3","Inspector cards");
+  panel.ariaLabel = title;
+  const heading = el("h3",title);
   const body = el("div");
   const status = el("p","","card-feedback");
   status.role = "status";
@@ -59,7 +59,6 @@ export function cardsPanel() {
   panel.append(top,status,error,body);
   let token = "";
   let current: AbortController | undefined;
-  let reviewing = false;
 
   function button(text:string, action:()=>void, cls="") {
     const control = el("button",text,cls);
@@ -71,14 +70,15 @@ export function cardsPanel() {
     current?.abort();
     current = undefined;
     token = code.value = status.textContent = error.textContent = "";
-    body.inert = reviewing = false;
+    onReset();
+    body.inert = false;
     lock.hidden = true;
     const form = el("form","","card-authorization");
     form.method = "dialog";
     const field = el("label","Server login code");
     field.append(code);
-    const submit = el("button","Manage cards","primary");
-    form.append(el("p","Preview, import or manage .tuk packages. The code is used only while this tab is open. Lock or leave Cards to clear it."),field,submit);
+    const submit = el("button",submitLabel,"primary");
+    form.append(el("p",intro+" Lock or leave this tab to clear the code."),field,submit);
     form.onsubmit = event => {
       event.preventDefault();
       token = code.value;
@@ -86,7 +86,7 @@ export function cardsPanel() {
       lock.hidden = false;
       list();
     };
-    body.replaceChildren(form,el("p","Restricted and air-gapped deployments block plugins. Transform grants require offline review.","card-policy"));
+    body.replaceChildren(form,el("p","Restricted and air-gapped deployments block plugins.","card-policy"));
   }
   lock.onclick = () => { reset(); code.focus(); };
   window.addEventListener("pagehide",reset);
@@ -111,7 +111,9 @@ export function cardsPanel() {
       if (!signal.aborted) {
         current = undefined;
         body.inert = false;
-        body.querySelector<HTMLElement>("button,input")?.focus({preventScroll:true});
+        const focusTarget = body.querySelector<HTMLElement>("[data-plugin-focus]");
+        if (focusTarget) focusTarget.focus();
+        else body.querySelector<HTMLElement>("button,input")?.focus({preventScroll:true});
       }
     }
   }
@@ -122,9 +124,23 @@ export function cardsPanel() {
       method:payload ? "POST" : "GET",headers,body:payload,signal,
       mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",
     });
+    if (res.status===422) throw new CardError((await res.text()).trim());
     if (res.status!==200) throw new CardError(rejected(res.status));
     return res;
   }
+  reset();
+  return {panel,stop:reset,body,button,status,error,run,request,unlocked:()=>token!=="",focusCode:()=>code.focus(),cancel() {
+    if (!token && !current) return false;
+    if (current || !back()) { reset(); code.focus(); }
+    return true;
+  }};
+}
+
+export function cardsPanel() {
+  let reviewing = false;
+  const session = pluginSession("Inspector cards","Preview, import or manage .tuk packages.","Manage cards",list,
+    () => { if (!reviewing) return false; list(); return true; },() => { reviewing = false; });
+  const {body,button,status,error,run,request} = session;
   function list() { void run(signal => inventory(signal,"")); }
   async function inventory(signal:AbortSignal, feedback:string) {
     const cards:Card[] = await (await request(signal,"cards")).json();
@@ -233,11 +249,5 @@ export function cardsPanel() {
       body.append(upload(card));
     }
   }
-  reset();
-  return {panel,stop:reset,cancel() {
-    if (!token && !current) return false;
-    if (reviewing && !current) list();
-    else { reset(); code.focus(); }
-    return true;
-  }};
+  return session;
 }

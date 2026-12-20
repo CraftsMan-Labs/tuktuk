@@ -12,7 +12,7 @@ Pin `v1` in your client and use the advertised `basePath`. The server does not n
 
 Use `Authorization: Bearer <operator code>` for local non-browser clients. The server requires its exact listening `Host`. If you send `Origin`, send exactly one header with the server's HTTP origin. There is no cross-origin access.
 
-A local browser can `POST /api/v1/login` with `{"code":"…"}` and the matching `Origin`. Login returns `204` and an HTTP-only, SameSite=Strict `tuktuk` session cookie scoped to `/api/`. The same session works on versioned and unversioned routes and expires on restart. Cookie-authenticated writes require the matching `Origin`. Model discovery with a cookie also requires `X-TukTuk-Discovery: 1`. Operator signals require a bearer credential, even when a session cookie is present.
+A local browser can `POST /api/v1/login` with `{"code":"…"}` and the matching `Origin`. Login returns `204` and an HTTP-only, SameSite=Strict `tuktuk` session cookie scoped to `/api/`. The same session works on versioned and unversioned routes and expires on restart. Cookie-authenticated writes require the matching `Origin`. Model discovery with a cookie also requires `X-TukTuk-Discovery: 1`. Operator signals and [local search](#unversioned-local-search) require a bearer credential, even when a session cookie is present.
 
 Both route families enforce the same profile and grants. Audited actions record an intent and HTTP outcome under the same action name, without recording request bodies, credentials, or run IDs. A missing audit result or HTTP response does not tell you whether a command took effect. Inspect the run and reconcile any external write before retrying. An authentication failure may occur before audit recording begins.
 
@@ -58,6 +58,8 @@ Each completed chat run is a checkpoint, not an open provider connection. To bra
 
 For a live reply, add `?summary=1&stream=1` to `POST /runs/{id}/model`. Check the response type. Providers without deltas and replays return the ordinary JSON view. `application/x-ndjson` delivers provisional `{"delta":"..."}` records followed by a terminal `{"view":...}` or `{"error":"..."}`. Only the completed view's recorded task output is a reply. A disconnected stream, terminal error or missing view leaves the outcome unconfirmed. Inspect the run before retrying. A disconnect does not cancel an accepted command.
 
+Ordinary chat authorizes one model request. In deployments that allow local search, TukTuk may offer a compatible provider the `find_path` function (`kind` and `name` only) for lookup-related prompts. A valid completed call is recorded as a `/find` proposal, not executed. Never act on streaming deltas. The terminal and browser handle direct `/find [folder|file|any] NAME` and clear requests such as “find the folder called gummy in this machine” locally, without starting a chat run. See [local search](#unversioned-local-search) for the separate approval and request.
+
 Use a fresh `commandId` for a new action. Identical previously accepted starts resolve to the same run; identical signals return `duplicate`, even after completion. Other commands may report `409` after a successful commit consumed the targeted decision. If you resend a command, reuse the original ID and body. Do not mint a new ID to retry an uncertain outcome. A `507` can occur during execution: read the run before retrying rather than assuming nothing was committed.
 
 ## Run views and event cursors
@@ -73,13 +75,29 @@ A run view includes its summary, `task` (the root), `tasks`, `events`, and `last
 
 Within v1, existing documented methods, request fields, HTTP statuses and cursor meanings remain compatible. A release may add endpoints, optional request fields that leave existing calls unchanged, response fields and event variants. Ignore unrecognized response fields and display unknown event or status values without interpreting them as permission to act. Check availability before sending new optional request fields to an older server; its request decoder rejects unknown fields. A breaking change needs a new published version and migration guidance, not new semantics behind `/api/v1`.
 
-Existing CLI and browser clients keep their unversioned paths. To migrate another client, discover v1, change the route prefix, and keep the same credentials, bodies, command IDs and event cursors. Browser layout and inspector-package routes (`/api/ui/*`, `/api/plugins/*`) and signed delivery (`/hooks/{source}`) remain unversioned and are not v1 aliases. Changing API paths does not migrate journals, workflows, packages, or signed deliveries.
+Existing CLI and browser clients keep their unversioned paths. To migrate another client, discover v1, change the route prefix, and keep the same credentials, bodies, command IDs and event cursors. UI routes (including layout, cards and local search under `/api/ui/*`), packages (`/api/plugins/*`) and signed delivery (`/hooks/{source}`) remain unversioned and are not v1 aliases. Changing API paths does not migrate journals, workflows, packages, or signed deliveries.
 
 Both clients use the same unversioned card endpoints. `GET /api/ui/widgets` returns the current display cards. `GET /api/ui/events` sends `ui.updated` on connection and on changes. Refetch widgets after each notification. Locked profiles return no cards and `204` for the event stream.
 
 Management under `/api/plugins` requires a bearer credential. `GET /cards` lists packages. `GET /{id}/preview` returns a package’s state, permissions, text and revision. `POST /preview` accepts archive bytes for inspection without installation. `POST /import` stages an archive inactive. `GET /{id}/export` returns an enabled card’s archive. Send the reviewed revision in `X-TukTuk-Revision` to `POST /{id}/enable`, `/disable`, `/update` or `/remove`. Update takes replacement archive bytes; the other actions need no body. A stale review returns `409`. The original CLI can still enable a staged v1 card by ID without a revision. Transform grants remain offline.
 
+`GET /api/plugins/builtins` lists the local modules with separate `installed` and `enabled` states. Send `{"action":"install","name":"oh-my-tuktuk/minimal"}` to `POST /api/plugins/builtins/distribution` to select a [bundle or individual module](../../README.md#install-oh-my-tuktuk-modules). `update` reconciles the selection with the running build. `remove` revokes all selected grants, including shared bundle members. None of these actions downloads code.
+
+Use the exact catalog ID in `POST /api/plugins/builtins/{id}/permission` with `enabled` and the reviewed `permission`. Open the module with `{"op":"open"}` at `POST /api/plugins/builtins/{id}/run`. Use only actions returned by the current page. Never retry a change after a connection failure without inspecting its outcome. These routes require the operator bearer and are unavailable in locked profiles.
+
 The workspace uses `POST /api/ui/deliver/{source}` with operator authentication **and** the same source signature, timestamp and exact event bytes as [the bridge protocol](../../README.md#bridge-protocol). It shares delivery IDs with `/hooks/{source}`. The bridge route still rejects browser credentials and `Origin`.
+
+## Unversioned local search
+
+`POST /api/ui/find` runs one read-only lookup on the Linux server. It requires `Authorization: Bearer <operator code>`; a browser cookie alone is not enough. Before sending the request, show the exact kind and name and require the operator to choose **Home** or **Machine**, or cancel. Do not infer a scope from the prompt or accept one from a model. Never include the operator code in a prompt.
+
+Local search is available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles deny the endpoint and do not expose the `find_path` schema to providers.
+
+Send a JSON object such as `{"kind":"folder","name":"gummy","scope":"machine"}`. `kind` is `folder`, `file` (regular files) or `any`. `name` is one printable UTF-8 base name of at most 255 bytes, with no `/` or surrounding whitespace; `.` and `..` are not names. Matching is case-insensitive and literal, with no wildcard expansion. `scope` is `home` (the server user’s home directory, not `TUKTUK_HOME`) or `machine` (from `/`, excluding `/proc`, `/sys`, `/dev` and `/run`). The search respects filesystem permissions, skips symlink entries and does not read file contents.
+
+Success returns `200` with `{"text":"…"}` for display to the local operator. Results can be partial due to skipped directories or the limits of 45 seconds, 10 million entries and 20 exact matches. Do not treat no matches as proof of absence. A lookup creates no run, adds no results or paths to chat history and makes no provider call or follow-up model request. Keep `text` out of subsequent model prompts.
+
+Expect `400` for invalid JSON or arguments, `401` without a valid bearer, `403` in `restricted` or `air-gapped` profiles, `413` for a body over 2 KiB, `429` if another lookup is running, and `503` if the server cannot determine its home directory for a home search. The audit records the `local.find` action and HTTP outcome, not the search body or results.
 
 ## Verify an upgrade and retain a rollback pair
 

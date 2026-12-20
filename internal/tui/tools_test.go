@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"tuktuk/internal/builtin"
 	"tuktuk/internal/extensions"
 )
 
@@ -88,5 +89,36 @@ func TestPluginDisplayCannotSendTerminalCommands(t *testing.T) {
 	a.showLiveCards()
 	if strings.Contains(strings.Join(a.frame(), "\n"), "Notes") || a.chat.draft != "unfinished" {
 		t.Fatal("revoked card retained or draft lost")
+	}
+}
+
+func TestBuiltinConfirmationAndDraftIsolation(t *testing.T) {
+	a := console{ctx: t.Context(), width: 80, height: 24, plain: true}
+	a.openChat()
+	a.chat.draft = "existing"
+	a.overlay("plugins")
+	a.plugins.tools = builtinPanel{active: true, items: []builtin.Info{{Plugin: builtin.Plugin{ID: "memory", Title: "Memory"}, Enabled: true}}}
+	page := builtin.Page{Text: "Private note", Actions: []builtin.Action{{Label: "Save", Op: "create", Prompt: "Enter text", Confirm: "Write to local memory?"}}}
+	a.builtinResult(query{kind: "tool"}, update{toolPage: page})
+	a.handle(key{name: "enter"})
+	a.handle(key{name: "paste", text: "sensitive\n\x1b]52;test\a"})
+	a.handle(key{name: "enter"})
+	a.handle(key{name: "paste", text: "run"})
+	a.handle(key{name: "enter"})
+	frame := strings.Join(a.frame(), "\n")
+	if a.busy() || strings.Contains(frame, "\x1b") || !strings.Contains(frame, "Write to local memory?") {
+		t.Fatal("pasted input triggered a write or leaked a terminal escape", frame)
+	}
+	a.handle(key{name: "esc"})
+	if a.input != "" || a.plugins.tools.request.Input != "" || a.chat.draft != "existing" {
+		t.Fatal("cancel retained private input or changed the draft")
+	}
+	a.builtinResult(query{kind: "tool"}, update{toolPage: builtin.Page{Context: "/quit"}})
+	if a.chat.draft != "existing" {
+		t.Fatal("note was inserted without an explicit choice")
+	}
+	a.handle(key{name: "c"})
+	if a.busy() || a.chat.draft != "existing\n\nContext:\n/quit" || a.layer != "" || a.plugins.tools.page.Context != "" {
+		t.Fatal("manual context insertion lost the draft or sent a command")
 	}
 }

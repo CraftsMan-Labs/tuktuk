@@ -1637,7 +1637,15 @@ async function setupUI() {
   };
   narrow.onchange = () => { mobileOpen = false; apply(); };
   apply();
-  setupWorkspace(layout,apply);
+  setupWorkspace(layout,apply,text => {
+    if (!chat.appendContext(text)) return false;
+    showMode(true);
+    return true;
+  },(checkpoint,context) => {
+    if (!chat.applyCheckpoint(checkpoint,context)) return false;
+    showMode(true);
+    return true;
+  });
 }
 
 const login = document.querySelector<HTMLFormElement>("#login")!;

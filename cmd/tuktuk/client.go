@@ -35,7 +35,10 @@ const usage = `usage: tuktuk serve | tui | web | run <plan-id> <input.json> | de
        tuktuk model <run-id> <task-id> <seq> <binding>
        tuktuk workspace <run-id> <task-id> <seq> approve|reject
        tuktuk agent-review <run-id> <task-id> <seq> accept|reject|revise [feedback-file]
-       tuktuk export plugin <id> <file.tuk> | import <file.tuk> | plugin enable <id>
+       tuktuk export plugin <id> <file.tuk> | import <file.tuk>
+       tuktuk plugin install|update|remove <oh-my-tuktuk[/minimal|developer|agents|research|full]|omt-<name>>
+       tuktuk plugin list | plugin enable <id|card/<id>|omt-<name>>
+       tuktuk plugin disable <omt-<name>|usage|git|files|agents|memory|mcp>
        tuktuk plugin grant-transform|revoke-transform <id>
        tuktuk storage verify | compact <days> | export <run-id> <file> | restore <file> <sha256>`
 
@@ -89,8 +92,8 @@ func clientCommand(root *os.Root, args []string) error {
 		return c.workspace(args[1:], os.Stdin, os.Stderr)
 	case args[0] == "agent-review":
 		return c.agentReview(args[1:], os.Stdin, os.Stderr)
-	case len(args) == 3 && args[0] == "plugin" && args[1] == "enable" && plan.ValidID(args[2]):
-		return c.post("plugins/"+args[2]+"/enable", struct{}{})
+	case args[0] == "plugin":
+		return c.plugin(args[1:])
 	case len(args) == 4 && args[0] == "export" && args[1] == "plugin" && plan.ValidID(args[2]) && strings.HasSuffix(args[3], ".tuk"):
 		data, err := c.call("GET", "plugins/"+args[2]+"/export", nil)
 		if err != nil {
