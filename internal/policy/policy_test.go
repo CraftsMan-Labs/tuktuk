@@ -89,7 +89,7 @@ func TestTaskDispatchRequiresExactScopeAndControls(t *testing.T) {
 
 func TestWorkspaceCannotReplaceDeclaredToolWithRegistration(t *testing.T) {
 	ref := TaskRef{"run", "c-child", "agent"}
-	scope := TaskScope{TaskRef: ref, Workspace: "stage", Tools: []string{"read_file", "edit_file", "run_check", "calculate", "made_up"}}
+	scope := TaskScope{TaskRef: ref, Workspace: "stage", Tools: []string{"read_file", "find", "find_path", "edit_file", "run_check", "calculate", "made_up"}}
 	actor := ActingTask(scope)
 	for _, tc := range []struct {
 		profile deployment.Profile
@@ -98,6 +98,8 @@ func TestWorkspaceCannotReplaceDeclaredToolWithRegistration(t *testing.T) {
 		want    bool
 	}{
 		{deployment.Restricted, WorkspacePrepare, "read_file", true},
+		{deployment.Restricted, WorkspacePrepare, "find", true},
+		{deployment.Connected, WorkspacePrepare, "find_path", false},
 		{deployment.Restricted, WorkspaceApply, "read_file", false},
 		{deployment.Restricted, WorkspaceApply, "edit_file", true},
 		{deployment.Restricted, WorkspaceApply, "run_check", false},

@@ -1,23 +1,100 @@
-import { request, safeSequence, type ModelAccount, type Summary, type Task } from "./state.js";
+import { request, safeSequence, type AgentPreview, type ModelAccount, type Observation, type Summary, type Task } from "./state.js";
 
 export interface Destination { account: string; model: string; binding: string }
 export interface SessionItem { id: string; created: string; account: string; model: string; title: string; turns: number }
 interface SessionPage { items: SessionItem[]; more: boolean }
-export interface Session extends Destination { id: string; messages: string[] }
+export interface Session extends Destination { id: string; messages: string[]; toolCalls?: Observation[] }
 interface ChatView extends Summary { tasks: Task[] }
-export interface ChatPreview { runId: string; taskId: string; seq: number; prompt: string }
+export interface ToolScope { tools: string[]; maxTurns: number; workspace?: string }
+export interface ChatPreview { runId: string; taskId: string; seq: number; prompt: string; scope?: ToolScope }
+export type FindRequest = {kind: "folder" | "file" | "any"; name: string};
+export type FindDecision = "home" | "machine" | "reject";
+export interface BoundFind { seq: number; callId: string; request: FindRequest; turn: number }
+type WaitingChat = {state: "find"; find: BoundFind; calls: Observation[]};
+export type ChatResult = WaitingChat | {state: "completed"; answer: string; calls: Observation[]} |
+  {state: "stopped"; warning: string; calls: Observation[]};
+export interface PendingChat {
+  preview: ChatPreview;
+  destination: Destination;
+  messages: string[];
+  result: WaitingChat;
+}
 
 export const sessionPageSize = 30;
 export const promptLimit = 16 * 1024;
 const encoder = new TextEncoder();
 export const promptBytes = (prompt: string) => encoder.encode(prompt).length;
 const validRun = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
-export const validBinding = (binding: string) => /^[a-f0-9]{64}$/.test(binding);
+export const validBinding = (binding: unknown): binding is string => typeof binding === "string" && /^[a-f0-9]{64}$/.test(binding);
 export const sameDestination = (left: Destination, right: Destination) =>
   left.account === right.account && left.model === right.model && left.binding === right.binding;
 export const allowedDestination = (account: ModelAccount, destination: Destination) =>
   account.status === "ready" && account.account === destination.account && account.binding === destination.binding &&
   validBinding(account.binding) && account.models.includes(destination.model);
+const validCall = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(id);
+
+function validObservation(call: Observation | undefined): call is Observation {
+  return Boolean(call && validCall(call.callId) && typeof call.tool === "string" &&
+    typeof call.input === "string" && typeof call.result === "string");
+}
+
+function toolHistory(calls: Observation[] | undefined) {
+  if (calls == null) return [];
+  if (!Array.isArray(calls) || calls.length > 7 || !calls.every(validObservation)) {
+    throw Error("The server returned an invalid tool history.");
+  }
+  return calls;
+}
+
+function chatTask(view: ChatView, runId: string, taskId: string) {
+  const task = view?.tasks?.[0];
+  return view?.id === runId && view.planId === "chat" && view.tasks?.length === 1 && task?.id === taskId ? task : undefined;
+}
+
+function pinnedScope(agent: AgentPreview, scope: ToolScope) {
+  return Array.isArray(agent.tools) && agent.tools.length === scope.tools.length &&
+    scope.tools.every((tool,i) => agent.tools[i] === tool) &&
+    agent.maxTurns === scope.maxTurns && agent.workspace === scope.workspace;
+}
+
+function pendingFind(task: Task, preview: ChatPreview, destination: Destination): WaitingChat | undefined {
+  const model = task.model;
+  const agent = model?.agent;
+  const call = agent?.find;
+  const scope = preview.scope;
+  if (task.state !== "waiting" || task.phase !== "find" || !scope || !model || !agent || !call ||
+      call.tool !== "find_path" || !validCall(call.callId) || call.result ||
+      model.account !== destination.account || model.model !== destination.model || model.binding !== destination.binding ||
+      model.prompt !== preview.prompt || !safeSequence(model.seq) || model.seq < preview.seq ||
+      !Number.isInteger(agent.turn) || agent.turn < 1 || agent.turn >= agent.maxTurns ||
+      !pinnedScope(agent,scope) || !scope.tools.includes("find_path")) return;
+  let query: FindRequest;
+  try { query = JSON.parse(call.input); } catch { return; }
+  if (!query || (query.kind !== "folder" && query.kind !== "file" && query.kind !== "any") ||
+      typeof query.name !== "string" || !query.name || promptBytes(query.name) > 255) return;
+  return {state:"find",find:{seq:model.seq,callId:call.callId,request:query,turn:agent.turn},calls:toolHistory(task.toolCalls)};
+}
+
+// Inspect an already-authorized run; this neither authorizes a model nor repeats a decision.
+export function pendingChat(view: ChatView): PendingChat | undefined {
+  const task = validRun(view.id) && chatTask(view,view.id,view.id);
+  if (!task || task.phase !== "find") return;
+  const model = task.model;
+  const agent = model?.agent;
+  if (!model || !agent || !validBinding(model.binding) || !Array.isArray(agent.tools) ||
+      !Number.isInteger(agent.maxTurns) || agent.maxTurns < 2 || agent.maxTurns > 8) return;
+  const {account,model:name,binding,prompt,seq} = model;
+  const destination = {account,model:name,binding};
+  const preview = {runId:view.id,taskId:task.id,seq,prompt,
+    scope:{tools:agent.tools,maxTurns:agent.maxTurns,workspace:agent.workspace}};
+  try {
+    const messages: unknown = JSON.parse(prompt);
+    if (!Array.isArray(messages) || !messages.length || messages.length % 2 !== 1 ||
+        !messages.every(message => typeof message === "string")) return;
+    const result = pendingFind(task,preview,destination);
+    if (result) return {preview,destination,messages:messages as string[],result};
+  } catch { /* Malformed history is never actionable. */ }
+}
 
 export function readSessions(offset: number, query: string, signal: AbortSignal) {
   const params = new URLSearchParams({offset:String(offset),limit:String(sessionPageSize),q:query});
@@ -32,6 +109,7 @@ export async function readSession(id: string) {
       session.messages.length % 2 !== 0 || !session.messages.every(message => typeof message === "string")) {
     throw Error("The server did not return a complete conversation.");
   }
+  if (session.toolCalls != null) toolHistory(session.toolCalls);
   return session;
 }
 
@@ -52,28 +130,38 @@ function responseError(response: Response, description: string) {
   }
 }
 
-export async function pinPreview(destination: Destination, prompt: string) {
+export async function pinPreview(destination: Destination, prompt: string, scope?: ToolScope): Promise<ChatPreview> {
   const {account,model} = destination;
-  const response = await post("sessions?summary=1", {commandId:crypto.randomUUID(),account,model,prompt}, {"X-TukTuk-Chat":"1"});
+  const response = await post("sessions?summary=1", {
+    commandId:crypto.randomUUID(),account,model,prompt,tools:scope?.tools,maxTurns:scope?.maxTurns,
+  }, {"X-TukTuk-Chat":"1"});
   if (!response.ok) throw responseError(response,"Conversation preview");
   const view = await response.json() as ChatView;
   const task = view.tasks?.[0];
   const proposal = task?.model;
+  const agent = proposal?.agent;
+  const exactAgent = scope
+    ? agent && agent.turn === 1 && pinnedScope(agent,{tools:scope.tools,maxTurns:scope.maxTurns}) &&
+      (agent.history == null || Array.isArray(agent.history) && !agent.history.length) &&
+      !agent.proposal && !agent.find && !agent.reviewFinal && !agent.draft
+    : !agent;
   if (!validRun(view.id) || view.planId !== "chat" || view.tasks?.length !== 1 || !task ||
       task.id !== view.id || task.state !== "waiting" || task.phase !== "model" || !proposal ||
-      proposal.agent || proposal.binding || proposal.warning || proposal.account !== account ||
+      !exactAgent || proposal.binding || proposal.warning || proposal.account !== account ||
       proposal.model !== model || proposal.prompt !== prompt || !safeSequence(proposal.seq)) {
     throw Error("The server preview did not match the draft and model. Nothing was sent.");
   }
-  return {runId:view.id,taskId:task.id,seq:proposal.seq,prompt};
+  return {runId:view.id,taskId:task.id,seq:proposal.seq,prompt,scope};
 }
 
-async function readDeltas(response: Response, onDelta: (delta: string) => void): Promise<ChatView> {
+async function readDeltas(response: Response, onDelta: (delta: string) => void,
+    onTool: (call: Observation) => void, maxTurns: number): Promise<ChatView> {
   if (!response.body) throw Error("The server did not return a stream.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8", {fatal:true});
   let line = "";
   let bytes = 0;
+  let tools = 0;
   let final: ChatView | undefined;
   try {
     while (true) {
@@ -90,13 +178,21 @@ async function readDeltas(response: Response, onDelta: (delta: string) => void):
         line += chunk.slice(start,end === -1 ? undefined : end);
         if (line.length > 256 * 1024) throw Error("A stream record exceeded the expected size.");
         if (end === -1) break;
-        const record = JSON.parse(line) as {delta?: unknown; error?: unknown; view?: ChatView};
+        const record = JSON.parse(line) as {delta?: unknown; tool?: Observation; error?: unknown; view?: ChatView};
         line = "";
         start = end + 1;
         if (typeof record.error === "string") throw Error(record.error || "The stream reported an error.");
-        if (record.view && record.delta === undefined) {
+        if (record.view && record.delta === undefined && record.tool === undefined) {
           if (start !== chunk.length) throw Error("Unexpected data after the recorded reply.");
           final = record.view;
+          continue;
+        }
+        if (record.tool !== undefined) {
+          if (record.view || record.delta !== undefined || ++tools >= maxTurns || !validObservation(record.tool)) {
+            throw Error("The server returned an invalid tool record.");
+          }
+          bytes = 0;
+          onTool(record.tool);
           continue;
         }
         if (record.view || typeof record.delta !== "string") throw Error("The server returned an invalid stream record.");
@@ -113,21 +209,56 @@ async function readDeltas(response: Response, onDelta: (delta: string) => void):
   }
 }
 
-export async function sendPreview(preview: ChatPreview, binding: string, onDelta: (delta: string) => void) {
-  const {runId,taskId,seq} = preview;
-  const response = await post(`runs/${runId}/model?summary=1&stream=1`, {commandId:crypto.randomUUID(),taskId,seq,binding});
+export async function sendPreview(preview: ChatPreview, destination: Destination, onDelta: (delta: string) => void,
+    onTool: (call: Observation) => void) {
+  const {runId,taskId,seq,scope} = preview;
+  const response = await post(`runs/${runId}/model?summary=1&stream=1`, {
+    commandId:crypto.randomUUID(),taskId,seq,binding:destination.binding,maxTurns:scope?.maxTurns,workspace:scope?.workspace,
+  });
   if (!response.ok) throw responseError(response,"Model authorization");
   const type = response.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase();
   let view: ChatView;
-  if (type === "application/x-ndjson") view = await readDeltas(response,onDelta);
+  if (type === "application/x-ndjson") view = await readDeltas(response,onDelta,onTool,scope?.maxTurns ?? 1);
   else if (type === "application/json") view = await response.json() as ChatView;
   else throw Error("The server returned an unexpected reply format.");
-  const task = view.tasks?.[0];
-  if (view.id !== runId || view.planId !== "chat" || view.tasks?.length !== 1 || task?.id !== taskId) {
-    throw Error("The recorded run did not match the authorized execution.");
+  return readResult(view,preview,destination);
+}
+
+function readResult(view: ChatView, preview: ChatPreview, destination: Destination): ChatResult {
+  const task = chatTask(view,preview.runId,preview.taskId);
+  if (!task) throw Error("The recorded run did not match the authorized execution.");
+  if (task.phase === "find") {
+    const pending = pendingFind(task,preview,destination);
+    if (!pending) throw Error("The pending review did not match the authorized execution.");
+    return pending;
   }
-  if (view.status !== "completed" || task.state !== "completed" || typeof task.output !== "string" || !task.output.trim() || task.outputKind) {
-    throw Error(task.model?.warning || "The execution did not record a complete reply.");
+  const calls = toolHistory(task.toolCalls);
+  if (calls.length >= (preview.scope?.maxTurns ?? 1)) throw Error("The tool history exceeded the authorized budget.");
+  if (view.status === "completed" && task.state === "completed" && typeof task.output === "string" && task.output.trim() && !task.outputKind) {
+    return {state:"completed",answer:task.output,calls};
   }
-  return task.output;
+  return {state:"stopped",warning:task.model?.warning || "The execution did not record a complete reply.",calls};
+}
+
+// Only 401 proves credentials were rejected before a decision was submitted.
+export class FindLoginError extends Error {}
+
+export async function decideFind(preview: ChatPreview, destination: Destination, find: BoundFind,
+    scope: FindDecision, code: string, signal: AbortSignal) {
+  const {runId,taskId} = preview;
+  const {seq} = find;
+  const response = await fetch("/api/ui/find?summary=1", {
+    method:"POST",mode:"same-origin",credentials:"omit",redirect:"error",cache:"no-store",signal,
+    headers:{"Content-Type":"application/json",Authorization:`Bearer ${code}`},
+    body:JSON.stringify({runId,taskId,seq,commandId:crypto.randomUUID(),scope}),
+  });
+  if (response.status === 401) throw new FindLoginError("Enter the correct server login code.");
+  if (!response.ok) throw responseError(response,"Local search decision");
+  const {text,view} = await response.json() as {text: string; view: ChatView};
+  if (typeof text !== "string" || (scope === "reject" && text)) throw Error("The search decision returned an invalid reply.");
+  const result = readResult(view,preview,destination);
+  if (result.state === "find" && (result.find.seq <= seq || result.find.turn <= find.turn)) {
+    throw Error("The next review was not recorded after this decision.");
+  }
+  return {text,result};
 }

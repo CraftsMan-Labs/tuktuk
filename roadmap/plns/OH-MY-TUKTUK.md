@@ -34,7 +34,7 @@ Use TukTuk sessions, workflows, tool grants and reviews as the source of truth. 
 
 ## One workspace, two clients
 
-Proposed entry points: `/tools` → **oh-my-tuktuk** and **Workspace → Plugins → oh-my-tuktuk**. Once enabled, add `/omt` in both composers and a persistent **Agent workspace** button in the browser. Keep ordinary chat tool-free. Make the current mode, workspace, account/model, allowed tools, remaining budget and pending decisions visible before sending.
+Proposed entry points: `/tools` → **oh-my-tuktuk** and **Workspace → Plugins → oh-my-tuktuk**. Once enabled, add `/omt` in both composers and a persistent **Agent workspace** button in the browser. Keep ordinary chat tool-free by default. The [native chat tool toggle](../../README.md#use-tools-in-chat) is separate and must not acquire agent workspace permissions. Make the current mode, workspace, account/model, allowed tools, remaining budget and pending decisions visible before sending.
 
 | Task | Terminal | Browser |
 | --- | --- | --- |

@@ -116,7 +116,7 @@ function workspaceEvidence(workspace: string, proposal: WorkspaceProposal) {
   return section;
 }
 
-function agentObservation({tool,input,result,feedback}: Observation) {
+function agentObservation({tool,input,result,feedback,callId}: Observation) {
   if (feedback!==undefined) {
     const evidence = el("dl","","agent-observation agent-revision");
     if (tool==="answer") {
@@ -129,7 +129,8 @@ function agentObservation({tool,input,result,feedback}: Observation) {
     return evidence;
   }
   const evidence = el("dl","","agent-observation");
-  evidenceField(evidence,"Tool",el("code",tool),true);
+  evidenceField(evidence,"Tool",literalCode(tool),true);
+  if (callId) evidenceField(evidence,"Call ID",literalCode(callId),true);
   evidenceField(evidence,"Input",modelPrompt(input,"Exact tool input",false),true);
   evidenceField(evidence,"Result",modelPrompt(result,"Recorded tool result",false),true);
   return evidence;

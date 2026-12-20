@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"tuktuk/internal/agent"
 )
 
 const (
@@ -70,7 +72,7 @@ data: {"type":"message_stop"}
 )
 
 func TestNativeFindRouting(t *testing.T) {
-	const prompt = "Could you locate the folder containing my gummy project?"
+	const prompt = "The gummy project, please."
 	for _, tc := range []struct {
 		name, profile, mode, prompt, body, media string
 		chat, advertised                         bool
@@ -79,11 +81,11 @@ func TestNativeFindRouting(t *testing.T) {
 		{"API Responses", "connected", "api", `["` + prompt + `"]`, findResponseJSON, "application/json", true, true},
 		{"ChatGPT Events", "connected", "chatgpt", `["` + prompt + `"]`, findResponseEvents + findResponseTerminal, "text/event-stream", true, true},
 		{"ChatGPT JSON", "connected", "chatgpt", `["` + prompt + `"]`, findResponseJSON, "application/json; charset=utf-8", true, true},
-		{"Chat Completions", "connected", "custom", `["` + prompt + `"]`, findCompletionJSON, "application/json", true, true},
-		{"Anthropic", "connected", "anthropic", `["` + prompt + `"]`, findAnthropicJSON, "application/json", true, true},
+		{"Chat Completions", "connected", "custom", `["` + prompt + `"]`, findCompletionEvents, "text/event-stream", true, true},
+		{"Anthropic", "connected", "anthropic", `["` + prompt + `"]`, findAnthropicEvents, "text/event-stream", true, true},
 		{"restricted chat", "restricted", "local", `["` + prompt + `"]`, findResponseJSON, "application/json", true, false},
-		{"workflow", "connected", "local", prompt, findResponseJSON, "application/json", false, false},
-		{"old chat intent", "connected", "local", `["` + prompt + `","Previous reply","What is a folder?"]`, findResponseJSON, "application/json", true, false},
+		{"workflow", "connected", "local", "Find a folder on my computer", findResponseJSON, "application/json", false, false},
+		{"plain chat", "connected", "local", `["Find a folder on my computer"]`, findResponseJSON, "application/json", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TUKTUK_PROFILE", tc.profile)
@@ -112,18 +114,37 @@ func TestNativeFindRouting(t *testing.T) {
 						return wireResponse(http.StatusOK, localCatalog)
 					}
 					posts++
-					type tool struct {
-						Type        string         `json:"type"`
-						Name        string         `json:"name"`
-						Parameters  jsontext.Value `json:"parameters"`
-						InputSchema jsontext.Value `json:"input_schema"`
-						Function    *tool          `json:"function"`
-					}
 					var request struct {
-						Tools []tool `json:"tools"`
+						Tools      []wireTool           `json:"tools"`
+						Parallel   *bool                `json:"parallel_tool_calls"`
+						ToolChoice *anthropicToolChoice `json:"tool_choice"`
+						Input      []jsontext.Value     `json:"input"`
+						Messages   []jsontext.Value     `json:"messages"`
 					}
 					if err := json.UnmarshalRead(req.Body, &request); err != nil {
 						t.Fatal(err)
+					}
+					messages := request.Input
+					if tc.mode == "custom" || tc.mode == "anthropic" {
+						messages = request.Messages
+					}
+					if posts == 2 {
+						if len(messages) != 3 || request.Tools != nil {
+							t.Fatalf("final attempt must carry history but no tools: %+v", request)
+						}
+						assertFindHistory(t, tc.mode, messages[1:])
+						body := localTurn
+						if tc.mode == "custom" {
+							body = `{"choices":[{"message":{"role":"assistant","content":"Only the operator can see matches."},"finish_reason":"stop"}]}`
+						} else if tc.mode == "anthropic" {
+							body = anthropicReply
+						}
+						res, err := wireResponse(http.StatusOK, body)
+						res.Header = http.Header{"Content-Type": {"application/json"}}
+						return res, err
+					}
+					if len(messages) != 1 {
+						t.Fatalf("expected one original message, got %v", messages)
 					}
 					if !tc.advertised {
 						if request.Tools != nil {
@@ -146,8 +167,18 @@ func TestNativeFindRouting(t *testing.T) {
 						if tc.mode == "anthropic" {
 							schema = decl.InputSchema
 						}
-						if decl.Name != "find_path" || len(schema) == 0 {
+						if decl.Name != "find_path" || schema == nil || schema.Type != "object" || schema.Additional ||
+							strings.Join(schema.Required, ",") != "kind,name" ||
+							strings.Join(schema.Properties["kind"].Enum, ",") != "file,folder,any" ||
+							schema.Properties["name"].Type != "string" {
 							t.Fatalf("incorrect tool declaration: %+v", decl)
+						}
+						if tc.mode == "anthropic" {
+							if request.ToolChoice == nil || !request.ToolChoice.DisableParallel {
+								t.Fatal("Anthropic must disable parallel tool use")
+							}
+						} else if request.Parallel == nil || *request.Parallel {
+							t.Fatal("parallel tool calls must be disabled")
 						}
 					}
 					res, err := wireResponse(http.StatusOK, tc.body)
@@ -156,62 +187,143 @@ func TestNativeFindRouting(t *testing.T) {
 				}),
 			}
 			list, err := s.list(t.Context(), root)
-			if err != nil || len(list) != 1 || list[0].Status != "ready" {
+			if err != nil || len(list) != 1 || list[0].Status != "ready" || list[0].LocalFind != (tc.profile != "restricted") {
 				t.Fatalf("catalog = %+v, %v", list, err)
 			}
-			out, err := s.infer(t.Context(), root, TextRequest{Account: "lab", Model: "demo", Binding: list[0].Binding, Prompt: tc.prompt, Chat: tc.chat})
-			if posts != 1 || tc.advertised && (err != nil || out.Text != "/find folder gummy") ||
-				!tc.advertised && (!errors.Is(err, ErrUncertain) || out.Text != "") {
-				t.Fatalf("provider posts = %d, result = %q, %v", posts, out.Text, err)
+			input := TextRequest{Account: "lab", Model: "demo", Binding: list[0].Binding, Prompt: tc.prompt, Chat: tc.chat}
+			var deltas strings.Builder
+			if tc.media == "text/event-stream" {
+				input.OnDelta = func(_ context.Context, text string) { deltas.WriteString(text) }
+			}
+			if tc.advertised {
+				input.Agent = &AgentContext{Goal: input.Prompt, Tools: []string{"find_path"}, Turn: 1, MaxTurns: 2}
+			}
+			out, err := s.infer(t.Context(), root, input)
+			if !tc.advertised {
+				if posts != 1 || out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+					t.Fatalf("unsolicited call = %+v, %v, %d posts", out, err, posts)
+				}
+				if tc.profile == "restricted" {
+					input.Agent = &AgentContext{Goal: input.Prompt, Tools: []string{"find_path"}, Turn: 1, MaxTurns: 2}
+					if out, err := s.infer(t.Context(), root, input); posts != 1 || out != (TextOutput{}) || !errors.Is(err, ErrDisabled) {
+						t.Fatalf("locked Find = %+v, %v, %d posts", out, err, posts)
+					}
+				}
+				return
+			}
+			if posts != 1 || err != nil || !isFindCall(out, findCallID(tc.mode), findArgs) || deltas.Len() != 0 {
+				t.Fatalf("provider posts = %d, result = %+v, %v; deltas %q", posts, out, err, deltas.String())
+			}
+			observation := *out.Call
+			observation.Result = agent.FindPrivate
+			input.Agent.History = []agent.Observation{observation}
+			input.Agent.Turn++
+			out, err = s.infer(t.Context(), root, input)
+			if err != nil || posts != 2 || out.Text == "" || out.Call != nil {
+				t.Fatalf("continuation = %+v, %v, %d posts", out, err, posts)
 			}
 		})
 	}
 }
 
+func findCallID(mode string) string {
+	if mode == "anthropic" {
+		return "toolu_1"
+	}
+	return "call_1"
+}
+
+func isFindCall(out TextOutput, id, args string) bool {
+	return out.Text == "" && out.Call != nil &&
+		*out.Call == (agent.Observation{Tool: "find_path", CallID: id, Input: args})
+}
+
+func assertFindHistory(t *testing.T, mode string, items []jsontext.Value) {
+	t.Helper()
+	id, args, reply := strconv.Quote(findCallID(mode)), strconv.Quote(findArgs), strconv.Quote(agent.FindPrivate)
+	var want [2]string
+	switch mode {
+	case "custom":
+		want = [2]string{
+			`{"role":"assistant","tool_calls":[{"id":` + id + `,"type":"function","function":{"name":"find_path","arguments":` + args + `}}]}`,
+			`{"role":"tool","tool_call_id":` + id + `,"content":` + reply + `}`,
+		}
+	case "anthropic":
+		want = [2]string{
+			`{"role":"assistant","content":[{"type":"tool_use","id":` + id + `,"name":"find_path","input":` + findArgs + `}]}`,
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":` + id + `,"content":` + reply + `}]}`,
+		}
+	default:
+		want = [2]string{
+			`{"type":"function_call","call_id":` + id + `,"name":"find_path","arguments":` + args + `}`,
+			`{"type":"function_call_output","call_id":` + id + `,"output":` + reply + `}`,
+		}
+	}
+	for i, actual := range items {
+		expected := jsontext.Value(want[i])
+		if err := expected.Canonicalize(); err != nil {
+			t.Fatal(err)
+		}
+		if err := actual.Canonicalize(); err != nil || string(actual) != string(expected) {
+			t.Fatalf("history[%d] = %s, want %s (%v)", i, actual, expected, err)
+		}
+	}
+}
+
 func TestNativeFindJSON(t *testing.T) {
+	calls := &nativeTurn{tools: []string{"find_path"}}
 	for _, tc := range []struct {
 		name, body, textOnly, wantText, textWithTool, usageField string
-		read                                                     func(io.Reader, bool, int, *usageSample) (string, error)
+		read                                                     func(io.Reader, *nativeTurn, int, *usageSample) (TextOutput, error)
 	}{
 		{"Responses", findResponseJSON, localTurn, " local greeting\n", strings.Replace(findResponseJSON, `"output":[`, `"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"TOO_LONG"}]},`, 1), "output_tokens", readResponse},
 		{"Chat Completions", findCompletionJSON, `{"choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`, "hello", strings.Replace(findCompletionJSON, `"content":null`, `"content":"TOO_LONG"`, 1), "completion_tokens", readCompletion},
 		{"Anthropic", findAnthropicJSON, anthropicReply, "one two", strings.Replace(findAnthropicJSON, `"content":[`, `"content":[{"type":"text","text":"TOO_LONG"},`, 1), "output_tokens", readAnthropicMessage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if out, err := tc.read(strings.NewReader(tc.body), true, 5, nil); err != nil || out != "/find folder gummy" {
-				t.Fatalf("proposal = %q, %v", out, err)
+			id := "call_1"
+			if tc.name == "Anthropic" {
+				id = "toolu_1"
 			}
-			if out, err := tc.read(strings.NewReader(tc.textOnly), true, 5, nil); err != nil || out != tc.wantText {
-				t.Fatalf("text with a tool available = %q, %v", out, err)
+			if out, err := tc.read(strings.NewReader(tc.body), calls, 5, nil); err != nil || !isFindCall(out, id, findArgs) {
+				t.Fatalf("call = %+v, %v", out, err)
 			}
-			if out, err := tc.read(strings.NewReader(tc.body), false, 5, nil); out != "" || !errors.Is(err, ErrUncertain) {
-				t.Fatalf("unsolicited call = %q, %v", out, err)
+			if out, err := tc.read(strings.NewReader(tc.textOnly), calls, 5, nil); err != nil || out != (TextOutput{Text: tc.wantText}) {
+				t.Fatalf("text with a tool available = %+v, %v", out, err)
+			}
+			if out, err := tc.read(strings.NewReader(tc.body), nil, 5, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+				t.Fatalf("unsolicited call = %+v, %v", out, err)
 			}
 			for _, body := range []string{
 				strings.Replace(tc.body, `"find_path"`, `"other"`, 1),
 				strings.Replace(tc.body, "gummy", "../gummy", 1),
 				strings.Replace(tc.body, `"`+tc.usageField+`":5`, `"`+tc.usageField+`":6`, 1),
+				strings.Replace(tc.body, `"`+id+`"`, `""`, 1),
+				strings.Replace(tc.body, `"`+id+`"`, `"invalid/id"`, 1),
 			} {
-				if out, err := tc.read(strings.NewReader(body), true, 5, nil); out != "" || !errors.Is(err, ErrUncertain) {
-					t.Fatalf("invalid call = %q, %v", out, err)
+				if out, err := tc.read(strings.NewReader(body), calls, 5, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+					t.Fatalf("invalid call = %+v, %v", out, err)
 				}
 			}
 			body := strings.Replace(tc.textWithTool, "TOO_LONG", strings.Repeat("x", MaxOutputBytes+1), 1)
-			if out, err := tc.read(strings.NewReader(body), true, 5, nil); out != "" || !errors.Is(err, ErrOutputLimit) {
-				t.Fatalf("oversized text alongside a tool call = %q, %v", out, err)
+			if out, err := tc.read(strings.NewReader(body), calls, 5, nil); out != (TextOutput{}) || !errors.Is(err, ErrOutputLimit) {
+				t.Fatalf("oversized text alongside a tool call = %+v, %v", out, err)
 			}
 		})
 	}
 }
 
 func TestNativeFindStream(t *testing.T) {
+	calls := &nativeTurn{tools: []string{"find_path"}}
 	for _, tc := range []struct {
 		name, body, textOnly, wantText string
 		malformed                      []string
-		read                           func(context.Context, io.Reader, bool, int, func(context.Context, string), *usageSample) (string, error)
+		read                           func(context.Context, io.Reader, *nativeTurn, int, func(context.Context, string), *usageSample) (TextOutput, error)
 	}{
 		{"Responses", findResponseEvents + findResponseTerminal, `data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n" + `data: {"type":"response.completed"}` + "\n\n", "hello", []string{
 			findResponseEvents,
+			findResponseEvents + findResponseEvents + findResponseTerminal,
+			strings.ReplaceAll(findResponseEvents+findResponseTerminal, `"call_id":"call_1"`, `"call_id":""`),
 			strings.Replace(findResponseEvents, `"item_id":"fc_1"`, `"item_id":"different"`, 1) + findResponseTerminal,
 			strings.Replace(findResponseEvents, `"status":"completed"`, `"status":"incomplete"`, 1) + findResponseTerminal,
 			findResponseEvents + strings.Replace(findResponseTerminal, "gummy", "other", 1),
@@ -220,42 +332,48 @@ func TestNativeFindStream(t *testing.T) {
 		{"Chat Completions", findCompletionEvents, completionDelta + completionStop + completionDone, "stream", []string{
 			strings.TrimSuffix(findCompletionEvents, completionDone),
 			strings.Replace(findCompletionEvents, `"index":0`, `"index":1`, 1),
+			strings.Replace(findCompletionEvents, `"id":"call_1"`, `"id":"bad/id"`, 1),
+			strings.Replace(findCompletionEvents, `"index":0,"function":{"arguments"`, `"index":0,"id":"call_2","function":{"arguments"`, 1),
 			strings.Replace(findCompletionEvents, `"finish_reason":"tool_calls"`, `"finish_reason":"stop"`, 1),
 			strings.Replace(findCompletionEvents, `"completion_tokens":5`, `"completion_tokens":6`, 1),
 		}, readCompletionStream},
 		{"Anthropic", findAnthropicEvents, anthropicEvents, "one two", []string{
 			strings.Split(findAnthropicEvents, `data: {"type":"message_stop"}`)[0],
 			strings.Replace(findAnthropicEvents, `"input":{}`, `"input":`+findArgs, 1),
+			strings.Replace(findAnthropicEvents, `"id":"toolu_1"`, `"id":""`, 1),
 			strings.Replace(findAnthropicEvents, `"stop_reason":"tool_use"`, `"stop_reason":"end_turn"`, 1),
 			strings.Replace(findAnthropicEvents, `"output_tokens":5`, `"output_tokens":6`, 1),
 		}, readAnthropicStream},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var deltas strings.Builder
-			onDelta := func(_ context.Context, text string) { deltas.WriteString(text) }
-			out, err := tc.read(t.Context(), strings.NewReader(tc.body), true, 5, onDelta, nil)
-			if err != nil || out != "/find folder gummy" || deltas.String() != "Let me check." {
-				t.Fatalf("proposal = %q, deltas = %q, %v", out, deltas.String(), err)
+			id := "call_1"
+			if tc.name == "Anthropic" {
+				id = "toolu_1"
 			}
-			if out, err := tc.read(t.Context(), strings.NewReader(tc.textOnly), true, 5, nil, nil); err != nil || out != tc.wantText {
-				t.Fatalf("text with a tool available = %q, %v", out, err)
+			out, err := tc.read(t.Context(), strings.NewReader(tc.body), calls, 5, nil, nil)
+			if err != nil || !isFindCall(out, id, findArgs) {
+				t.Fatalf("streamed call = %+v, %v", out, err)
 			}
-			if out, err := tc.read(t.Context(), strings.NewReader(tc.body), false, 5, nil, nil); out != "" || !errors.Is(err, ErrUncertain) {
-				t.Fatalf("unsolicited call = %q, %v", out, err)
+			if out, err := tc.read(t.Context(), strings.NewReader(tc.textOnly), calls, 5, nil, nil); err != nil || out != (TextOutput{Text: tc.wantText}) {
+				t.Fatalf("text with a tool available = %+v, %v", out, err)
+			}
+			if out, err := tc.read(t.Context(), strings.NewReader(tc.body), nil, 5, nil, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+				t.Fatalf("unsolicited call = %+v, %v", out, err)
 			}
 			for _, body := range tc.malformed {
-				if out, err := tc.read(t.Context(), strings.NewReader(body), true, 5, nil, nil); out != "" || !errors.Is(err, ErrUncertain) {
-					t.Fatalf("invalid call = %q, %v for %s", out, err, body)
+				if out, err := tc.read(t.Context(), strings.NewReader(body), calls, 5, nil, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+					t.Fatalf("invalid call = %+v, %v for %s", out, err, body)
 				}
 			}
 		})
 	}
-	if out, err := readStream(t.Context(), strings.NewReader(findResponseTerminal), true, 5, nil, nil); err != nil || out != "/find folder gummy" {
-		t.Fatalf("terminal-only proposal = %q, %v", out, err)
+	if out, err := readStream(t.Context(), strings.NewReader(findResponseTerminal), calls, 5, nil, nil); err != nil || !isFindCall(out, "call_1", findArgs) {
+		t.Fatalf("terminal-only call = %+v, %v", out, err)
 	}
 }
 
-func TestNativeFindLiteralNameAndSingleProposal(t *testing.T) {
+func TestNativeFindLiteralNameAndSingleCall(t *testing.T) {
+	calls := &nativeTurn{tools: []string{"find_path"}}
 	for _, args := range []string{
 		`{"kind":"folder","name":"gummy","scope":"machine"}`,
 		`{"kind":"folder","name":"gummy","name":"other"}`,
@@ -263,28 +381,28 @@ func TestNativeFindLiteralNameAndSingleProposal(t *testing.T) {
 		`{"kind":"folder","name":null}`,
 		`{"kind":"directory","name":"gummy"}`,
 		`{"kind":"file","name":"name"} {}`,
-		findArgs + strings.Repeat(" ", maxFindArgs),
+		findArgs + strings.Repeat(" ", maxNativeArgs),
 	} {
-		item := `{"type":"function_call","name":"find_path","arguments":` + strconv.Quote(args) + `}`
+		item := `{"type":"function_call","call_id":"call_1","name":"find_path","arguments":` + strconv.Quote(args) + `}`
 		body := `{"status":"completed","output":[` + item + `]}`
-		if out, err := readResponse(strings.NewReader(body), true, 0, nil); out != "" || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("malformed arguments accepted: %q, %v", out, err)
+		if out, err := readResponse(strings.NewReader(body), calls, 0, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("malformed arguments accepted: %+v, %v", out, err)
 		}
 	}
 	for _, tc := range []struct {
 		name, body string
-		read       func(io.Reader, bool, int, *usageSample) (string, error)
+		read       func(io.Reader, *nativeTurn, int, *usageSample) (TextOutput, error)
 	}{
 		{"Responses", strings.Replace(findResponseJSON, findResponseItem, findResponseItem+","+findResponseItem, 1), readResponse},
 		{"Chat Completions", strings.Replace(findCompletionJSON, findCompletionCall, findCompletionCall+","+findCompletionCall, 1), readCompletion},
 		{"Anthropic", strings.Replace(findAnthropicJSON, findAnthropicBlock, findAnthropicBlock+","+findAnthropicBlock, 1), readAnthropicMessage},
 	} {
-		if out, err := tc.read(strings.NewReader(tc.body), true, 0, nil); out != "" || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("%s accepted multiple calls: %q, %v", tc.name, out, err)
+		if out, err := tc.read(strings.NewReader(tc.body), calls, 0, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("%s accepted multiple calls: %+v, %v", tc.name, out, err)
 		}
 	}
 	body := strings.Replace(findAnthropicJSON, findArgs, `{"kind":"file","name":"a \"b\""}`, 1)
-	if out, err := readAnthropicMessage(strings.NewReader(body), true, 0, nil); err != nil || out != `/find file "a "b""` {
-		t.Fatalf("literal name serialization = %q, %v", out, err)
+	if out, err := readAnthropicMessage(strings.NewReader(body), calls, 0, nil); err != nil || !isFindCall(out, "toolu_1", `{"kind":"file","name":"a \"b\""}`) {
+		t.Fatalf("literal name serialization = %+v, %v", out, err)
 	}
 }

@@ -40,7 +40,8 @@ type console struct {
 	input, signal, key     string
 	action                 *action
 	chat                   conversation
-	find                   findPanel
+	findScope              string
+	findScopeInvalid       bool
 	provider               providerForm
 	plugins                pluginPanel
 	omtStyle               omtStyle
@@ -193,7 +194,7 @@ func (a *console) edit(k key) {
 }
 
 func (a *console) handle(k key) bool {
-	if a.screen != "chat" || a.layer == "picker" || a.layer == "sessions" || a.layer == "activity" || a.layer == "model-info" || a.layer == "find-review" || a.layer == "find-results" {
+	if a.screen != "chat" || a.layer == "picker" || a.layer == "sessions" || a.layer == "activity" || a.layer == "model-info" || a.layer == "chat-consent" {
 		switch k.name {
 		case "wheel-up":
 			k.name = "up"
@@ -205,6 +206,12 @@ func (a *console) handle(k key) bool {
 	if name == "\x03" || name == "\x04" || name == "\x1a" {
 		return true
 	}
+	if a.screen == "chat" && a.layer == "" && a.findActive() {
+		if name == "esc" || a.height >= 10 && a.width >= 48 {
+			a.findKey(k)
+		}
+		return name == "q" && (a.height < 10 || a.width < 48)
+	}
 	if a.height < 10 || a.width < 48 {
 		return name == "q"
 	}
@@ -212,7 +219,7 @@ func (a *console) handle(k key) bool {
 		a.pluginKey(k)
 		return false
 	}
-	if a.layer == "" && !a.busy() && a.omtStyle.key != "" && name == a.omtStyle.key {
+	if a.layer == "" && !a.busy() && a.omtStyle.key != "" && name == a.omtStyle.key && !(a.screen == "chat" && (name == "\x07" || name == "\x1d")) {
 		a.openOMT("")
 		return false
 	}
@@ -313,7 +320,8 @@ func (a *console) confirm(k key) {
 }
 
 func (a *console) typedApproval(k key, verbs ...string) bool {
-	if k.name == "paste" {
+	if k.name == "paste" || k.name == "oversize" {
+		a.input = ""
 		a.notice = "Type the confirmation yourself"
 		return false
 	}
@@ -385,6 +393,10 @@ func (a *console) detailKey(name string) {
 	case "s":
 		if t.Phase == "signal" {
 			a.overlay("signal")
+		}
+	case "f":
+		if t.Phase == "find" {
+			a.recoverFind()
 		}
 	case "m":
 		if t.Phase == "model" && t.Model != nil {

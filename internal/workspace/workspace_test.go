@@ -3,8 +3,10 @@ package workspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -86,6 +88,118 @@ func writeWorkspaceTest(t *testing.T, base, path, text string, mode os.FileMode)
 	}
 	if err := os.Chmod(target, mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFindUsesOnlyExplicitStagePaths(t *testing.T) {
+	base, root := openWorkspaceTest(t)
+	for _, dir := range []string{"src", "src/deep", "outside", "outside/deep"} {
+		target := filepath.Join(base, dir)
+		if err := os.Mkdir(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"root.go", "src/a.go", "src/deep/b.go", "src/deep/c.txt", "src/ungranted.go", "outside/deep/secret.go"} {
+		writeWorkspaceTest(t, base, file, "not part of discovery output", 0600)
+	}
+	g := Grant{ID: "stage", Files: []string{"src/deep/c.txt", "src/deep/b.go", "src/a.go", "root.go"}, Tools: []string{find, readFile}}
+	for _, tt := range []struct{ pattern, want string }{
+		{"*.go", "root.go\nsrc/a.go\nsrc/deep/b.go"},
+		{"**/*.go", "root.go\nsrc/a.go\nsrc/deep/b.go"},
+		{"src/*.go", "src/a.go"},
+		{"src/**/[ab].go", "src/a.go\nsrc/deep/b.go"},
+		{"**/deep/**/b.g?", "src/deep/b.go"},
+		{"src/**", "src/a.go\nsrc/deep/b.go\nsrc/deep/c.txt"},
+		{"**/", "src/\nsrc/deep/"},
+		{"src/**/", "src/\nsrc/deep/"},
+		{"deep/", "src/deep/"},
+		{"outside/**", noMatches},
+		{"ungranted.go", noMatches},
+		{"src", noMatches},
+	} {
+		got, p, err := Prepare(t.Context(), root, g, find, tt.pattern)
+		if err != nil || p != nil || got != tt.want {
+			t.Errorf("find %q: %q, %+v, %v; want %q", tt.pattern, got, p, err, tt.want)
+		}
+		if !ValidReadResult(find, tt.pattern, got) || !g.AllowsFindResult(got) {
+			t.Errorf("valid discovery result did not survive replay or live recheck: %q", got)
+		}
+	}
+	if !g.Allows([]string{"calculate", "find_path", find, readFile}) || IsTool("find_path") {
+		t.Fatal("operator Find is not independent of staged-workspace permission")
+	}
+	if _, _, err := Prepare(t.Context(), root, g, readFile, "src/ungranted.go"); !errors.Is(err, errNotGranted) {
+		t.Fatalf("finding a directory widened its read authority: %v", err)
+	}
+	g.Tools = []string{readFile}
+	if _, _, err := Prepare(t.Context(), root, g, find, "*"); !errors.Is(err, errNotGranted) {
+		t.Fatalf("read_file implicitly granted discovery: %v", err)
+	}
+	g.Tools = []string{"find_path"}
+	if g.Valid() {
+		t.Fatal("accepted an operator-only Find as a workspace grant")
+	}
+}
+
+func TestFindRejectsUnsafeMatches(t *testing.T) {
+	base, root := openWorkspaceTest(t)
+	outside := t.TempDir()
+	writeWorkspaceTest(t, outside, "other.go", "private", 0600)
+	writeWorkspaceTest(t, base, "regular.go", "staged", 0600)
+	if err := os.Symlink(outside, filepath.Join(base, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("regular.go", filepath.Join(base, "symlink.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(base, "regular.go"), filepath.Join(base, "hardlink.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(base, "fifo.go"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := Grant{ID: "stage", Files: []string{"dirlink/other.go", "symlink.go", "hardlink.go", "fifo.go"}, Tools: []string{find}}
+	for _, pattern := range []string{"**/", "dirlink/**", "symlink.go", "hardlink.go", "fifo.go"} {
+		if result, _, err := Prepare(t.Context(), root, g, find, pattern); result != "" || !errors.Is(err, errStageFile) {
+			t.Errorf("find exposed an unsafe match for %q: %q, %v", pattern, result, err)
+		}
+	}
+}
+
+func TestFindValidationAndBounds(t *testing.T) {
+	for _, pattern := range []string{"", "/", "/**", "../*.go", "src/../*", "src/./*", "x//y", "x//", `C:\x`, "x\n*", "é", "[abc", strings.Repeat("*", maxInputBytes+1)} {
+		if ValidInput(find, pattern) {
+			t.Errorf("accepted invalid glob %q", pattern)
+		}
+	}
+	for _, result := range []string{"", "/a.go", "a.go\n../b.go", "a.go\na.go", "b.go\na.go", "a.go\nz.txt", "a.go/", "a.go\n", "a.go" + truncated} {
+		if ValidReadResult(find, "*.go", result) {
+			t.Errorf("accepted impossible recorded paths %q", result)
+		}
+	}
+	g := Grant{ID: "stage", Files: []string{"dir/a.go", "dirname/b.go"}, Tools: []string{find}}
+	if g.AllowsFindResult("dir/a.go\ndir/c.go") || g.AllowsFindResult("dirn/") {
+		t.Fatal("retained discovery paths escaped the live grant")
+	}
+
+	base, root := openWorkspaceTest(t)
+	g.Files = nil
+	for i := maxFiles - 1; i >= 0; i-- {
+		file := fmt.Sprintf("f%02d-%s.go", i, strings.Repeat("x", 239))
+		writeWorkspaceTest(t, base, file, "", 0600)
+		g.Files = append(g.Files, file)
+	}
+	got, _, err := Prepare(t.Context(), root, g, find, "*.go")
+	// 16 complete lexical paths fit; the next is represented only by the
+	// truncation marker, not a misleading partial filename.
+	rows := g.Files[16:]
+	slices.Reverse(rows)
+	want := strings.Join(rows, "\n") + truncated
+	if err != nil || len(got) > MaxResultBytes || got != want || !ValidReadResult(find, "*.go", got) {
+		t.Fatalf("unexpected bounded result (%d bytes, %v): %q", len(got), err, got)
 	}
 }
 

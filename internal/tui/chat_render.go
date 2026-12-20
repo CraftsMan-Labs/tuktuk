@@ -90,20 +90,44 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 	} else if n < len(status) {
 		status = "^P models   ^R sessions   ^T activity"
 	}
+	toolMode := "Tools off / Ctrl-G"
+	if c.tools {
+		toolMode = "Tools / up to 4 calls / Ctrl-G"
+		hints = "Enter review   Ctrl-J newline   PgUp/PgDn transcript"
+	}
 	if c.target.binding != "" && c.target.mode == "" {
 		hints = "Read-only   ^J newline  Alt-Up/Down history"
 	}
-	if a.busy() {
+	switch f := c.latestFind(); {
+	case f != nil && f.state == findReview:
+		status, hints = f.scopeHint(), "PgUp/PgDn scroll   Esc cancel"
+		if f.bound != nil {
+			hints = "PgUp/PgDn scroll   Esc decline"
+		}
+		if a.scroll < a.maxScroll() {
+			status = "PgDn to finish reviewing the search"
+		}
+		if a.notice != "" {
+			status = a.notice
+		}
+	case f != nil && f.state == findSearching:
+		status, hints = "Searching the server filesystem...", "PgUp/PgDn scroll   Esc abort"
+		if f.bound != nil {
+			status, hints = "Searching, then continuing with the model...", "PgUp/PgDn scroll   Esc cancel run"
+		}
+	case f != nil && f.state == findDeclining:
+		status, hints = "Declining and continuing with the model...", "PgUp/PgDn scroll   Esc cancel run"
+	case a.busy():
 		status, hints = a.chatBusyStatus(), "PgUp/PgDn transcript   Ctrl-C detach"
-	} else if a.notice != "" {
+	case a.notice != "":
 		status = a.notice
-	} else if a.scroll < a.maxScroll() {
+	case a.scroll < a.maxScroll():
 		status = "History paused   PgDn or Ctrl-End to latest"
-	} else if c.recall != 0 {
+	case c.recall != 0:
 		status = "History   Alt-Up/Down to browse or restore"
 	}
 
-	if !a.busy() {
+	if !a.busy() && !a.findActive() {
 		if cmds := c.commands(); len(cmds) != 0 {
 			count := min(len(cmds), max(0, room-1), 4)
 			first := max(0, c.slash-count+1)
@@ -121,7 +145,11 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 		}
 	}
 	set(statusRow, status, "33")
-	set(statusRow+1, a.rule(n), "2;36")
+	if a.findActive() {
+		set(statusRow+1, a.rule(n), "2;36")
+	} else {
+		set(statusRow+1, toolMode, "2;36")
+	}
 	a.drawComposer(setComposer, statusRow+2, height)
 	set(a.height-1, hints, "2")
 }
@@ -138,8 +166,8 @@ func (a *console) chatBusyStatus() string {
 		return "Opening run history..."
 	case "page":
 		return "Opening execution..."
-	case "find":
-		return "Searching the server filesystem..."
+	case "find-cancel":
+		return "Canceling the run..."
 	default:
 		if a.chat.partial != "" {
 			return "Receiving reply..."
@@ -153,6 +181,11 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 	title, badge := "TUKTUK   /   Models", "Details"
 	status, hints := "Enter  Select this model", "Ctrl-R refresh   PgUp/PgDn scroll   Esc back"
 	switch a.layer {
+	case "chat-consent":
+		title, badge = "TUKTUK   /   Chat consent", "NOT SENT"
+		hints = "PgUp/PgDn scroll   Enter confirm   Esc back"
+		status = "Type authorize: " + a.input + "_"
+		a.caret, a.caretRow = 20+len(a.input), a.height-3
 	case "setup":
 		badge = "Setup"
 		status, hints = "Enter ChatGPT   Ctrl-N API provider", "Ctrl-R refresh   PgUp/PgDn scroll   Esc back"
@@ -169,15 +202,6 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 	case "browser":
 		title, badge = "TUKTUK   /   Sign in", "ChatGPT"
 		status, hints = "", "u show link   PgDn scroll   Esc cancel"
-	case "find-review":
-		title, badge = "TUKTUK   /   Find path", "NOT SENT"
-		status, hints = "Type home or machine, then Enter", "PgUp/PgDn scroll   Esc cancel"
-	case "find-results":
-		title, badge = "TUKTUK   /   Find path", "RESULT"
-		status, hints = "", "PgUp/PgDn scroll   Esc back"
-		if a.busy() {
-			badge, hints = "SEARCHING", "Esc cancel search"
-		}
 	}
 	set(0, align(title, fit(badge, n-19), n), "1;36")
 	for i, s := range a.rows[a.scroll:min(len(a.rows), a.scroll+a.room())] {
@@ -191,13 +215,13 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 		status = a.chatBusyStatus()
 	} else if a.scroll < a.maxScroll() {
 		status = "PgDn  Review more"
+		if a.layer == "chat-consent" {
+			a.caret = 0
+		}
 	} else if a.notice != "" {
 		status = a.notice
 	}
 	set(a.height-4, status, "33")
 	set(a.height-3, a.rule(n), "2;36")
-	if a.layer == "find-review" && a.scroll == a.maxScroll() {
-		set(a.height-2, "> "+a.input+"_", "1")
-	}
 	set(a.height-1, hints, "2")
 }

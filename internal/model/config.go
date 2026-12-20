@@ -193,6 +193,10 @@ func (c *config) policy() accountPolicy {
 	return accountPolicy{deployment: c.deployment, configured: c.Profile}
 }
 
+func (p accountPolicy) allowsPathSearch() bool {
+	return p.deployment == deployment.Legacy || p.deployment == deployment.Connected
+}
+
 func (p accountPolicy) checkGrant(g grant) error {
 	switch p.deployment {
 	case deployment.Legacy, deployment.Connected:

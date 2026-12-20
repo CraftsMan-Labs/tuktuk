@@ -293,13 +293,25 @@ func caretLine(lines []draftLine, cursor int) int {
 }
 
 func (a *console) composerHeight() int {
-	if a.busy() {
+	if a.busy() || a.findActive() {
 		return 1
 	}
 	return min(len(a.draftLines(a.width-7)), min(6, max(1, a.height/4)))
 }
 
 func (a *console) drawComposer(set func(int, string, string), top, height int) {
+	if f := a.chat.latestFind(); f != nil {
+		switch f.state {
+		case findReview:
+			const prompt = "> Scope: "
+			set(top, prompt+a.findScope, "1")
+			a.caret, a.caretRow = len(prompt)+len(a.findScope)+3, top+1
+			return
+		case findSearching:
+			set(top, "> Local search in progress", "2")
+			return
+		}
+	}
 	if a.busy() {
 		set(top, ">  Draft paused while this request is in flight", "2")
 		return

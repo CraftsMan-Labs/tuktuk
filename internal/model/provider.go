@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/workspace"
 )
@@ -169,12 +170,12 @@ type turnInput struct {
 }
 
 type turnRequest struct {
-	Model           string         `json:"model"`
-	Input           []turnInput    `json:"input"`
-	Store           bool           `json:"store"`
-	Stream          bool           `json:"stream"`
-	MaxOutputTokens int            `json:"max_output_tokens,omitzero"`
-	Tools           jsontext.Value `json:"tools,omitzero"`
+	Model           string      `json:"model"`
+	Input           []turnInput `json:"input"`
+	Store           bool        `json:"store"`
+	Stream          bool        `json:"stream"`
+	MaxOutputTokens int         `json:"max_output_tokens,omitzero"`
+	native          *nativeTurn
 }
 
 // The text adapter uses one bound account and credential; it never falls
@@ -202,6 +203,9 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 	}
 	p := c.policy()
 	if a := input.Agent; a != nil {
+		if input.Chat && slices.Contains(a.Tools, findPathTool) && !p.allowsPathSearch() {
+			return TextOutput{}, ErrDisabled
+		}
 		if slices.ContainsFunc(a.Tools, workspace.IsTool) {
 			w, err := p.workspaceGrant(g, name, a.Tools)
 			if err != nil {
@@ -210,19 +214,21 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 			if w.ID != a.Workspace {
 				return TextOutput{}, ErrBinding
 			}
+			if err := checkWorkspaceHistory(w, a.History, input.Chat); err != nil {
+				return TextOutput{}, err
+			}
 		} else if a.Workspace != "" {
 			return TextOutput{}, ErrBinding
 		}
-		if err := inspectAgent(g.Inspection, a); err != nil {
-			return TextOutput{}, err
+		if !input.Chat {
+			if err := inspectAgent(g.Inspection, a); err != nil {
+				return TextOutput{}, err
+			}
 		}
 	}
 	turn, err := prepareTurn(g, input)
 	if err != nil {
 		return TextOutput{}, err
-	}
-	if input.Chat && p.allowsPathSearch() {
-		turn.Tools = searchTools(g.Mode, turn.Input[len(turn.Input)-1].Content)
 	}
 	a, bearer, err := s.resolveBound(ctx, root, p, account, g, name, input.Binding)
 	if err != nil {
@@ -244,10 +250,9 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 	if input.Chat {
 		onDelta = input.OnDelta
 	}
-	text, err := s.respond(ctx, root, account, g, bearer, turn, input.MaxOutputTokens, func() error {
+	return s.respond(ctx, root, account, g, bearer, turn, input.MaxOutputTokens, func() error {
 		return checkCurrent(root, p, account, g)
 	}, onDelta)
-	return TextOutput{Text: text}, err
 }
 
 // Inspect raw values as well as the assembled prompt. JSON quoting can hide
@@ -289,17 +294,51 @@ func prepareTurn(g grant, input TextRequest) (turnRequest, error) {
 		Model: input.Model, Input: make([]turnInput, len(messages)),
 		Stream: g.Mode == "chatgpt" || input.Chat && input.OnDelta != nil,
 	}
+	var native nativePolicy
+	var encodedDecision string
+	if input.Chat && input.Agent != nil {
+		var err error
+		native, err = nativePolicyFor(g, input.Model)
+		if err != nil {
+			return turnRequest{}, err
+		}
+		encodedDecision, err = native.classify(input.Prompt)
+		if err != nil {
+			return turnRequest{}, err
+		}
+		r.native, err = prepareNative(input, native)
+		if err != nil {
+			return turnRequest{}, err
+		}
+		// Govern each decoded message as text, not as a workflow protocol.
+		input.Agent = nil
+	}
+	var changed bool
 	for i, text := range messages {
 		input.Prompt = text
 		prompt, err := prepareMessage(g, input)
 		if err != nil {
 			return turnRequest{}, err
 		}
+		changed = changed || text != prompt
+		messages[i] = prompt
 		role := "user"
 		if i%2 != 0 {
 			role = "assistant"
 		}
 		r.Input[i] = turnInput{Role: role, Content: prompt}
+	}
+	if r.native != nil && native.active() {
+		if encodedDecision == actionRedact && !changed {
+			return turnRequest{}, ErrGovernanceBlocked
+		}
+		encoded, err := json.Marshal(messages)
+		if err != nil {
+			return turnRequest{}, errContractInput
+		}
+		if err := native.final(string(encoded)); err != nil {
+			return turnRequest{}, err
+		}
 	}
 	if g.Mode != "chatgpt" {
 		r.MaxOutputTokens = input.MaxOutputTokens
@@ -330,22 +369,61 @@ func Endpoint(mode, base string) string {
 	return base + "/responses"
 }
 
-func (s service) respond(ctx context.Context, root *os.Root, account string, g grant, bearer string, r turnRequest, configuredCap int, check func() error, onDelta func(context.Context, string)) (string, error) {
+func (s service) respond(ctx context.Context, root *os.Root, account string, g grant, bearer string, r turnRequest, configuredCap int, check func() error, onDelta func(context.Context, string)) (TextOutput, error) {
 	session := getUsageSession(root)
 	var payload any = r
-	if g.Mode == "custom" || g.Mode == "anthropic" {
-		request := completionRequest{Model: r.Model, Messages: r.Input, Stream: r.Stream, MaxTokens: r.MaxOutputTokens, Tools: r.Tools}
-		if session != nil && session.completionUsage && r.Stream && g.Mode == "custom" {
+	var inputs any = r.Input
+	if r.native != nil {
+		inputs = nativeInputs(g.Mode, r.Input, r.native.history)
+	}
+	tools := r.native.declarations(g.Mode)
+	switch g.Mode {
+	case "anthropic":
+		request := anthropicRequest{Model: r.Model, Messages: inputs, Stream: r.Stream, MaxTokens: r.MaxOutputTokens, Tools: tools}
+		if r.native.enabled() {
+			request.ToolChoice = &anthropicToolChoice{Type: "auto", DisableParallel: true}
+		}
+		payload = request
+	case "custom":
+		request := completionRequest{Model: r.Model, Messages: r.Input, Stream: r.Stream, MaxTokens: r.MaxOutputTokens, Tools: tools}
+		if r.native.enabled() {
+			request.Parallel = new(false)
+		}
+		if session != nil && session.completionUsage && r.Stream {
 			request.StreamOptions = &completionStreamOptions{IncludeUsage: true}
 		}
 		payload = request
+		if r.native != nil && len(r.native.history) != 0 {
+			payload = struct {
+				completionRequest
+				Messages any `json:"messages"`
+			}{request, inputs}
+		}
+	default:
+		if r.native != nil {
+			request := struct {
+				turnRequest
+				Input    any        `json:"input"`
+				Tools    []wireTool `json:"tools,omitempty"`
+				Parallel *bool      `json:"parallel_tool_calls,omitempty"`
+			}{turnRequest: r, Input: inputs, Tools: tools}
+			if r.native.enabled() {
+				request.Parallel = new(false)
+			}
+			payload = request
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil || ctx.Err() != nil {
-		return "", ErrUnavailable
+		return TextOutput{}, ErrUnavailable
+	}
+	if r.native != nil {
+		if err := inspectNativeWire(g, r.Model, body); err != nil {
+			return TextOutput{}, err
+		}
 	}
 	if err := check(); err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	accept := "application/json"
 	chatgpt := g.Mode == "chatgpt"
@@ -361,35 +439,50 @@ func (s service) respond(ctx context.Context, root *os.Root, account string, g g
 	}
 	res, err := s.exchange(ctx, http.MethodPost, Endpoint(g.Mode, g.URL), g.Mode, bearer, body, accept)
 	if err != nil {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		if err := admissionError(res, chatgpt); err != nil {
-			return "", err
+			return TextOutput{}, err
 		}
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
-	search := len(r.Tools) != 0
-	if r.Stream {
+	// Some providers begin with prose before choosing a tool. Publish it
+	// only if the protocol confirms a text-only reply.
+	delta := onDelta
+	if r.native.enabled() {
+		delta = nil
+	}
+	out, err := readTurn(ctx, res, g.Mode, r.Stream, r.native, configuredCap, delta, usage)
+	if err == nil && r.native.enabled() && out.Text != "" && onDelta != nil && ctx.Err() == nil {
+		onDelta(ctx, out.Text)
+	}
+	return out, err
+}
+
+func readTurn(ctx context.Context, res *http.Response, mode string, stream bool, calls *nativeTurn, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (TextOutput, error) {
+	if stream {
 		contentType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-		if contentType == "text/event-stream" || chatgpt && contentType != "application/json" {
-			if g.Mode == "anthropic" {
-				return readAnthropicStream(ctx, res.Body, search, configuredCap, onDelta, usage)
+		if contentType == "text/event-stream" || mode == "chatgpt" && contentType != "application/json" {
+			switch mode {
+			case "anthropic":
+				return readAnthropicStream(ctx, res.Body, calls, configuredCap, onDelta, usage)
+			case "custom":
+				return readCompletionStream(ctx, res.Body, calls, configuredCap, onDelta, usage)
+			default:
+				return readStream(ctx, res.Body, calls, configuredCap, onDelta, usage)
 			}
-			if g.Mode == "custom" {
-				return readCompletionStream(ctx, res.Body, search, configuredCap, onDelta, usage)
-			}
-			return readStream(ctx, res.Body, search, configuredCap, onDelta, usage)
 		}
 	}
-	if g.Mode == "anthropic" {
-		return readAnthropicMessage(res.Body, search, configuredCap, usage)
+	switch mode {
+	case "anthropic":
+		return readAnthropicMessage(res.Body, calls, configuredCap, usage)
+	case "custom":
+		return readCompletion(res.Body, calls, configuredCap, usage)
+	default:
+		return readResponse(res.Body, calls, configuredCap, usage)
 	}
-	if g.Mode == "custom" {
-		return readCompletion(res.Body, search, configuredCap, usage)
-	}
-	return readResponse(res.Body, search, configuredCap, usage)
 }
 
 type wireError struct {
@@ -473,19 +566,24 @@ type responseResult struct {
 }
 
 func (item responseItem) isTool() bool {
-	return strings.HasSuffix(item.Type, "_call") || strings.HasSuffix(item.Type, "_call_output")
+	return strings.HasSuffix(item.Type, "_call") || strings.HasSuffix(item.Type, "_call_output") ||
+		item.Type == "mcp_approval_request" || item.Type == "mcp_approval_response"
 }
 
 // Inspect the same complete output shape in JSON and terminal SSE snapshots.
 // A stream that already delivered text need not build another copy of it.
-func (r responseResult) collect(search bool, text *strings.Builder) (int, error) {
+func (r responseResult) collect(calls *nativeTurn, text *strings.Builder) (int, error) {
 	callIndex, size := -1, 0
 	for i := range r.Output {
 		item := &r.Output[i]
 		if item.isTool() {
-			if !search || item.Type != "function_call" || callIndex >= 0 ||
-				(item.Status != "" && item.Status != "completed") {
+			if item.Type != "function_call" || callIndex >= 0 ||
+				(item.Status != "" && item.Status != "completed") ||
+				(item.ID != "" && !agent.ValidCallID(item.ID)) {
 				return -1, ErrUncertain
+			}
+			if !calls.offers(item.Name) {
+				return -1, errUnsolicitedCall
 			}
 			callIndex = i
 		}
@@ -511,28 +609,28 @@ func (r responseResult) collect(search bool, text *strings.Builder) (int, error)
 	return callIndex, nil
 }
 
-func readResponse(body io.Reader, search bool, configuredCap int, usage *usageSample) (string, error) {
+func readResponse(body io.Reader, calls *nativeTurn, configuredCap int, usage *usageSample) (TextOutput, error) {
 	var result responseResult
 	if err := readJSON(body, maxResponseBytes, &result); errors.Is(err, ErrOutputLimit) {
-		return "", outputLimit()
+		return TextOutput{}, outputLimit()
 	} else if err != nil {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	usage.capture(result.Usage, usageResponses)
-	if result.Status != "completed" {
-		return "", ErrUncertain
+	if result.Status != "completed" || result.Error.Code != "" {
+		return TextOutput{}, ErrUncertain
 	}
 	if err := checkOutputTokens(result.Usage, configuredCap); err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	var text strings.Builder
-	callIndex, err := result.collect(search, &text)
+	callIndex, err := result.collect(calls, &text)
 	if err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	if callIndex >= 0 {
 		call := &result.Output[callIndex]
-		return searchProposal(call.Name, []byte(call.Arguments))
+		return calls.parseCall(call.CallID, call.Name, []byte(call.Arguments))
 	}
 	return completed(&text)
 }
@@ -598,12 +696,10 @@ type responseStreamCall struct {
 }
 
 func (c *responseStreamCall) identify(index *int, id, callID, name string) bool {
-	if index != nil {
-		if *index < 0 || c.index != nil && *index != *c.index {
-			return false
-		}
-		c.index = index
+	if index == nil || *index < 0 || c.index != nil && *index != *c.index {
+		return false
 	}
+	c.index = index
 	if !mergeCallField(&c.id, id) || !mergeCallField(&c.callID, callID) || !mergeCallField(&c.name, name) {
 		return false
 	}
@@ -623,11 +719,11 @@ func mergeCallField(field *string, value string) bool {
 }
 
 func (c *responseStreamCall) matchesArguments(args string) bool {
-	return len(args) <= maxFindArgs && (c.args.Len() == 0 || c.args.String() == args) &&
+	return len(args) <= maxNativeArgs && (c.args.Len() == 0 || c.args.String() == args) &&
 		(!(c.argsDone || c.itemDone) || c.finalArgs == args)
 }
 
-func readStream(ctx context.Context, body io.Reader, search bool, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (string, error) {
+func readStream(ctx context.Context, body io.Reader, calls *nativeTurn, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (TextOutput, error) {
 	var call responseStreamCall
 	var text strings.Builder
 	err := scanEvents(body, func(data []byte) (bool, error) {
@@ -652,15 +748,20 @@ func readStream(ctx context.Context, body io.Reader, search bool, configuredCap 
 				break
 			}
 			item := &event.Item
-			if !search || item.Type != "function_call" || item.Name != findPathTool || call.itemDone ||
-				!call.identify(event.OutputIndex, item.ID, item.CallID, item.Name) {
+			if item.Type != "function_call" || call.itemDone || !agent.ValidCallID(item.ID) ||
+				!agent.ValidCallID(item.CallID) || !call.identify(event.OutputIndex, item.ID, item.CallID, item.Name) {
 				return false, ErrUncertain
 			}
+			if !calls.offers(item.Name) {
+				return false, errUnsolicitedCall
+			}
 			if event.Type == "response.output_item.added" {
-				if call.added || call.argsDone || call.args.Len() != 0 || len(item.Arguments) > maxFindArgs {
+				if call.added || call.argsDone || len(item.Arguments) > maxNativeArgs ||
+					(item.Status != "" && item.Status != "in_progress") {
 					return false, ErrUncertain
 				}
 				call.added = true
+				call.args.WriteString(item.Arguments)
 			} else {
 				if (item.Status != "" && item.Status != "completed") || !call.matchesArguments(item.Arguments) {
 					return false, ErrUncertain
@@ -668,12 +769,15 @@ func readStream(ctx context.Context, body io.Reader, search bool, configuredCap 
 				call.itemDone, call.finalArgs = true, item.Arguments
 			}
 		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
-			if !search || call.argsDone || call.itemDone ||
+			if !calls.enabled() {
+				return false, errUnsolicitedCall
+			}
+			if !call.added || call.argsDone || call.itemDone || !agent.ValidCallID(event.ItemID) ||
 				!call.identify(event.OutputIndex, event.ItemID, "", event.Name) {
 				return false, ErrUncertain
 			}
 			if event.Type == "response.function_call_arguments.delta" {
-				if event.Delta == nil || len(*event.Delta) > maxFindArgs-call.args.Len() {
+				if event.Delta == nil || len(*event.Delta) > maxNativeArgs-call.args.Len() {
 					return false, ErrUncertain
 				}
 				call.args.WriteString(*event.Delta)
@@ -690,7 +794,7 @@ func readStream(ctx context.Context, body io.Reader, search bool, configuredCap 
 			return false, appendDelta(ctx, &text, *event.Delta, onDelta)
 		case "response.completed":
 			usage.capture(event.Response.Usage, usageResponses)
-			if event.Response.Status != "" && event.Response.Status != "completed" {
+			if (event.Response.Status != "" && event.Response.Status != "completed") || event.Response.Error.Code != "" {
 				return false, ErrUncertain
 			}
 			if err := checkOutputTokens(event.Response.Usage, configuredCap); err != nil {
@@ -700,15 +804,15 @@ func readStream(ctx context.Context, body io.Reader, search bool, configuredCap 
 			if text.Len() == 0 {
 				missingText = &text
 			}
-			index, err := event.Response.collect(search, missingText)
+			index, err := event.Response.collect(calls, missingText)
 			if err != nil {
 				return false, err
 			}
 			if index >= 0 {
 				// Compatible providers may send the completed call only here.
 				item := &event.Response.Output[index]
-				if item.Name != findPathTool || !call.identify(&index, item.ID, item.CallID, item.Name) ||
-					!call.matchesArguments(item.Arguments) {
+				if !agent.ValidCallID(item.CallID) || (call.seen && item.ID == "") ||
+					!call.identify(&index, item.ID, item.CallID, item.Name) || !call.matchesArguments(item.Arguments) {
 					return false, ErrUncertain
 				}
 				call.itemDone, call.finalArgs = true, item.Arguments
@@ -727,23 +831,27 @@ func readStream(ctx context.Context, body io.Reader, search bool, configuredCap 
 				}
 			}
 			return false, fmt.Errorf("%w: provider reported a stream failure", ErrUncertain)
+		default:
+			if strings.Contains(event.Type, "_call") || strings.Contains(event.Type, "mcp_approval") {
+				return false, ErrUncertain
+			}
 		}
 		return false, nil
 	})
 	if err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	if call.itemDone {
-		return searchProposal(call.name, []byte(call.finalArgs))
+		return calls.parseCall(call.callID, call.name, []byte(call.finalArgs))
 	}
 	return completed(&text)
 }
 
 func outputLimit() error { return fmt.Errorf("%w: %w", ErrUncertain, ErrOutputLimit) }
 
-func completed(text *strings.Builder) (string, error) {
+func completed(text *strings.Builder) (TextOutput, error) {
 	if text.Len() == 0 {
-		return "", fmt.Errorf("%w: provider returned no text", ErrUncertain)
+		return TextOutput{}, fmt.Errorf("%w: provider returned no text", ErrUncertain)
 	}
-	return text.String(), nil
+	return TextOutput{Text: text.String()}, nil
 }

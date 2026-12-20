@@ -109,6 +109,7 @@ func (s service) enroll(ctx context.Context, root *os.Root, allowed func() bool)
 		return Account{}, ErrBinding
 	}
 	a := Account{Account: firstAccount, Mode: g.Mode, URL: g.URL, Identity: identity, Models: names, Labels: labels, Status: "ready"}
+	a.LocalFind = p.allowsPathSearch()
 	a.Binding = bind(p, current, a)
 	return a, nil
 }

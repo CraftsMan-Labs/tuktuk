@@ -23,18 +23,19 @@ type Checkpoint struct {
 type Task struct {
 	ID string `json:"id"`
 	Checkpoint
-	Until      string         `json:"until,omitempty"`
-	ParentID   string         `json:"parentId,omitempty"`
-	Review     *Review        `json:"review,omitempty"`
-	Approval   *Approval      `json:"approval,omitempty"`
-	Children   []string       `json:"children,omitempty"`
-	Join       string         `json:"join,omitempty"`
-	WinnerID   string         `json:"winnerId,omitempty"`
-	Effect     *effect.Intent `json:"effect,omitempty"`
-	IntentSeq  int            `json:"intentSeq,omitzero"`
-	Model      *ModelPreview  `json:"model,omitempty"`
-	Output     *string        `json:"output,omitempty"`
-	OutputKind string         `json:"outputKind,omitempty"`
+	Until      string              `json:"until,omitempty"`
+	ParentID   string              `json:"parentId,omitempty"`
+	Review     *Review             `json:"review,omitempty"`
+	Approval   *Approval           `json:"approval,omitempty"`
+	Children   []string            `json:"children,omitempty"`
+	Join       string              `json:"join,omitempty"`
+	WinnerID   string              `json:"winnerId,omitempty"`
+	Effect     *effect.Intent      `json:"effect,omitempty"`
+	IntentSeq  int                 `json:"intentSeq,omitzero"`
+	Model      *ModelPreview       `json:"model,omitempty"`
+	Output     *string             `json:"output,omitempty"`
+	OutputKind string              `json:"outputKind,omitempty"`
+	ToolCalls  []agent.Observation `json:"toolCalls,omitempty"`
 }
 
 type task struct {
@@ -52,6 +53,7 @@ type task struct {
 	model          *modelState
 	output         *string
 	outputKind     string
+	toolCalls      []agent.Observation
 }
 type Approval struct {
 	StepID      string `json:"stepId"`
@@ -143,7 +145,10 @@ func (r *run) execute(t *task, expiredAt *time.Time) (change, bool) {
 		return c, true
 	case "agent":
 		c := t.change("agent.requested", Checkpoint{"waiting", s.ID, "model"})
-		c.Prompt = r.plan.AgentProtocol.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)
+		c.Prompt = s.Prompt
+		if !s.Chat {
+			c.Prompt = r.plan.AgentProtocol.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)
+		}
 		return c, true
 	case "end":
 		kind := "completed"
@@ -182,7 +187,8 @@ func (r *run) replay(event store.Event) error {
 		t.recoverEffect = true
 	}
 	r.install(event, expected)
-	if expected.Kind == "model.intent" || expected.Kind == "agent.intent" || expected.Kind == "agent.observed" || expected.Kind == "agent.approved" {
+	switch expected.Kind {
+	case "model.intent", "agent.intent", "agent.observed", "agent.approved", "agent.find_decided", "agent.find_finished":
 		t.model.recovered = true
 	}
 	return nil
@@ -215,7 +221,8 @@ func (r *run) expected(t *task, c change) (change, bool) {
 	case "agent.accepted", "agent.declined", "agent.revised":
 		return r.agentReview(t, c.Actor, c.reviewRequest())
 	case "agent.intent", "agent.observed", "agent.completed", "agent.failed", "agent.uncertain", "agent.paused",
-		"agent.proposed", "agent.approved", "agent.rejected", "agent.drafted":
+		"agent.proposed", "agent.approved", "agent.rejected", "agent.drafted",
+		"agent.find", "agent.find_decided", "agent.find_finished":
 		return r.expectedAgent(t, s, c)
 	}
 	if expected, ok := r.control(t); ok {
@@ -264,7 +271,10 @@ func (r *run) install(event store.Event, c change) {
 		r.modelAttempts++
 		t.attemptOrdinal = r.modelAttempts
 	case "agent.completed", "agent.accepted":
-		t.outputKind = "agent"
+		t.outputKind = ""
+		if !r.plan.Steps[t.StepID].Chat {
+			t.outputKind = "agent"
+		}
 	case "model.completed":
 		t.outputKind = ""
 	}
@@ -329,7 +339,7 @@ func (r *run) updateStatus() {
 		return
 	}
 	for _, t := range r.tasks {
-		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model" || t.Phase == "workspace" || t.Phase == "answer") && !t.Blocked()) {
+		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model" || t.Phase == "workspace" || t.Phase == "answer" || t.Phase == "find") && !t.Blocked()) {
 			r.Status = "pending"
 			return
 		}

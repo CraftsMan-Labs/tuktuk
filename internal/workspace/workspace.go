@@ -32,6 +32,7 @@ const truncated = "\n[truncated]"
 const (
 	readFile      = "read_file"
 	search        = "search"
+	find          = "find"
 	goDiagnostics = "go_diagnostics"
 	editFile      = "edit_file"
 	runCheck      = "run_check"
@@ -68,7 +69,7 @@ type Proposal struct {
 
 func IsTool(name string) bool {
 	switch name {
-	case readFile, search, goDiagnostics, editFile, runCheck:
+	case readFile, search, find, goDiagnostics, editFile, runCheck:
 		return true
 	default:
 		return false
@@ -76,7 +77,7 @@ func IsTool(name string) bool {
 }
 
 func (g Grant) Valid() bool {
-	if len(g.ID) == 0 || len(g.ID) > 64 || len(g.Files) == 0 || len(g.Files) > maxFiles || len(g.Tools) == 0 || len(g.Tools) > 5 {
+	if len(g.ID) == 0 || len(g.ID) > 64 || len(g.Files) == 0 || len(g.Files) > maxFiles || len(g.Tools) == 0 || len(g.Tools) > 6 {
 		return false
 	}
 	for i := range len(g.ID) {
@@ -100,12 +101,16 @@ func (g Grant) Valid() bool {
 	return g.Check == nil
 }
 
-// Allows checks the requested workspace permissions without requiring a grant
-// for pure tools, which are authorized independently.
+// Allows checks the requested workspace permissions. Pure tools and operator
+// Find are authorized independently and cannot be part of a workspace grant.
 func (g Grant) Allows(tools []string) bool {
 	for _, tool := range tools {
-		if tool != "calculate" && tool != "text_stats" && (!IsTool(tool) || !slices.Contains(g.Tools, tool)) {
-			return false
+		switch tool {
+		case "calculate", "text_stats", "find_path":
+		default:
+			if !IsTool(tool) || !slices.Contains(g.Tools, tool) {
+				return false
+			}
 		}
 	}
 	return true
@@ -152,8 +157,28 @@ func ValidInput(tool, input string) bool {
 		return ok
 	case search:
 		return input != "" && len(input) <= maxInputBytes && utf8.ValidString(input) && textControlsOK(input)
+	case find:
+		_, ok := parseGlob(input)
+		return ok
 	case readFile, goDiagnostics, runCheck:
 		return validPath(input)
+	default:
+		return false
+	}
+}
+
+// ValidReadResult checks the shape of a recorded read without accessing files.
+func ValidReadResult(tool, input, result string) bool {
+	if len(result) > MaxResultBytes {
+		return false
+	}
+	switch tool {
+	case find:
+		pattern, ok := parseGlob(input)
+		return ok && pattern.validResult(result)
+	case readFile, search, goDiagnostics:
+		// Keep the recorded v1 text checks unchanged for old journals.
+		return ValidInput(tool, input) && strings.IndexByte(result, 0) < 0
 	default:
 		return false
 	}
@@ -212,16 +237,26 @@ func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (r
 	}
 	path := input
 	var old, replacement string
-	if tool == editFile {
+	var glob relativeGlob
+	switch tool {
+	case editFile:
 		var ok bool
 		path, old, replacement, ok = EditFields(input)
 		if !ok {
 			return "", nil, errInput
 		}
-	} else if !ValidInput(tool, input) {
-		return "", nil, errInput
+	case find:
+		var ok bool
+		glob, ok = parseGlob(input)
+		if !ok {
+			return "", nil, errInput
+		}
+	default:
+		if !ValidInput(tool, input) {
+			return "", nil, errInput
+		}
 	}
-	if tool != search && !slices.Contains(g.Files, path) {
+	if tool != search && tool != find && !slices.Contains(g.Files, path) {
 		return "", nil, errNotGranted
 	}
 	s, err := openStage(root, g.ID)
@@ -229,8 +264,12 @@ func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (r
 		return "", nil, err
 	}
 	defer s.root.Close()
-	if tool == search {
+	switch tool {
+	case search:
 		result, err := searchFiles(ctx, s, g.Files, []byte(input))
+		return result, nil, err
+	case find:
+		result, err := findPaths(ctx, s, g.Files, glob)
 		return result, nil, err
 	}
 	data, err := s.read(ctx, path, tool == editFile)

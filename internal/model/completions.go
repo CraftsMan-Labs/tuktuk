@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+
+	"tuktuk/internal/agent"
 )
 
 type completionRequest struct {
@@ -16,7 +18,8 @@ type completionRequest struct {
 	Stream        bool                     `json:"stream"`
 	MaxTokens     int                      `json:"max_tokens"`
 	StreamOptions *completionStreamOptions `json:"stream_options,omitzero"`
-	Tools         jsontext.Value           `json:"tools,omitzero"`
+	Tools         []wireTool               `json:"tools,omitempty"`
+	Parallel      *bool                    `json:"parallel_tool_calls,omitempty"`
 }
 
 type completionStreamOptions struct {
@@ -24,7 +27,7 @@ type completionStreamOptions struct {
 }
 
 type completionCall struct {
-	Index    *int   `json:"index"`
+	Index    *int   `json:"index,omitempty"`
 	ID       string `json:"id"`
 	Type     string `json:"type"`
 	Function struct {
@@ -33,9 +36,8 @@ type completionCall struct {
 	} `json:"function"`
 }
 
-func (c completionCall) valid(stream bool) bool {
-	return (c.Index == nil && !stream || c.Index != nil && *c.Index == 0) &&
-		(c.Type == "" || c.Type == "function")
+func (c completionCall) atFirstIndex(stream bool) bool {
+	return c.Index == nil && !stream || c.Index != nil && *c.Index == 0
 }
 
 type completionPart struct {
@@ -64,45 +66,44 @@ func (c completion) valid(cap int) bool {
 		(len(c.Choices) == 0 || len(c.Choices) == 1 && c.Choices[0].Index == 0)
 }
 
-func readCompletion(body io.Reader, search bool, configuredCap int, usage *usageSample) (string, error) {
+func readCompletion(body io.Reader, calls *nativeTurn, configuredCap int, usage *usageSample) (TextOutput, error) {
 	var c completion
 	if err := readJSON(body, maxResponseBytes, &c); errors.Is(err, ErrOutputLimit) {
-		return "", outputLimit()
+		return TextOutput{}, outputLimit()
 	} else if err != nil {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	usage.capture(c.Usage, usageCompletions)
 	if !c.valid(configuredCap) || len(c.Choices) != 1 {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	choice := c.Choices[0]
 	if choice.Message.Role != "assistant" || choice.Message.Legacy != nil ||
 		choice.Delta.Legacy != nil || len(choice.Delta.Calls) != 0 {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	if len(choice.Message.Content) > MaxOutputBytes {
-		return "", outputLimit()
+		return TextOutput{}, outputLimit()
 	}
 	switch choice.FinishReason {
 	case "tool_calls":
-		if search && len(choice.Message.Calls) == 1 {
+		if len(choice.Message.Calls) == 1 {
 			call := choice.Message.Calls[0]
-			if call.valid(false) {
-				return searchProposal(call.Function.Name, []byte(call.Function.Arguments))
+			if call.atFirstIndex(false) && call.Type == "function" {
+				return calls.parseCall(call.ID, call.Function.Name, []byte(call.Function.Arguments))
 			}
 		}
 	case "stop":
 		if len(choice.Message.Calls) == 0 && choice.Message.Content != "" {
-			return choice.Message.Content, nil
+			return TextOutput{Text: choice.Message.Content}, nil
 		}
 	}
-	return "", ErrUncertain
+	return TextOutput{}, ErrUncertain
 }
 
-func readCompletionStream(ctx context.Context, body io.Reader, search bool, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (string, error) {
+func readCompletionStream(ctx context.Context, body io.Reader, calls *nativeTurn, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (TextOutput, error) {
 	var name, arguments, text strings.Builder
 	var callID, finish string
-	var seenCall bool
 	err := scanEvents(body, func(data []byte) (bool, error) {
 		if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 			if finish == "" {
@@ -127,16 +128,22 @@ func readCompletionStream(ctx context.Context, body io.Reader, search bool, conf
 			return false, ErrUncertain
 		}
 		if len(choice.Delta.Calls) != 0 {
+			if !calls.enabled() {
+				return false, errUnsolicitedCall
+			}
 			call := choice.Delta.Calls[0]
-			if !search || len(choice.Delta.Calls) != 1 || !call.valid(true) ||
-				callID != "" && call.ID != "" && callID != call.ID ||
-				len(call.Function.Name) > len(findPathTool)-name.Len() ||
-				len(call.Function.Arguments) > maxFindArgs-arguments.Len() {
+			if len(choice.Delta.Calls) != 1 || !call.atFirstIndex(true) ||
+				len(call.Function.Name) > maxToolName-name.Len() ||
+				len(call.Function.Arguments) > maxNativeArgs-arguments.Len() {
 				return false, ErrUncertain
 			}
-			seenCall = true
-			if call.ID != "" {
+			if callID == "" {
+				if !agent.ValidCallID(call.ID) || call.Type != "function" {
+					return false, ErrUncertain
+				}
 				callID = call.ID
+			} else if call.ID != "" && call.ID != callID || call.Type != "" && call.Type != "function" {
+				return false, ErrUncertain
 			}
 			name.WriteString(call.Function.Name)
 			arguments.WriteString(call.Function.Arguments)
@@ -144,11 +151,11 @@ func readCompletionStream(ctx context.Context, body io.Reader, search bool, conf
 		switch choice.FinishReason {
 		case "":
 		case "stop":
-			if seenCall {
+			if callID != "" {
 				return false, ErrUncertain
 			}
 		case "tool_calls":
-			if !seenCall {
+			if callID == "" {
 				return false, ErrUncertain
 			}
 		default:
@@ -158,10 +165,10 @@ func readCompletionStream(ctx context.Context, body io.Reader, search bool, conf
 		return false, appendDelta(ctx, &text, choice.Delta.Content, onDelta)
 	})
 	if err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	if finish == "tool_calls" {
-		return searchProposal(name.String(), []byte(arguments.String()))
+		return calls.parseCall(callID, name.String(), []byte(arguments.String()))
 	}
 	return completed(&text)
 }

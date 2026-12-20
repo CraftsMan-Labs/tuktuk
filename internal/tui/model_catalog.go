@@ -62,7 +62,14 @@ func (c *catalog) addAccounts(accounts []model.Account) {
 			continue
 		}
 		for _, name := range acct.Models {
-			add(destination{acct.Account, name, acct.Binding, acct.Mode, acct.Identity, acct.URL, acct.Labels[name]})
+			d := destination{
+				account: acct.Account, name: name, binding: acct.Binding, mode: acct.Mode,
+				identity: acct.Identity, url: acct.URL, label: acct.Labels[name], localFind: acct.LocalFind,
+			}
+			if grant, ok := acct.Workspaces[name]; ok && acct.Mode == "local" {
+				d.grant = &grant
+			}
+			add(d)
 		}
 	}
 }

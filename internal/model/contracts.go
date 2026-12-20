@@ -13,10 +13,9 @@ import (
 	"tuktuk/internal/plan"
 )
 
-// TextRequest submits exactly one prompt to the named approved account/model.
-// The prompt is already assembled using the run's pinned protocol. Agent
-// context carries its original data for grant checks and inspection, not for
-// provider serialization.
+// TextRequest submits exactly one turn to the named approved account/model.
+// Workflows carry their pinned text protocol. Native chat carries the original
+// encoded conversation and a separate history of correlated tool calls.
 type TextRequest struct {
 	Account, Model, Binding, Prompt string
 	Chat                            bool
@@ -38,7 +37,10 @@ type AgentContext struct {
 	MaxTurns  int
 }
 
-type TextOutput struct{ Text string }
+type TextOutput struct {
+	Text string
+	Call *agent.Observation
+}
 
 type contractID struct {
 	kind    string
@@ -122,15 +124,15 @@ func validateTextInput(input TextRequest) error {
 	if !validPrompt(input.Prompt, plan.MaxModelPromptBytes) {
 		return errContractInput
 	}
-	if input.Chat && input.Agent != nil {
-		return errContractInput
-	}
 	if input.MaxOutputTokens < 0 || input.MaxOutputTokens > maxOutputTokens {
 		return ErrTokenCap
 	}
 	a := input.Agent
 	if a == nil {
 		return nil
+	}
+	if input.Chat {
+		return validateNativeContext(input)
 	}
 	if !validPrompt(a.Goal, agent.MaxGoalBytes) || len(a.History) >= agent.MaxTurns {
 		return errContractInput
@@ -152,7 +154,7 @@ func validateTextInput(input TextRequest) error {
 				return errContractInput
 			}
 		}
-		if len(o.Result) > MaxOutputBytes || !utf8.ValidString(o.Result) {
+		if o.CallID != "" || len(o.Result) > MaxOutputBytes || !utf8.ValidString(o.Result) {
 			return errContractInput
 		}
 	}
@@ -164,6 +166,13 @@ func validPrompt(text string, limit int) bool {
 }
 
 func validateTextOutput(output TextOutput) error {
+	if o := output.Call; o != nil {
+		if output.Text != "" || o.Result != "" || o.Feedback != "" ||
+			!agent.ValidCallID(o.CallID) || !agent.ValidNativeInput(o.Tool, o.Input) {
+			return invalidTextOutput()
+		}
+		return nil
+	}
 	if len(output.Text) > MaxOutputBytes {
 		return outputLimit()
 	}

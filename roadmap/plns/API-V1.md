@@ -30,10 +30,10 @@ These paths are relative to `/api/v1`. Send JSON objects in request bodies. Unkn
 | `POST /models/custom` | Bearer only. Send `account`, `mode` (`custom`, `custom-responses` or `anthropic`), base `url`, `models` (array of exact IDs) and `key` in a JSON body. `204` adds a private account without discovery. `403` for disabled access, `409` for an existing name or unusable config, `413` for a request or new config over 64 KiB. |
 | `POST /models/login` | `account`; `{ "url": "…" }` for completing provider sign-in. |
 | `POST /models/logout` | `account`; `204`. |
-| `POST /chat` | Bearer only. `account`, `model`, `commandId`, `prompt` (JSON-encoded alternating user and assistant strings ending with a user). Pins one chat run without dispatch. |
+| `POST /chat` | Bearer only. `account`, `model`, `commandId`, `prompt` (JSON-encoded alternating user and assistant strings ending with a user); optional `tools` and `maxTurns`. [Pins a preview](#pin-and-authorize-a-chat-run) without dispatch. |
 | `POST /sessions` | Same preview as `/chat`. Requires `Content-Type: application/json` and `X-TukTuk-Chat: 1`. Supports authenticated same-origin browsers. |
 | `GET /sessions` | Page of completed chat checkpoints. Each item has `id`, `created`, `account`, `model`, `title` and `turns`. |
-| `GET /sessions/{id}` | A completed chat checkpoint with `messages` and the original `binding`. No login or model discovery. A missing or unfinished checkpoint returns `404`. |
+| `GET /sessions/{id}` | A completed chat checkpoint with `messages`, the original `binding` and optional `toolCalls` from this run. No login or model discovery. A missing or unfinished checkpoint returns `404`. |
 | `GET /activity` | Page of active tasks. Each item has `id` (run), `taskId`, `planId`, `stepId`, `phase` and `decision`. Use `decisions=1` for reviews only. |
 | `GET /runs` | Array of run summaries, newest first. A summary includes `id`, `planId`, `status`, `created` and, when present, `connector`. |
 | `POST /runs` | `planId`, `input` (object), `commandId`; returns a run view. |
@@ -54,13 +54,37 @@ Successful JSON responses use `200` and `Content-Type: application/json`. A succ
 
 `GET /sessions` and `GET /activity` return `{ "items": [], "more": false }` when empty. Use `limit` (1–100, default 30), `offset` (nonnegative, default 0) and `q` (up to 256 UTF-8 bytes). Results are newest first. Search terms can contain private text. Do not log query strings. Refresh from offset zero after changes. An activity item is not an approval: fetch the current run before reviewing or acting.
 
-Each completed chat run is a checkpoint, not an open provider connection. To branch, copy only complete message pairs through the chosen turn, append the next user message and pin a new run. Match the original account, model and binding before continuing. The encoded prompt must fit 16 KiB. Never treat a saved binding as a grant.
-
-For a live reply, add `?summary=1&stream=1` to `POST /runs/{id}/model`. Check the response type. Providers without deltas and replays return the ordinary JSON view. `application/x-ndjson` delivers provisional `{"delta":"..."}` records followed by a terminal `{"view":...}` or `{"error":"..."}`. Only the completed view's recorded task output is a reply. A disconnected stream, terminal error or missing view leaves the outcome unconfirmed. Inspect the run before retrying. A disconnect does not cancel an accepted command.
-
-Ordinary chat authorizes one model request. In deployments that allow local search, TukTuk may offer a compatible provider the `find_path` function (`kind` and `name` only) for lookup-related prompts. A valid completed call is recorded as a `/find` proposal, not executed. Never act on streaming deltas. The terminal and browser handle direct `/find [folder|file|any] NAME` and clear requests such as “find the folder called gummy in this machine” locally, without starting a chat run. See [local search](#unversioned-local-search) for the separate approval and request.
-
 Use a fresh `commandId` for a new action. Identical previously accepted starts resolve to the same run; identical signals return `duplicate`, even after completion. Other commands may report `409` after a successful commit consumed the targeted decision. If you resend a command, reuse the original ID and body. Do not mint a new ID to retry an uncertain outcome. A `507` can occur during execution: read the run before retrying rather than assuming nothing was committed.
+
+## Pin and authorize a chat run
+
+A chat run pins the conversation up to its last user question. `prompt` is a JSON string containing a JSON array of alternating user and assistant strings; it must end with a user and fit 16 KiB encoded. Omit `tools` and `maxTurns` for one text-only model request. To opt in, send a nonempty `tools` list and `maxTurns` from 2 to 8. For example, send this to `POST /api/v1/chat` with bearer authentication, or to `POST /api/v1/sessions` with the headers above:
+
+```json
+{"account":"lab","model":"demo","commandId":"chat-1","prompt":"[\"Use calculate to multiply 123 by 37.\"]","tools":["calculate"],"maxTurns":4}
+```
+
+The bundled clients offer `calculate`, `text_stats`, `find_path` if the account preview has `localFind: true`, then the allowed staged read tools in grant order. Use `workspaces[model]` on the ready account preview for a local grant's ID, paths and tool list. Never derive access from a previous run or the prompt. Review the exact account, model, binding, prompt, ordered tools, granted paths and maximum inference requests before authorizing.
+
+Verify a fresh preview: `task.model.prompt` must equal the original encoded prompt byte for byte. A native chat run has `task.model.agent.turn: 1`, empty history (possibly omitted), and exactly the requested `maxTurns` and ordered `tools`. There must be no authorized workspace yet. Submit `taskId`, the preview's `task.model.seq` as `seq`, the selected account's `binding` and a fresh `commandId` to `POST /api/v1/runs/{id}/model`. For tools, send the pinned total `maxTurns`; send the reviewed `workspace` grant ID only when staged tools are included. Pinning the preview alone calls no model and grants no workspace access.
+
+Each committed request intent spends an attempt, even if no reply arrives. The model can finish early; otherwise it can select one native tool per attempt until the last, which accepts text only. A budget of four allows at most three tools and four inference requests. This is not a token or currency limit. Tools can neither change the binding nor widen a grant. The server rechecks authority before dispatch. Unsupported, unsolicited or malformed calls do not execute. There is no automatic retry, provider fallback or execution of printed JSON or slash commands. Non-chat `agent` steps keep their [existing text protocol](../../README.md#run-a-bounded-agent).
+
+| Native tool | Arguments | Authority and result |
+| --- | --- | --- |
+| `calculate`, `text_stats` | `{"input":"…"}` | Bounded integer arithmetic or text counts. |
+| `find` | `{"pattern":"**/*.go"}` | Relative path glob against staged grant entries only. Supports `*`, `?`, character classes and `**` as a path segment. A bare pattern matches basenames at any depth; a trailing `/` matches only ancestor directories of granted files. Patterns are limited to 512 bytes. No host walk. |
+| `read_file`, `go_diagnostics` | `{"path":"add.go"}` | Granted relative path. Returns bounded text or Go syntax diagnostics. |
+| `search` | `{"query":"synthetic text"}` | Literal text search across granted staged files. Returns paths, line numbers and matching lines. |
+| `find_path` | `{"kind":"folder","name":"gummy"}` | [Pauses for a private lookup decision](#decide-a-chat-lookup). Only a fixed status goes back to the model. |
+
+Staged reads require the exact local model's workspace grant and have [workspace limits](../../README.md#workspace-limits-and-trust), including at most 32 files and 4,096 result bytes. Compute and staged observations can appear in plaintext in the journal and are eligible for transmission to the same provider during the run, subject to inspection. Chat cannot request edits, checks or arbitrary execution.
+
+For live text, add `?summary=1&stream=1` to `POST /api/v1/runs/{id}/model`. Check the response type. Providers without deltas and replays can return the ordinary JSON view. `application/x-ndjson` can deliver provisional `{"delta":"..."}` and committed `{"tool":{...}}` records before a terminal `{"view":...}` or `{"error":"..."}`. A `tool` record contains one observation; clear provisional text at this boundary and reconcile tool rows with the terminal view. A terminal view may still be waiting for a Find decision. Only recorded task output is the final reply; never interpret a delta as action or authorization. A disconnected stream, terminal error or missing view leaves the outcome unconfirmed. Inspect the run; a disconnect does not cancel an accepted command.
+
+Completed calls appear in `task.toolCalls` (and in the corresponding entry in `tasks`) and in the completed checkpoint's `toolCalls`. An observation has `tool`, `input`, `result` and a provider `callId` (1–128 bytes, ASCII letters, digits, `_`, `-`, `.` or `:`). `input` is the selected scalar argument, except that `find_path` stores the JSON-encoded kind and name. Display these records as literal tool rows, separate from `messages`, before the final assistant message. A checkpoint exposes the tool calls of its run only. Do not insert observations into the next encoded prompt.
+
+Each completed chat run is a checkpoint, not an open provider connection. To branch, copy only complete message pairs through the chosen turn, append the next user message and pin a new run. Match the original account, model and binding before continuing. A saved binding is not a grant.
 
 ## Run views and event cursors
 
@@ -89,15 +113,35 @@ The workspace uses `POST /api/ui/deliver/{source}` with operator authentication 
 
 ## Unversioned local search
 
-`POST /api/ui/find` runs one read-only lookup on the Linux server. It requires `Authorization: Bearer <operator code>`; a browser cookie alone is not enough. Before sending the request, show the exact kind and name and require the operator to choose **Home** or **Machine**, or cancel. Do not infer a scope from the prompt or accept one from a model. Never include the operator code in a prompt.
+`POST /api/ui/find` requires `Authorization: Bearer <operator code>`; a browser cookie alone is not enough. It accepts two distinct request bodies: a direct operator lookup, or a [decision on a pending chat lookup](#decide-a-chat-lookup). Never preselect a scope or infer one from a prompt. Keep the credential in the authorization header, not the transcript, request body or model prompt.
 
-Local search is available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles deny the endpoint and do not expose the `find_path` schema to providers.
+### Direct operator lookup
+
+A client opens direct review only for an explicit operator command such as `/find folder gummy`. Review the kind and name and choose **Home** or **Machine**, or dismiss the review. A direct lookup creates no run and makes no provider call. Local scans are available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles deny scans and omit `find_path` from provider schemas.
 
 Send a JSON object such as `{"kind":"folder","name":"gummy","scope":"machine"}`. `kind` is `folder`, `file` (regular files) or `any`. `name` is one printable UTF-8 base name of at most 255 bytes, with no `/` or surrounding whitespace; `.` and `..` are not names. Matching is case-insensitive and literal, with no wildcard expansion. `scope` is `home` (the server user’s home directory, not `TUKTUK_HOME`) or `machine` (from `/`, excluding `/proc`, `/sys`, `/dev` and `/run`). The search respects filesystem permissions, skips symlink entries and does not read file contents.
 
-Success returns `200` with `{"text":"…"}` for display to the local operator. Results can be partial due to skipped directories or the limits of 45 seconds, 10 million entries and 20 exact matches. Do not treat no matches as proof of absence. A lookup creates no run, adds no results or paths to chat history and makes no provider call or follow-up model request. Keep `text` out of subsequent model prompts.
+Success returns `200` with `{"text":"…"}`. Display it as plain text with control characters escaped, not as Markdown. Results can be partial due to skipped directories or the limits of 45 seconds, 10 million entries and 20 exact matches. Do not treat no matches as proof of absence. To stop a direct lookup, abort the HTTP request and discard any late response.
 
-Expect `400` for invalid JSON or arguments, `401` without a valid bearer, `403` in `restricted` or `air-gapped` profiles, `413` for a body over 2 KiB, `429` if another lookup is running, and `503` if the server cannot determine its home directory for a home search. The audit records the `local.find` action and HTTP outcome, not the search body or results.
+The clients keep up to eight recent local searches inline, in memory only. Clear them when starting a new chat, branching, resuming or switching conversations or model/account targets, but not when selecting the first model. Direct request text, review data and results never enter model prompts, saved chat history, sessions, runs or workflows.
+
+Expect `400` for invalid JSON or arguments, `401` without a valid bearer, `403` for blocked scans, `413` for a body over 2 KiB, `429` if another lookup is running, and `503` if the server cannot determine its home directory for a direct home search. The audit records the `local.find` action and HTTP outcome, not the search body or results.
+
+### Decide a chat lookup
+
+When `task.phase` is `find`, render the pending `task.model.agent.find` observation as a review. Show the exact kind and name from its JSON-encoded `input`. The model cannot select the scope. Read the path-search sequence from `task.model.seq`, not `lastSeq`. A pending review survives disconnect and restart; fetching it does not run a search. Submit a decision to the same unversioned route with a bearer and this body:
+
+```json
+{"runId":"run-id","taskId":"task-id","seq":7,"commandId":"find-1","scope":"home"}
+```
+
+Copy the actual run and task IDs and review sequence. `scope` is `home`, `machine` or `reject`. Do not send a name, kind or root; the server resolves the pinned call. `reject` declines without scanning and can clear a pending review even in a locked deployment. To stop the entire run instead, use the existing cancel command. Closing the review is not a decision.
+
+The response is ordinary JSON `{ "text": "…", "view": … }`; `?summary=1` omits historical events from the view. The decision can continue inference within the original budget. Its recorded observation is a fixed non-disclosing status: privately shown to the operator, declined or incomplete. The journal retains the decision enum for command deduplication, not the resolved root, match paths or match counts. None of these data reach the model. The first response can include partial private text on an incomplete scan; a rejection, identical replay or scan without usable output returns empty text. A replay returns the current view without rescanning or dispatching inference. Stale or conflicting decisions return `409`.
+
+A deployment profile that blocks scanning rejects approval and leaves the review pending. After recording an approval, the server checks the live account binding before scanning. A changed binding before or during a scan prevents scanning or suppresses disclosure and records an incomplete result. Inference does not resume without fresh consent under the original binding.
+
+Keep any returned text only in client memory; do not log it, save it or place it in a model prompt. After an interrupted response, inspect the run instead of resubmitting to recover matches. A restart never reruns an accepted scan; if execution was interrupted, review the recorded outcome and authorize any remaining inference separately.
 
 ## Verify an upgrade and retain a rollback pair
 

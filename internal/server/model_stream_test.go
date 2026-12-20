@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/home"
 	"tuktuk/internal/model"
@@ -202,5 +203,105 @@ func testChatModelStreaming(t *testing.T, mode string) {
 	}
 	if posts.Load() != 1 {
 		t.Fatalf("provider received %d calls, want one", posts.Load())
+	}
+}
+
+func TestNativeChatStreamsToolBeforeFinal(t *testing.T) {
+	root := contractHome(t)
+	released := make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	var posts atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/models":
+			io.WriteString(w, `{"data":[{"id":"demo"}]}`)
+		case "POST /v1/responses":
+			if posts.Add(1) == 1 {
+				io.WriteString(w, `{"status":"completed","usage":{"output_tokens":8},"output":[{"type":"function_call","id":"fc_1","call_id":"calc-1","name":"calculate","arguments":"{\"input\":\"6*7\"}","status":"completed"}]}`)
+				return
+			}
+			select {
+			case <-released:
+				io.WriteString(w, `{"status":"completed","usage":{"output_tokens":8},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"42"}]}]}`)
+			case <-r.Context().Done():
+			}
+		default:
+			t.Error(r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer provider.Close()
+	defer release()
+	if err := home.Atomic(root, "models.json", []byte(fmt.Sprintf(`{"accounts":{"lab":{"mode":"local","url":%q,"models":["demo"]}}}`, provider.URL+"/v1"))); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := contractHandler(t, root, pathSearchCode)
+	r := httptest.NewRequest(http.MethodGet, "/api/models", nil)
+	r.Header.Set("Authorization", "Bearer "+pathSearchCode)
+	var accounts []model.Account
+	w := contractResponse(t, h, r, http.StatusOK)
+	if err := json.Unmarshal(w.Body.Bytes(), &accounts); err != nil || len(accounts) != 1 {
+		t.Fatal("missing model account", err)
+	}
+	var preview engine.View
+	w = pathSearchRequest(h, "/api/chat?summary=1", `{"commandId":"tool-stream","account":"lab","model":"demo","prompt":"[\"Calculate six times seven\"]","tools":["calculate"],"maxTurns":2}`, "", pathSearchCode, nil)
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); w.Code != http.StatusOK || err != nil || len(preview.Tasks) != 1 || preview.Tasks[0].Model == nil {
+		t.Fatal("missing chat preview", w.Code, w.Body, err)
+	}
+	task := preview.Tasks[0]
+	body := fmt.Sprintf(`{"taskId":%q,"seq":%d,"binding":%q,"commandId":"authorize","maxTurns":2}`, task.ID, task.Model.Seq, accounts[0].Binding)
+	path := "/api/runs/" + preview.ID + "/model?summary=1&stream=1"
+	api := httptest.NewServer(h)
+	defer func() { release(); api.Close() }()
+	client := api.Client()
+	client.Timeout = 3 * time.Second
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, api.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	req.Header.Set("Authorization", "Bearer "+pathSearchCode)
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "application/x-ndjson" {
+		t.Fatal(res.Status, res.Header)
+	}
+	type frame struct {
+		Tool *agent.Observation `json:"tool"`
+		View *engine.View       `json:"view"`
+	}
+	lines := bufio.NewScanner(res.Body)
+	next := func() frame {
+		t.Helper()
+		var item frame
+		if !lines.Scan() {
+			t.Fatal("missing NDJSON record", lines.Err())
+		}
+		if err := json.Unmarshal(lines.Bytes(), &item); err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	first := next()
+	if first.View != nil || first.Tool == nil || first.Tool.Tool != "calculate" || first.Tool.CallID != "calc-1" || first.Tool.Result != "42" {
+		t.Fatal("missing live calculation", first)
+	}
+	release()
+	last := next()
+	if last.View == nil || last.View.Status != "completed" || last.Tool != nil || len(last.View.Tasks[0].ToolCalls) != 1 {
+		t.Fatal("missing terminal view with tool history", last)
+	}
+	if lines.Scan() || lines.Err() != nil {
+		t.Fatal("unexpected trailing stream record", lines.Text(), lines.Err())
+	}
+	w = pathSearchRequest(h, path, body, "", pathSearchCode, nil)
+	var replay engine.View
+	if err := json.Unmarshal(w.Body.Bytes(), &replay); w.Code != http.StatusOK || err != nil ||
+		w.Header().Get("Content-Type") != "application/json" || replay.LastSeq != last.View.LastSeq || posts.Load() != 2 {
+		t.Fatal("replay repeated tool delivery or model work", w.Code, w.Body, err)
 	}
 }

@@ -58,6 +58,7 @@ type Account struct {
 	Binding    string                     `json:"binding"`
 	Status     string                     `json:"status"`
 	Labels     map[string]string          `json:"labels,omitempty"`
+	LocalFind  bool                       `json:"localFind,omitempty"`
 	Workspaces map[string]workspace.Grant `json:"workspaces,omitempty"`
 }
 
@@ -197,6 +198,29 @@ func (s service) resolveBound(ctx context.Context, root *os.Root, p accountPolic
 	return a, bearer, nil
 }
 
+// CheckBinding revalidates the current account, model and grant without sending a turn.
+func CheckBinding(ctx context.Context, root *os.Root, account, name, binding string) error {
+	if !ValidBinding(binding) {
+		return ErrBinding
+	}
+	c, err := load(root)
+	if err != nil {
+		return err
+	}
+	g, err := c.allowed(account)
+	if err != nil {
+		return err
+	}
+	if !g.allows(name) {
+		return ErrNotAllowed
+	}
+	p := c.policy()
+	if _, _, err := providers.resolveBound(ctx, root, p, account, g, name, binding); err != nil {
+		return err
+	}
+	return checkCurrent(root, p, account, g)
+}
+
 func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, account string, g grant) (Account, string, error) {
 	a := Account{Account: account, Mode: g.Mode, URL: g.URL, Models: []string{}, Status: "unavailable"}
 	if err := p.checkGrant(g); err != nil {
@@ -266,6 +290,7 @@ func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, ac
 		return a, "", ErrNotAllowed
 	}
 	a.Models, a.Labels, a.Status = models, labels, "ready"
+	a.LocalFind = p.allowsPathSearch()
 	a.Binding = bind(p, g, a)
 	return a, bearer, nil
 }

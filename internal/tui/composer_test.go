@@ -97,7 +97,7 @@ func TestLiveTranscriptAnchorsScrollAndShowsActualExecution(t *testing.T) {
 	if a.scroll != anchor {
 		t.Fatal("a provisional update scrolled the user away from earlier context")
 	}
-	a.handle(key{name: "\x07"})
+	a.handle(key{name: "\x1d"})
 	frame := strings.Join(a.frame(), "\n")
 	for _, text := range []string{"streaming (not saved)", "Working", "• A list", "│ A quote", "code · sh", `\x1b]52;malicious\a \u202e`, a.chat.runID} {
 		if !strings.Contains(frame, text) {
@@ -107,7 +107,7 @@ func TestLiveTranscriptAnchorsScrollAndShowsActualExecution(t *testing.T) {
 	if strings.ContainsAny(frame, "\x1b\u202e") || len(a.chat.messages) != 2 || a.chat.messages[1] != "recorded" || a.busy() {
 		t.Fatal("unsafe transcript rendering or provisional output entered history")
 	}
-	a.handle(key{name: "\x07"})
+	a.handle(key{name: "\x1d"})
 	if strings.Contains(strings.Join(a.frame(), "\n"), a.chat.runID) {
 		t.Fatal("closing execution details left the run ID visible")
 	}

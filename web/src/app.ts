@@ -4,6 +4,7 @@ import { adapterNames, agentObservation, agentPromptTitle, checkEvidence, el, ev
   taskName, workspaceEvidence } from "./presentation.js";
 import { Timeline, type EventLink } from "./timeline.js";
 import { createChat } from "./chat.js";
+import { pendingChat } from "./chat-api.js";
 import { setupWorkspace } from "./workspace.js";
 import { modelEndpoint, setupProvider } from "./providers.js";
 import { openEnrollment } from "./enrollment.js";
@@ -23,6 +24,7 @@ const reviewHeading = (id: string) => `action-review-${id}`;
 const modelHeading = (id: string) => `model-heading-${id}`;
 const workspaceHeading = (id: string) => `workspace-heading-${id}`;
 const answerHeading = (id: string) => `answer-heading-${id}`;
+const findHeading = (id: string) => `find-heading-${id}`;
 const resolutionKey = (task: EffectTask, resolution: Resolution) => `resolve-${task.id}-${task.intentSeq}-${resolution}`;
 
 function runBadge(run: Summary, current?: Run) {
@@ -31,6 +33,8 @@ function runBadge(run: Summary, current?: Run) {
     if (current.tasks.some(pendingReview)) return badge("pending","Awaiting effect review");
     if (current.tasks.some(task => task.phase==="workspace")) return badge("pending","Awaiting workspace review");
     if (current.tasks.some(task => task.phase==="answer")) return badge("pending","Awaiting answer review");
+    if (current.tasks.some(task => task.phase==="find")) return badge("pending","Awaiting local search review");
+    if (current.tasks.some(task => task.phase==="find_apply")) return badge("running","Private local search in progress");
     if (current.tasks.some(task => task.phase==="model" && task.model?.agent)) return badge("pending","Awaiting agent authorization");
     if (current.tasks.some(task => task.phase==="model")) return badge("pending","Awaiting model authorization");
     if (current.tasks.some(task => task.approval)) return badge("pending","Awaiting approval");
@@ -52,6 +56,8 @@ function taskBadge(task: Task) {
         case "reconcile": return badge("pending","Awaiting effect resolution");
         case "review": return badge("pending","Awaiting effect review");
         case "workspace": return badge("pending","Awaiting workspace review");
+        case "find": return badge("pending","Awaiting local search review");
+        case "find_apply": return el("span","Private local search in progress","status waiting");
         case "answer": return badge("pending","Awaiting answer review");
         case "apply": return el("span","Workspace operation in progress","status waiting");
         case "model": return badge("pending",task.model?.agent
@@ -347,7 +353,7 @@ interface ModelCard {
 }
 const modelAttempts = new Map<string,ModelAttempt>();
 const modelKey = (runId: string, taskId: string) => `${runId}:${taskId}`;
-const workspaceTools: Record<string,true> = {read_file:true,search:true,go_diagnostics:true,edit_file:true,run_check:true};
+const workspaceTools: Record<string,true> = {find:true,read_file:true,search:true,go_diagnostics:true,edit_file:true,run_check:true};
 
 function workspaceGrant(account: ModelAccount | undefined, name: string) {
   const grants = account?.mode==="local" ? account.workspaces : undefined;
@@ -824,6 +830,36 @@ function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: Reado
     if (hasEffect(task)) card.append(effectCard(run,task));
     const model = models.get(task.id);
     if (model) card.append(model.panel);
+    if (run.planId === "chat" && task.phase === "find") {
+      const panel = el("section","","task-model task-find");
+      const heading = el("h4","Private local search");
+      heading.id = findHeading(task.id);
+      heading.tabIndex = -1;
+      panel.setAttribute("aria-labelledby",heading.id);
+      const review = el("button","Review local search","primary task-find-review");
+      review.type = "button";
+      review.dataset.focusKey = `${heading.id}-review`;
+      review.dataset.taskId = task.id;
+      review.onclick = () => {
+        const current = state.current;
+        const resumed = state.runRead === "ready" && current?.id === run.id && pendingChat(current);
+        if (!resumed || resumed.result.find.seq !== task.model?.seq) {
+          notice(Error("The local search review is no longer current. Check the run."));
+          return;
+        }
+        try {
+          if (chat.openFind(resumed)) showMode(true);
+        } catch (error) { notice(error); }
+      };
+      panel.append(heading,el("p","Continue in Conversations to approve or decline the exact search. Opening the review does not run it.","model-guidance"),review);
+      card.append(panel);
+    }
+    if (task.toolCalls?.length) {
+      const calls = el("details","","model-output");
+      calls.append(el("summary","Recorded tool calls"));
+      for (const call of task.toolCalls) calls.append(agentObservation(call));
+      card.append(calls);
+    }
     if (task.output!==undefined) {
       const output = el("section","","model-output");
       const agentOutput = task.outputKind==="agent";
@@ -841,7 +877,7 @@ function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: Reado
       cancel.dataset.focusKey = `cancel-${task.id}`;
       cancel.dataset.taskId = task.id;
       cancel.onclick = () => confirmCancellation(run,task);
-      if (run.planId !== "chat" || task.phase !== "model") actions.append(signalButton(run,task));
+      if (run.planId !== "chat") actions.append(signalButton(run,task));
       actions.append(cancel);
       card.append(actions);
     }
@@ -926,6 +962,9 @@ class RunDetail extends HTMLElement {
         if (awaitingModel && safeSequence(task.model.seq)) {
           open.set(task.model.seq,{taskId,heading:modelHeading(taskId),label:task.model.agent ? "Open agent request" : "Open model request"});
         }
+      }
+      if (task.phase === "find" && task.model && safeSequence(task.model.seq)) {
+        open.set(task.model.seq,{taskId,heading:findHeading(taskId),label:"Open local search review"});
       }
       if (task.model && (task.phase==="workspace" || task.phase==="apply" || task.phase==="answer")) {
         const previous = this.#models.get(taskId);
@@ -1040,6 +1079,7 @@ state.onRun = () => {
   get<RunDetail>("run-detail").render(state.current);
   get<RunInspector>("run-inspector").render(state.current);
   updateModelConfirmation();
+  if (state.runRead === "ready" && state.current) chat.runChanged(state.current);
 };
 state.onConnection = online => { get("#connection").textContent = online ? "Local server" : "Reconnecting"; };
 
@@ -1072,7 +1112,7 @@ function focusRun(id: string) {
   taskToFocus = undefined;
   let destination: HTMLElement | undefined;
   if (task) {
-    for (const heading of [reviewHeading,workspaceHeading,answerHeading,effectHeading,modelHeading,taskHeading]) {
+    for (const heading of [reviewHeading,workspaceHeading,answerHeading,findHeading,effectHeading,modelHeading,taskHeading]) {
       destination = document.getElementById(heading(task)) ?? undefined;
       if (destination) break;
     }

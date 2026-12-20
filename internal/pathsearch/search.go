@@ -3,6 +3,7 @@ package pathsearch
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"os"
@@ -19,19 +20,26 @@ type Query struct {
 	Name string `json:"name"`
 }
 
+const maxNameBytes = 255
+
 func (q Query) Valid() bool {
-	return (q.Kind == "folder" || q.Kind == "file" || q.Kind == "any") && q.Name != "" && len(q.Name) <= 255 &&
+	return (q.Kind == "folder" || q.Kind == "file" || q.Kind == "any") && q.Name != "" && len(q.Name) <= maxNameBytes &&
 		q.Name != "." && q.Name != ".." && !strings.Contains(q.Name, "/") && utf8.ValidString(q.Name) &&
 		strings.TrimSpace(q.Name) == q.Name && strings.IndexFunc(q.Name, func(r rune) bool { return !unicode.IsPrint(r) }) < 0
 }
 
-// Command is a proposal for the operator. It never grants a model access.
-func (q Query) Command() string {
-	name := q.Name
-	if strings.IndexFunc(name, func(r rune) bool { return r == '"' || unicode.IsSpace(r) }) >= 0 {
-		name = `"` + name + `"`
+// ParseQuery validates the exact compact JSON stored for an operator proposal.
+func ParseQuery(input string) (Query, bool) {
+	const maxQueryBytes = len(`{"kind":"folder","name":""}`) + 2*maxNameBytes
+	var q Query
+	if len(input) > maxQueryBytes || json.Unmarshal([]byte(input), &q, json.RejectUnknownMembers(true)) != nil || !q.Valid() {
+		return Query{}, false
 	}
-	return "/find " + q.Kind + " " + name
+	encoded, err := json.Marshal(q)
+	if err != nil || string(encoded) != input {
+		return Query{}, false
+	}
+	return q, true
 }
 
 const (
@@ -58,8 +66,15 @@ type search struct {
 }
 
 func Find(ctx context.Context, root string, q Query) string {
+	text, _ := FindResult(ctx, root, q)
+	return text
+}
+
+// FindResult reports whether the search finished without coverage or output
+// limits. Its text may contain private paths even when complete is false.
+func FindResult(ctx context.Context, root string, q Query) (text string, complete bool) {
 	if !q.Valid() || !filepath.IsAbs(root) {
-		return "Invalid local search."
+		return "Invalid local search.", false
 	}
 	root = filepath.Clean(root)
 	s := search{query: q, needle: strings.ToLower(q.Name), remaining: maxEntries}
@@ -69,10 +84,11 @@ func Find(ctx context.Context, root string, q Query) string {
 			s.limited = true
 			return s.result(root)
 		}
-		return "Cannot open the search root without following symlinks or exceeding permissions."
+		return "Cannot open the search root without following symlinks or exceeding permissions.", false
 	}
 	defer dir.Close()
 	s.walk(ctx, dir, root, 0, root == "/")
+	s.limited = s.limited || ctx.Err() != nil
 	return s.result(root)
 }
 
@@ -110,7 +126,7 @@ func openRoot(ctx context.Context, root string) (*os.File, error) {
 	return os.NewFile(uintptr(readable), root), nil
 }
 
-func (s *search) result(root string) string {
+func (s *search) result(root string) (string, bool) {
 	const omitted = "\nAdditional matches omitted: output limit reached.\n"
 	var b strings.Builder
 	shownRoot := display(root)
@@ -153,7 +169,7 @@ func (s *search) result(root string) string {
 	if truncated {
 		b.WriteString(omitted)
 	}
-	return b.String()
+	return b.String(), !s.limited && s.skipped == 0 && !truncated
 }
 
 func display(path string) string {

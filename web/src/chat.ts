@@ -1,10 +1,11 @@
-import { el, evidenceField, modelPrompt } from "./presentation.js";
-import type { ModelAccount } from "./state.js";
-import { allowedDestination, pinPreview, promptBytes, promptLimit, readSession, readSessions, sameDestination,
-  sendPreview, validBinding, type ChatPreview, type Destination, type SessionItem } from "./chat-api.js";
+import { agentObservation, el, evidenceField, literalCode, modelPrompt } from "./presentation.js";
+import type { ModelAccount, Observation, Run } from "./state.js";
+import { allowedDestination, decideFind, pinPreview, promptBytes, promptLimit, readSession, readSessions, sameDestination,
+  sendPreview, validBinding, type BoundFind, type ChatPreview, type ChatResult, type Destination, type FindRequest,
+  type PendingChat, type SessionItem, type ToolScope } from "./chat-api.js";
 import { chatText, readableText, streamText } from "./chat-text.js";
 import type { BuiltinCheckpoint } from "./builtins.js";
-import { createFindReview, findCommand, findDraft } from "./chat-find.js";
+import { createFindTurn, findCommand, type FindTurn } from "./chat-find.js";
 
 interface Options {
   catalog: {accounts?: ModelAccount[]; busy: boolean; message: string; error: string};
@@ -30,11 +31,72 @@ const dateLabel = (iso: string) => {
 const provider = {local:"Local endpoint",api:"OpenAI API key",chatgpt:"ChatGPT plan",
   custom:"Custom API · Chat Completions","custom-responses":"Custom API · Responses",anthropic:"Anthropic Messages"};
 
+const modelCallLimit = 4;
+const stagedReads: Record<string,true> = {find:true,read_file:true,search:true,go_diagnostics:true};
+interface ToolChoice extends ToolScope { files?: string[] }
+
+function toolChoice(account: ModelAccount, model: string): ToolChoice {
+  const tools = ["calculate","text_stats"];
+  if (account.localFind) tools.push("find_path");
+  const grants = account.mode === "local" ? account.workspaces : undefined;
+  const grant = grants && Object.hasOwn(grants,model) ? grants[model] : undefined;
+  const staged = grant?.tools.filter(tool => Object.hasOwn(stagedReads,tool));
+  if (grant && staged?.length) {
+    tools.push(...staged);
+    return {tools,maxTurns:modelCallLimit,workspace:grant.id,files:grant.files};
+  }
+  return {tools,maxTurns:modelCallLimit};
+}
+
+function toolEvidence(choice: ToolChoice) {
+  const list = el("dl","","model-evidence chat-tool-scope");
+  evidenceField(list,"Model calls",el("strong",`Up to ${choice.maxTurns}, including the final reply`));
+  const tools = el("ul","","agent-tools");
+  for (const tool of choice.tools) {
+    const item = el("li");
+    item.append(literalCode(tool));
+    tools.append(item);
+  }
+  evidenceField(list,"Enabled tools",tools,true);
+  if (choice.workspace) {
+    evidenceField(list,"Read-only staged grant",literalCode(choice.workspace),true);
+    const files = el("ul","","chat-grant-files");
+    for (const file of choice.files ?? []) {
+      const item = el("li");
+      item.append(literalCode(file));
+      files.append(item);
+    }
+    evidenceField(list,"Exact granted paths",files,true);
+  }
+  return list;
+}
+
+function toolRow(call: Observation) {
+  const row = el("details","","chat-tool");
+  row.dataset.tool = call.tool;
+  if (call.callId) row.dataset.callId = call.callId;
+  const label = el("summary");
+  label.append("Tool · ",literalCode(call.tool));
+  row.append(label,agentObservation(call));
+  return row;
+}
+
 interface Pending {
   account: ModelAccount;
   destination: Destination;
   draft: string;
   preview: ChatPreview;
+}
+
+interface Progress {
+  preview: ChatPreview;
+  destination: Destination;
+  text: string;
+  pair: HTMLLIElement;
+  tools: HTMLElement;
+  reply: HTMLElement;
+  calls: Observation[];
+  bound?: { find: BoundFind; search: FindTurn };
 }
 
 export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,refreshRuns}: Options) {
@@ -58,6 +120,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   const reviewButton = button("chat-review-open");
   const modelButton = button("chat-model-open");
   const modelLabel = get("chat-model-label");
+  const toolsButton = button("chat-tools-toggle");
   const clear = button("chat-clear");
   const guide = get("chat-guide");
   const error = get("chat-error");
@@ -70,10 +133,11 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   const modelError = get("chat-model-error");
   const refreshModels = button("chat-model-refresh");
   const review = get<HTMLDialogElement>("chat-review");
+  const reviewTitle = get("chat-review-title");
+  const reviewDescription = get("chat-review-description");
   const reviewEvidence = get("chat-review-evidence");
   const reviewError = get("chat-review-error");
   const authorize = button("chat-authorize");
-  const find = createFindReview();
 
   let active = false;
   let listStarted = false;
@@ -86,11 +150,16 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   let checkpoint: string | undefined;
   let branch = false;
   let pending: Pending | undefined;
+  let progress: Progress | undefined;
+  let toolsOn = false;
+  const unconfirmedFinds = new Map<string,number>();
   let busy: "opening" | "pinning" | "sending" | undefined;
   let mustInspect = false;
   let reviewOrigin: HTMLElement | undefined;
   let execution: {id: string; state: string} | undefined;
   const turnRuns = new Map<number,string>();
+  const turnTools = new Map<number,Observation[]>();
+  const localTurns: {search: FindTurn; remove: () => void}[] = [];
   const recents: Destination[] = [];
 
   const openHistory = (open: boolean) => {
@@ -103,6 +172,14 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     return selection && !selection.isCollapsed &&
       (viewport.contains(selection.anchorNode) || viewport.contains(selection.focusNode));
   };
+  const reviewResize = new ResizeObserver(() => {
+    const search = progress?.bound?.search;
+    if (!active || !search || selectingTranscript() || search.article.dataset.findState === "searching" ||
+        !search.article.querySelector("form")) return;
+    const card = search.article.getBoundingClientRect();
+    const frame = viewport.getBoundingClientRect();
+    if (search.article.contains(document.activeElement) || (card.bottom > frame.top && card.top < frame.bottom)) search.reveal();
+  });
   const currentAccount = () => {
     const selection = target;
     return selection && catalog.accounts?.find(account => allowedDestination(account,selection));
@@ -121,18 +198,27 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     wording(modelLabel, label ? readableText(label) : "Choose model");
     modelButton.title = target ? readableText(`${target.account} / ${target.model}`) : "Choose a model";
     const workspace = workspaceCommand(draft.value) !== null;
-    const localSearch = findDraft(draft.value);
+    const localSearch = findCommand(draft.value);
     reviewButton.disabled = Boolean(busy || (!workspace && (mustInspect || (!localSearch && (!account || !draft.value.trim())))));
     wording(reviewButton,workspace ? "Open workspace" : localSearch ? "Review local search" : "Review request");
-    reviewButton.setAttribute("aria-controls",workspace ? "workspace-dialog" : localSearch ? "chat-find" : "chat-review");
+    reviewButton.setAttribute("aria-controls",workspace ? "workspace-dialog" : localSearch ? "chat-messages" : "chat-review");
+    if (localSearch) reviewButton.removeAttribute("aria-haspopup");
+    else reviewButton.setAttribute("aria-haspopup","dialog");
     draft.readOnly = Boolean(busy || mustInspect);
     modelButton.disabled = Boolean(busy);
+    toolsButton.disabled = !account || Boolean(busy || mustInspect);
+    toolsButton.setAttribute("aria-pressed",String(toolsOn));
+    wording(toolsButton,toolsOn ? `Tools on · up to ${modelCallLimit} calls` : "Tools off");
     fresh.disabled = Boolean(busy);
     clear.hidden = !draft.value || Boolean(busy || mustInspect);
-    unlock.hidden = !mustInspect;
+    form.hidden = Boolean(progress?.bound);
+    if (form.hidden) reviewResize.observe(viewport);
+    else reviewResize.disconnect();
+    unlock.hidden = !mustInspect || Boolean(progress?.bound);
     const hint = busy === "pinning" ? "Checking the exact preview. No request has been sent to the model."
       : busy === "sending" ? "Waiting for the recorded reply. Provisional text cannot be reused."
       : busy === "opening" ? "Opening the completed conversation…"
+      : progress?.bound ? "Review the local search, or inspect the run to check its status or cancel it."
       : mustInspect ? "Check the execution before deciding whether to send another request."
       : workspace ? "Enter opens Agent workspace without sending a message."
       : localSearch ? "Enter reviews a local search. No model is contacted."
@@ -166,21 +252,32 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
 
   function renderHeading(inFlight?: string) {
     const first = messages[0] ?? inFlight;
-    wording(heading,first === undefined ? "Talk to a model." : titleFrom(first) || "Conversation");
+    const localOnly = first === undefined && localTurns.length > 0;
+    const started = first !== undefined || localOnly;
+    wording(heading,first !== undefined ? titleFrom(first) || "Conversation" : localOnly ? "Local search" : "Talk to a model.");
     wording(description,branch ? "Branch from a completed turn. The original conversation is unchanged."
+      : localOnly ? "Searches stay in this tab and are not part of model conversation history."
       : first === undefined ? "Choose where each request goes. Review exactly what it contains." : "Follow-up requests use the original model access.");
-    empty.hidden = first !== undefined;
-    viewport.setAttribute("aria-label",first === undefined ? "Conversation" : "Conversation transcript");
+    empty.hidden = started;
+    viewport.setAttribute("aria-label",started ? "Conversation transcript" : "Conversation");
   }
 
   function changeConversation() {
-    return !busy && !review.open && !find.active && (!draft.value || window.confirm("Discard the unsent draft and switch conversations?"));
+    return !busy && !review.open && (progress?.bound
+      ? window.confirm("Leave this conversation? Its run stays available in Workflows.")
+      : !draft.value || window.confirm("Discard the unsent draft and switch conversations?"));
   }
 
   function messagePair(index: number) {
     const pair = el("li","","chat-turn");
-    pair.append(message(messages[index],false),message(messages[index+1],true));
-    pair.append(turnActions(index));
+    const calls = turnTools.get(index / 2 + 1);
+    pair.append(message(messages[index],false));
+    if (calls?.length) {
+      const tools = el("div","","chat-tool-list");
+      for (const call of calls) tools.append(toolRow(call));
+      pair.append(tools);
+    }
+    pair.append(message(messages[index+1],true),turnActions(index));
     return pair;
   }
 
@@ -194,6 +291,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       if (!changeConversation()) return;
       messages = messages.slice(0,index+2);
       for (const key of turnRuns.keys()) if (key > turn) turnRuns.delete(key);
+      for (const key of turnTools.keys()) if (key > turn) turnTools.delete(key);
       const id = turnRuns.get(turn);
       branch = true;
       checkpoint = undefined;
@@ -216,23 +314,39 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     const article = el("article","",assistant ? "chat-message chat-answer" : "chat-message chat-question");
     const name = el("h3",assistant ? "Assistant" : "You");
     article.append(name,chatText(text,assistant));
-    if (assistant) appendSearchProposal(article,text);
     return article;
   }
 
-  function appendSearchProposal(article: HTMLElement, text: string) {
-    const proposal = findCommand(text);
-    if (proposal && proposal !== "invalid") {
-      const control = el("button","Review local search","chat-find-proposal");
-      control.type = "button";
-      control.setAttribute("aria-haspopup","dialog");
-      control.setAttribute("aria-controls","chat-find");
-      control.onclick = () => { if (!busy) find.show(proposal,control); };
-      article.append(control);
-    }
+  function addFind(request: FindRequest, row: HTMLLIElement) {
+    const search = createFindTurn(request,{
+      viewport,
+      context: row.lastElementChild ?? row,
+      mayMoveFocus: () => active && !busy && document.hasFocus() && !selectingTranscript() && !document.querySelector("dialog[open]"),
+      focusComposer: () => draft.focus({preventScroll:true}),
+    });
+    row.append(search.article);
+    localTurns.push({search,remove() { search.dispose(); row.remove(); }});
+    if (localTurns.length > 8) localTurns.shift()!.remove();
+    return search;
   }
 
+  function clearFindCodes() {
+    for (const {search} of localTurns) search.clearCode();
+    progress?.bound?.search.clearCode();
+  }
+  document.addEventListener("visibilitychange",() => {
+    if (document.hidden) clearFindCodes();
+  });
+  window.addEventListener("pagehide",() => {
+    for (const {search} of localTurns) search.leavePage();
+    progress?.bound?.search.leavePage();
+  });
+
   function rebuild() {
+    progress?.bound?.search.dispose();
+    progress = undefined;
+    for (const turn of localTurns) turn.remove();
+    localTurns.length = 0;
     const rows = document.createDocumentFragment();
     for (let index = 0; index < messages.length; index += 2) rows.append(messagePair(index));
     transcript.replaceChildren(rows);
@@ -333,11 +447,13 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       return;
     }
     if (!changeConversation()) return;
+    clearFindCodes();
     busy = "opening";
     error.textContent = "";
     updateComposer();
     try {
       const session = await readSession(id);
+      if (!target || !sameDestination(target,session)) toolsOn = false;
       target = {account:session.account,model:session.model,binding:session.binding};
       messages = session.messages;
       checkpoint = id;
@@ -345,6 +461,8 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       execution = {id,state:"Recorded reply"};
       turnRuns.clear();
       turnRuns.set(messages.length / 2,id);
+      turnTools.clear();
+      if (session.toolCalls?.length) turnTools.set(messages.length / 2,session.toolCalls);
       resetDraft();
       openHistory(false);
     } catch (failure) {
@@ -364,19 +482,26 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       modelError.textContent = "This draft can only use its original model account. Clear it or start a new chat to switch.";
       return;
     }
-    const switching = messages.length && (!target || !sameDestination(target,model));
+    const changedDestination = !target || !sameDestination(target,model);
+    const switching = changedDestination && (messages.length > 0 || Boolean(target && localTurns.length));
     if (switching) {
-      if (mustInspect || !window.confirm("Start a new chat with this model? Your draft stays, but previous messages will not be sent.")) return;
+      const prompt = localTurns.length ? "Start a new chat with this model? Your draft stays, but local searches are cleared and previous messages are not sent."
+        : "Start a new chat with this model? Your draft stays, but previous messages will not be sent.";
+      if (mustInspect || !window.confirm(prompt)) return;
       messages = [];
       checkpoint = execution = undefined;
       branch = false;
       turnRuns.clear();
+      turnTools.clear();
     }
     const index = recents.findIndex(recent => sameDestination(recent,model));
     if (index !== -1) recents.splice(index,1);
     recents.unshift(model);
     if (recents.length > 5) recents.pop();
-    if (!target || !sameDestination(target,model)) pending = undefined;
+    if (changedDestination) {
+      pending = undefined;
+      toolsOn = false;
+    }
     target = model;
     picker.close();
     error.textContent = "";
@@ -395,6 +520,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     const rows = document.createDocumentFragment();
     const recent = el("div","","chat-model-group");
     const choices = el("div","","chat-model-group");
+    const startsNewChat = Boolean(messages.length || target && localTurns.length);
     recent.append(el("h3","Recent choices"));
     choices.append(el("h3","Catalog"));
     const all = new Map<string,{destination: Destination; account: ModelAccount; label: string}>();
@@ -414,7 +540,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       control.dataset.model = key;
       const selected = target && sameDestination(target,destination);
       control.append(el("strong",readableText(label)),el("code",readableText(`${destination.account} / ${destination.model}`)),
-        el("span",`${provider[account.mode]}${selected ? " · Selected" : messages.length ? " · New chat" : ""}`));
+        el("span",`${provider[account.mode]}${selected ? " · Selected" : startsNewChat ? " · New chat" : ""}`));
       control.onclick = () => choose(destination);
       return control;
     }
@@ -434,7 +560,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     if (focused) (modelRows.querySelector<HTMLElement>(`[data-model="${CSS.escape(focused)}"]`) ?? filter).focus({preventScroll:true});
     refreshModels.setAttribute("aria-disabled",String(catalog.busy));
     wording(modelStatus,catalog.busy ? catalog.message : mustInspect ? "Inspect the last request before switching models."
-      : found ? messages.length ? "Switching models starts a new chat and keeps your draft." : "Catalog choices do not authorize requests."
+      : found ? startsNewChat ? "Switching models starts a new chat and keeps your draft." : "Catalog choices do not authorize requests."
       : catalog.accounts ? query.length ? "No matching models." : "No ready models. Check the configured model accounts."
       : catalog.message);
     wording(modelError,catalog.error);
@@ -442,7 +568,8 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
 
   function updateReview() {
     if (!review.open || !pending) return;
-    const ready = pending.account === currentAccount() && target && sameDestination(pending.destination,target);
+    const ready = pending.account === currentAccount() && target && sameDestination(pending.destination,target) &&
+      toolsOn === Boolean(pending.preview.scope);
     authorize.disabled = !ready;
     wording(reviewError,ready ? "" : "Model access changed. Return to the draft and verify the current model; nothing was sent.");
   }
@@ -457,6 +584,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     if (!account) return;
     const destination = target;
     const text = draft.value;
+    const choice = toolsOn ? toolChoice(account,destination.model) : undefined;
     const prompt = text.length <= promptLimit ? JSON.stringify([...messages,text]) : "";
     if (!prompt || promptBytes(prompt) > promptLimit) {
       error.textContent = "The exact prompt exceeds 16 KiB. Shorten the draft or branch from an earlier turn.";
@@ -467,13 +595,18 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     busy = "pinning";
     updateComposer();
     try {
-      if (pending?.account !== account || pending.draft !== text || pending.preview.prompt !== prompt || !sameDestination(pending.destination,destination)) {
-        const preview = await pinPreview(destination,prompt);
-        pending = {account,destination,draft:text,preview};
-      }
+      const preview = await pinPreview(destination,prompt,choice);
+      pending = {account,destination,draft:text,preview};
       if (currentAccount() !== account) throw Error("Model access changed while preparing the review. Nothing was sent.");
       if (active) {
-        reviewEvidence.replaceChildren(modelEvidence(account,destination.model),el("h3","Exact prompt"),modelPrompt(pending.preview.prompt));
+        wording(reviewTitle,choice ? "Authorize a bounded tool run?" : "Authorize one request?");
+        wording(reviewDescription,choice
+          ? "Review the exact prompt, tool access and model call budget. Each attempt may incur usage or charges under the billing mode shown. Tool results can go to this model; private local searches need a separate decision and reveal no paths to it."
+          : "Review the destination and exact prompt, including any previous turns. Policy may block or redact the prompt. Tools are off. Workflow inputs are not added automatically.");
+        wording(authorize,choice ? `Authorize up to ${choice.maxTurns} calls` : "Authorize one request");
+        reviewEvidence.replaceChildren(modelEvidence(account,destination.model));
+        if (choice) reviewEvidence.append(el("h3","Tool access"),toolEvidence(choice));
+        reviewEvidence.append(el("h3","Exact prompt"),modelPrompt(preview.prompt));
         review.showModal();
         updateReview();
       }
@@ -484,6 +617,135 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       updateComposer();
       if (active && !review.open && document.activeElement === document.body) (reviewButton.disabled ? modelButton : reviewOrigin)?.focus({preventScroll:true});
     }
+  }
+
+  function startTurn(preview: ChatPreview, destination: Destination, text: string): Progress {
+    const pair = el("li","","chat-turn");
+    pair.id = "chat-progress";
+    const tools = el("div","","chat-tool-list");
+    const reply = el("article","","chat-message chat-answer");
+    pair.append(message(text,false),tools,reply);
+    transcript.append(pair);
+    return progress = {preview,destination,text,pair,tools,reply,calls:[]};
+  }
+
+  function reconcileTools(turn: Progress, calls: Observation[]) {
+    const same = turn.calls.length <= calls.length && turn.calls.every((call,i) => {
+      const other = calls[i];
+      return call.callId === other.callId && call.tool === other.tool && call.input === other.input && call.result === other.result;
+    });
+    if (!same) {
+      for (const row of Array.from(turn.tools.querySelectorAll(".chat-tool,.chat-find-model-status"))) row.remove();
+      turn.calls.length = 0;
+    }
+    for (let i = turn.calls.length; i < calls.length; i++) {
+      const call = calls[i];
+      const search = call.tool === "find_path" && call.callId
+        ? turn.tools.querySelector(`.chat-find[data-call-id="${CSS.escape(call.callId)}"]`) : undefined;
+      if (search) search.append(el("p",`Model-facing status: ${readableText(call.result)}`,"chat-find-model-status"));
+      else turn.tools.append(toolRow(call));
+    }
+    if (turn.calls.length !== calls.length) turn.calls = calls;
+  }
+
+  function showFind(turn: Progress, find: BoundFind) {
+    const {preview,destination} = turn;
+    const search = createFindTurn(find.request,{
+      viewport,
+      context:turn.tools.lastElementChild ?? turn.tools.previousElementSibling ?? turn.pair,
+      mayMoveFocus:() => active && document.hasFocus() && !selectingTranscript() && !document.querySelector("dialog[open]"),
+      focusComposer:() => draft.focus({preventScroll:true}),
+    },{
+      destination:`${destination.account} / ${destination.model}`,
+      turn:find.turn,
+      callId:find.callId,
+      maxTurns:preview.scope!.maxTurns,
+      async submit(scope,code,signal) {
+        busy = "sending";
+        execution = {id:preview.runId,state:"Recording search decision"};
+        renderExecution();
+        updateComposer();
+        try {
+          const {text,result} = await decideFind(preview,destination,find,scope,code,signal);
+          return {text,advance(shouldFollow,shouldFocus) {
+            turn.bound = undefined;
+            settleTurn(turn,result,shouldFollow,shouldFocus);
+          }};
+        } catch (failure) {
+          busy = undefined;
+          execution = {id:preview.runId,state:"Local search awaiting review"};
+          renderExecution();
+          updateComposer();
+          throw failure;
+        }
+      },
+      uncertain() {
+        busy = undefined;
+        unconfirmedFinds.set(preview.runId,find.seq);
+        execution = {id:preview.runId,state:"Search decision not confirmed"};
+        renderExecution();
+        updateComposer();
+        void refreshRuns();
+      },
+    });
+    turn.tools.append(search.article);
+    turn.bound = {find,search};
+  }
+
+  function settleTurn(turn: Progress, result: ChatResult, follow: boolean, focus: boolean,
+      finish?: (answer: string) => void) {
+    const {preview,pair,reply,text} = turn;
+    busy = undefined;
+    reconcileTools(turn,result.calls);
+    if (result.state === "find") {
+      reply.hidden = true;
+      reply.replaceChildren();
+      mustInspect = true;
+      execution = {id:preview.runId,state:"Local search awaiting review"};
+      showFind(turn,result.find);
+    } else {
+      pair.removeAttribute("id");
+      progress = undefined;
+      if (result.state === "completed") {
+        reply.hidden = false;
+        if (finish) finish(result.answer);
+        else reply.replaceChildren(el("h3","Assistant"),chatText(result.answer,true));
+        const index = messages.length;
+        messages.push(text,result.answer);
+        checkpoint = preview.runId;
+        const number = messages.length / 2;
+        turnRuns.set(number,preview.runId);
+        if (result.calls.length) turnTools.set(number,result.calls);
+        execution = {id:preview.runId,state:"Recorded reply"};
+        resetDraft();
+        pair.append(turnActions(index));
+        markCurrentSession();
+        void loadHistory();
+      } else {
+        reply.remove();
+        if (turn.tools.childElementCount) pair.append(el("p","Stopped · No reply was added to the conversation.","chat-inspector-state"));
+        else pair.remove();
+        mustInspect = true;
+        execution = {id:preview.runId,state:"Reply not confirmed"};
+        error.textContent = `${readableText(result.warning)} No provisional reply was kept. Check the execution before sending again; it may already have incurred usage.`;
+      }
+    }
+    renderHeading(result.state === "find" ? text : undefined);
+    renderExecution();
+    updateComposer();
+    if (result.state === "find") {
+      const search = turn.bound?.search;
+      if (active && !selectingTranscript()) {
+        if (follow) search?.reveal();
+        if (focus) search?.focus();
+      }
+    } else {
+      if (follow && active) scrollEnd();
+      if (focus && active && !selectingTranscript()) {
+        (mustInspect ? lastExecution.querySelector<HTMLElement>("button") : draft)?.focus({preventScroll:true});
+      }
+    }
+    void refreshRuns();
   }
 
   async function authorizeOnce() {
@@ -500,25 +762,22 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     renderHeading(text);
     renderExecution();
     updateComposer();
-    const pair = el("li","","chat-turn");
-    pair.id = "chat-progress";
+    const turn = startTurn(preview,destination,text);
+    const {reply} = turn;
     const label = el("h3","Assistant");
     label.tabIndex = -1;
     const badge = el("span","Awaiting recorded reply","chat-live-badge");
     badge.setAttribute("role","status");
     label.append(badge);
     const draftAnswer = el("div","","chat-text");
-    const writeDelta = streamText(draftAnswer);
-    const reply = el("article","","chat-message chat-answer");
+    let writeDelta = streamText(draftAnswer);
     reply.append(label,draftAnswer);
-    pair.append(message(text,false),reply);
-    transcript.append(pair);
     if (active) {
       label.focus({preventScroll:true});
       scrollEnd();
     }
     const shouldFollow = () => {
-      if (!active || draftAnswer.contains(document.activeElement)) return false;
+      if (!active || draftAnswer.contains(document.activeElement) || turn.tools.contains(document.activeElement)) return false;
       const gap = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
       return gap <= 2 && !selectingTranscript();
     };
@@ -538,19 +797,31 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
         if (follow) scrollEnd();
       });
     };
-    let answer: string | undefined;
-    let failureMessage = "";
+    let result: ChatResult;
     try {
-      answer = await sendPreview(preview,destination.binding,push);
+      result = await sendPreview(preview,destination,push,call => {
+        const follow = shouldFollow();
+        cancelAnimationFrame(frame);
+        frame = 0;
+        const replaceFocused = draftAnswer.contains(document.activeElement);
+        received = buffered = "";
+        draftAnswer.replaceChildren();
+        writeDelta = streamText(draftAnswer);
+        wording(badge,"Tool result recorded · Awaiting reply");
+        if (replaceFocused && active) label.focus({preventScroll:true});
+        turn.calls.push(call);
+        turn.tools.append(toolRow(call));
+        if (follow) scrollEnd();
+      });
     } catch (failure) {
-      failureMessage = errorText(failure,"The model request could not be confirmed.");
+      result = {state:"stopped",warning:errorText(failure,"The model request could not be confirmed."),calls:turn.calls};
     }
 
     cancelAnimationFrame(frame);
     const follow = shouldFollow();
     const focused = document.activeElement;
-    const focusWasInTurn = pair.contains(focused);
-    if (answer !== undefined) {
+    const focusWasInReply = reply.contains(focused);
+    settleTurn(turn,result,follow,focused === label || result.state !== "completed" && focusWasInReply,answer => {
       if ((received || buffered) && answer.startsWith(received) && answer.startsWith(buffered,received.length)) {
         // Keep already-rendered blocks, selection and nested scroll positions.
         if (answer.length > received.length) writeDelta(answer.slice(received.length));
@@ -560,40 +831,20 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       }
       badge.remove();
       label.removeAttribute("tabindex");
-      pair.removeAttribute("id");
-      appendSearchProposal(reply,answer);
-      const index = messages.length;
-      messages.push(text,answer);
-      checkpoint = preview.runId;
-      turnRuns.set(messages.length / 2,preview.runId);
-      execution = {id:preview.runId,state:"Recorded reply"};
-      resetDraft();
-      pair.append(turnActions(index));
-      markCurrentSession();
-      void loadHistory();
-    } else {
-      pair.remove();
-      mustInspect = true;
-      execution = {id:preview.runId,state:"Reply not confirmed"};
-      error.textContent = `${failureMessage} No provisional reply was kept. Check the execution before sending again; it may already have incurred usage.`;
+    });
+    if (active && result.state === "completed" && focusWasInReply && !focused?.isConnected && !selectingTranscript()) {
+      draft.focus({preventScroll:true});
     }
-    busy = undefined;
-    renderHeading();
-    renderExecution();
-    updateComposer();
-    if (follow) scrollEnd();
-    if (active && (focused === label || (focusWasInTurn && !focused?.isConnected)) && !selectingTranscript()) {
-      (mustInspect ? lastExecution.querySelector<HTMLElement>("button") : draft)?.focus({preventScroll:true});
-    }
-    void refreshRuns();
   }
 
   fresh.onclick = () => {
     if (!changeConversation()) return;
     messages = [];
     checkpoint = target = execution = undefined;
+    toolsOn = false;
     branch = false;
     turnRuns.clear();
+    turnTools.clear();
     resetDraft();
     openHistory(false);
     rebuild();
@@ -614,7 +865,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   draft.oninput = () => { error.textContent = ""; updateComposer(); };
   draft.onkeydown = event => {
     if (event.key === "Enter" && !event.isComposing &&
-      (event.ctrlKey || event.metaKey || !event.shiftKey && (workspaceCommand(draft.value) || findDraft(draft.value)))) {
+      (event.ctrlKey || event.metaKey || !event.shiftKey && (workspaceCommand(draft.value) || findCommand(draft.value)))) {
       event.preventDefault();
       form.requestSubmit();
     }
@@ -622,19 +873,22 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   form.onsubmit = event => {
     event.preventDefault();
     if (busy || document.querySelector("dialog[open]")) return;
-    const localSearch = findDraft(draft.value);
+    const localSearch = findCommand(draft.value);
     if (localSearch) {
       if (mustInspect) return;
       if (localSearch === "invalid") {
         error.textContent = 'Use /find [folder|file|any] NAME with one base name, not a path. Put names with spaces in double quotes.';
         return;
       }
-      error.textContent = "";
-      find.show(localSearch,document.activeElement === draft ? draft : reviewButton,() => {
-        resetDraft();
-        updateComposer();
-        return draft;
-      });
+      const row = el("li","","chat-turn");
+      row.append(message(draft.value,false));
+      const search = addFind(localSearch,row);
+      transcript.append(row);
+      resetDraft();
+      renderHeading();
+      updateComposer();
+      search.focus();
+      search.reveal();
       return;
     }
     const command = workspaceCommand(draft.value);
@@ -651,7 +905,13 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   };
   clear.onclick = () => { resetDraft(); updateComposer(); draft.focus(); };
   unlock.onclick = () => { mustInspect = false; updateComposer(); draft.focus(); };
+  toolsButton.onclick = () => {
+    toolsOn = !toolsOn;
+    pending = undefined;
+    updateComposer();
+  };
   modelButton.onclick = () => {
+    clearFindCodes();
     filter.value = "";
     picker.showModal();
     renderPicker();
@@ -691,18 +951,81 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
   };
   button("chat-review-back").onclick = () => review.close();
   review.onclose = () => {
-    if (!review.open) {
-      reviewEvidence.replaceChildren();
-      if (pending && active && !busy) (reviewButton.disabled ? modelButton : reviewOrigin)?.focus({preventScroll:true});
-    }
+    if (review.open) return;
+    reviewEvidence.replaceChildren();
+    if (pending && active && !busy) (reviewButton.disabled ? modelButton : reviewOrigin)?.focus({preventScroll:true});
+    pending = undefined;
   };
   authorize.onclick = () => { void authorizeOnce(); };
   updateComposer();
   renderExecution();
 
   return {
+    openFind(resumed: PendingChat) {
+      const {preview,destination,result} = resumed;
+      const existing = progress?.preview.runId === preview.runId ? progress : undefined;
+      if (unconfirmedFinds.get(preview.runId) === result.find.seq) {
+        throw Error("The earlier decision was not confirmed. Do not resubmit it; inspect or cancel this run.");
+      }
+      if (busy || review.open || (!existing && !changeConversation())) return false;
+      if (existing?.bound?.find.seq === result.find.seq) {
+        queueMicrotask(() => {
+          if (active) { existing.bound?.search.reveal(); existing.bound?.search.focus(); }
+        });
+        return true;
+      }
+      let turn = existing;
+      if (turn) {
+        turn.bound?.search.dispose();
+        if (turn.bound?.search.article.dataset.findState === "review") turn.bound.search.article.remove();
+        turn.bound = undefined;
+      } else {
+        if (!target || !sameDestination(target,destination)) toolsOn = false;
+        target = destination;
+        const text = resumed.messages.at(-1)!;
+        messages = resumed.messages.slice(0,-1);
+        checkpoint = undefined;
+        branch = false;
+        turnRuns.clear();
+        turnTools.clear();
+        resetDraft();
+        draft.value = text;
+        rebuild();
+        turn = startTurn(preview,destination,text);
+      }
+      openHistory(false);
+      settleTurn(turn,result,false,false);
+      const search = turn.bound?.search;
+      queueMicrotask(() => {
+        if (active) { search?.reveal(); search?.focus(); }
+      });
+      return true;
+    },
+    runChanged(run: Run) {
+      const turn = progress;
+      if (busy || !turn?.bound || turn.preview.runId !== run.id) return;
+      const task = run.tasks.find(task => task.id === turn.preview.taskId);
+      if (!task || (task.phase === "find" && task.model?.seq === turn.bound.find.seq)) return;
+      const {search} = turn.bound;
+      search.dispose();
+      search.article.querySelector("form")?.remove();
+      const status = search.article.querySelector<HTMLElement>(".chat-find-status");
+      if (task.state === "completed" && typeof task.output === "string" && !task.outputKind) {
+        if (status) status.textContent = "Decision recorded elsewhere · No private results in this tab.";
+        turn.bound = undefined;
+        settleTurn(turn,{state:"completed",answer:task.output,calls:task.toolCalls ?? []},false,false);
+      } else if (task.state === "cancelled" || task.state === "failed" || task.state === "rejected") {
+        if (status) status.textContent = "Run ended · No private results in this tab.";
+        turn.bound = undefined;
+        settleTurn(turn,{state:"stopped",warning:`Run ${task.state}.`,calls:task.toolCalls ?? []},false,false);
+      } else {
+        if (status) status.textContent = "Review changed · Check the run for the current decision.";
+        execution = {id:run.id,state:"Check the current review"};
+        renderExecution();
+      }
+    },
     appendContext(text:string) {
-      if (busy || mustInspect || review.open || find.active) return false;
+      if (busy || mustInspect || review.open) return false;
       const next = draft.value + (draft.value ? "\n\n" : "") + "Context:\n" + text;
       if (promptBytes(next)>promptLimit) return false;
       draft.value = next;
@@ -712,7 +1035,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       return true;
     },
     applyCheckpoint(source:BuiltinCheckpoint, context:string) {
-      if (busy || mustInspect || review.open || find.active || draft.value ||
+      if (busy || mustInspect || review.open || draft.value ||
           !/^[a-zA-Z0-9_-]{1,64}$/.test(source.id) || !validBinding(source.binding) ||
           !source.account || !source.model) return false;
       const restored = source.messages ?? [];
@@ -720,12 +1043,14 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
       if (next ? restored.length || promptBytes(JSON.stringify([next])) > promptLimit
         : !restored.length || restored.length % 2 || !restored.every(text => typeof text === "string")) return false;
       resetDraft();
+      if (!target || !sameDestination(target,source)) toolsOn = false;
       target = {account:source.account,model:source.model,binding:source.binding};
       messages = restored.slice();
       branch = Boolean(source.fork);
       checkpoint = next || branch ? undefined : source.id;
       execution = {id:source.id,state:next ? "Source checkpoint" : branch ? "Branch point" : "Recorded reply"};
       turnRuns.clear();
+      turnTools.clear();
       if (checkpoint) turnRuns.set(messages.length / 2,checkpoint);
       if (next) {
         draftSource = target;
@@ -738,7 +1063,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     },
     setActive(value: boolean) {
       active = value;
-      if (!active && find.active) find.close(false);
+      if (!active) clearFindCodes();
       panel.hidden = navigation.hidden = inspector.hidden = !value;
       if (active && !listStarted) void loadHistory();
     },

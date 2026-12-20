@@ -11,6 +11,8 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 | Capability | Reference | Status | Acceptance criterion |
 | --- | --- | --- | --- |
 | Minimal agent loop | Pi | [Bounded tools](../README.md#run-a-bounded-agent) | Run a prompt, execute a tool and return its result without loading optional integrations. |
+| Native chat tools | Pi, OMP, DSH | [Optional bounded chat](../README.md#use-tools-in-chat) | Confirm tool-free default, correlated tool results, one call per attempt, text-only last attempt and no dispatch from printed commands. |
+| Private name lookup | TukTuk | [Direct and model-proposed search](../README.md#find-a-file-or-folder) | Open the same pending review in either client. Require explicit scope and bearer authentication; keep matches out of model requests and journal, including on replay. |
 | Agent review and resume | TukTuk | [Task-local feedback](../README.md#return-an-agent-draft-for-revision) | Return a draft or workspace proposal, restart, then authorize the remaining turns without changing the model or repeating an action. |
 | Cache reporting | TukTuk | Planned | Show reported cache reads in the terminal and emit per-message token counts without including prompt text. |
 | Lean Go runtime | TukTuk | [Linux x86-64 build gate](../release/README.md) | Ship the base server, CLI and web assets in one executable. Run a model-free workflow without Node.js or external plugins. |
@@ -29,7 +31,7 @@ The [Linux foundation](../README.md) ships as one Go executable with no third-pa
 | Portable extensions | TukTuk | Partial: one card per archive | Export a profile and restore it on a clean installation without secrets or grants. Reject tampering and require local approval before activation. |
 | Extension policy | TukTuk | Restricted profiles disable all cards | Block unapproved code, live reload and unauthorized exports in the classified profile. Apply permission revocation to pinned versions. |
 | Context accounting | DSH | Planned | Explain which prompt section, tool schema or message changed the request prefix. Keep sensitive content out of diagnostic logs. |
-| Coding tools | OMP | [Staged workspace](../README.md#review-a-coding-agent) | Find text, read files, review exact edits and run approved checks. Go syntax diagnostics work without a language server. |
+| Coding tools | OMP, Pi | [Staged workspace](../README.md#review-a-coding-agent) | Find paths by glob, search contents, read files and run Go syntax diagnostics within a grant. Only workflow agents can propose edits or checks. |
 | Code intelligence | OMP | Proposed | Enable an approved local language server per workspace. Keep basic editing usable without it. |
 | Deployment profiles | TukTuk | [Server ceilings](../README.md#restricted-deployment) | Allow a configured API in a connected profile, restrict traffic to internal endpoints in a restricted profile and reject all external connections when air-gapped. |
 | Model-specific folder rules | TukTuk | Partial: local model grants for exact staged files | Permit one model to read a protected file. Deny a second model direct, aliased and indirect access, including through summaries and retained history. General provenance tracking remains required. |

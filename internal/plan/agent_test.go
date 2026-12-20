@@ -76,6 +76,29 @@ func TestAgentPlan(t *testing.T) {
 	}
 }
 
+func TestNativeChatAgentPlan(t *testing.T) {
+	const start = `{"version":1,"id":"chat","start":"ask","steps":[`
+	const end = `,{"type":"end","id":"done"}]}`
+	const step = `{"id":"ask","type":"agent","chat":true,"account":"lab","model":"demo","prompt":"[\"locate notes\"]","tools":["calculate","find_path","find"],"maxTurns":4,"next":"done"}`
+	p, err := Parse([]byte(start + step + end))
+	if err != nil || !p.Steps["ask"].Chat {
+		t.Fatalf("native plan did not pin chat: %+v, %v", p, err)
+	}
+	for _, tc := range []struct{ name, old, replacement string }{
+		{"private find without chat", `"chat":true,`, ""},
+		{"plain prompt", `"[\"locate notes\"]"`, `"locate notes"`},
+		{"write tool", `"calculate"`, `"edit_file"`},
+		{"checker", `"calculate"`, `"run_check"`},
+		{"final review", `"chat":true`, `"chat":true,"reviewFinal":true`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(start + strings.Replace(step, tc.old, tc.replacement, 1) + end)); err == nil {
+				t.Fatal("accepted wrong native plan variant")
+			}
+		})
+	}
+}
+
 func TestAgentPlanParallelScope(t *testing.T) {
 	const start = `{"version":1,"id":"draft","start":"fork","steps":[{"id":"fork","type":"parallel","children":["ask","sibling"],"join":"allSettled","next":"joined"},`
 	const end = `,{"id":"done","type":"end"},{"id":"sibling","type":"end"},{"id":"joined","type":"end"}]}`

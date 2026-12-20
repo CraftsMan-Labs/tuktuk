@@ -3,7 +3,17 @@ package tui
 import (
 	"sort"
 	"strings"
+
+	"tuktuk/internal/agent"
 )
+
+// An extra row is anchored after a count of model messages. Its payload is
+// immutable once laid out, allowing the settled transcript to stay cached.
+type transcriptEntry struct {
+	after int
+	find  *findTurn
+	call  *agent.Observation
+}
 
 const (
 	transcriptBody uint8 = iota
@@ -19,14 +29,16 @@ const (
 	transcriptTableHead
 	transcriptTableRule
 	transcriptExecution
+	transcriptLocal
 )
 
-var transcriptStyles = [...]string{"", "1;36", "1", "1;33", "1;36", "1", "1;2", "2", "36", "2;36", "1", "2", "1;36"}
+var transcriptStyles = [...]string{"", "1;36", "1", "1;33", "1;36", "1", "1;2", "2", "36", "2;36", "1", "2", "1;36", "1;36"}
 
 const streamingRole = "Assistant · streaming (not saved)"
 
 type transcriptBlock struct {
 	message string
+	entry   transcriptEntry
 	end     int
 	fits    int // minimum reusable width; zero if wrapped or tabular
 }
@@ -45,6 +57,7 @@ type transcriptLayout struct {
 	partial, runID string
 	stream         chatMarkdown
 	chatEnd        int
+	findHeading    int
 	fittingWidth   int // accumulated while laying out one message
 	partialWidth   int
 	open           bool
@@ -58,13 +71,13 @@ func (a *console) transcript() {
 		priorRoom = room
 	}
 	follow := a.scroll >= max(0, len(t.rows)-priorRoom)
-	common := 0
-	for common < len(t.blocks) && common < len(c.messages) && t.blocks[common].message == c.messages[common] {
-		common++
-	}
+	common, entries := t.shared(c)
+	total := len(c.messages) + len(c.entries)
 	// Replacing a conversation goes to the latest response. On resize keep
 	// a paused viewport in the same turn, even if earlier turns wrap more.
-	replaced := common < len(t.blocks) && common < len(c.messages)
+	nextIsMessage := entries == len(c.entries) || c.entries[entries].after+entries != common
+	replaced := nextIsMessage && common < len(t.blocks) && common < total &&
+		t.blocks[common].entry == (transcriptEntry{})
 	follow = follow || replaced
 	reflow := t.width != n
 	anchor, offset := -1, 0
@@ -76,6 +89,9 @@ func (a *console) transcript() {
 		for i, block := range t.blocks[:common] {
 			if block.fits == 0 || block.fits > n {
 				common = i
+				for entries > 0 && c.entries[entries-1].after+entries-1 >= common {
+					entries--
+				}
 				break
 			}
 		}
@@ -84,32 +100,48 @@ func (a *console) transcript() {
 	if t.runID != c.runID {
 		a.executionOpen = false
 	}
-	settledChanged := reflow || common != len(t.blocks) || common != len(c.messages)
+	settledChanged := reflow || common != len(t.blocks) || common != total
 	if settledChanged {
-		if !reflow && common == len(t.blocks) && common < len(c.messages) &&
-			t.partial != "" && common%2 == 1 && strings.HasPrefix(c.messages[common], t.partial) {
+		message := common - entries
+		if !reflow && common == len(t.blocks) && message < len(c.messages) && message%2 == 1 &&
+			(entries == len(c.entries) || c.entries[entries].after != message) &&
+			t.partial != "" && strings.HasPrefix(c.messages[message], t.partial) {
 			start := t.blockStart(common)
 			t.rows[start], t.styles[start] = "Assistant", transcriptAssistant
 			fits := t.partialWidth
-			if c.messages[common] == t.partial {
+			if c.messages[message] == t.partial {
 				t.trim(t.chatEnd)
 			} else {
-				fits = t.resume(c.messages[common])
+				fits = t.resume(c.messages[message])
 			}
-			t.blocks = append(t.blocks, transcriptBlock{c.messages[common], len(t.rows), fits})
+			t.blocks = append(t.blocks, transcriptBlock{message: c.messages[message], end: len(t.rows), fits: fits})
 			common++
 		} else {
 			t.trim(t.blockStart(common))
 			clear(t.blocks[common:])
 			t.blocks = t.blocks[:common]
 		}
-		for i := common; i < len(c.messages); i++ {
+		for i := common; i < total; i++ {
+			if entries < len(c.entries) && i == c.entries[entries].after+entries {
+				entry := c.entries[entries]
+				var fits int
+				if entry.find != nil {
+					fits = t.localSearch(entry.find)
+				} else {
+					fits = t.toolCall(entry.call)
+				}
+				t.blocks = append(t.blocks, transcriptBlock{entry: entry, end: len(t.rows), fits: fits})
+				entries++
+				continue
+			}
+			message := i - entries
 			role, style := "You", transcriptUser
-			if i%2 == 1 {
+			if message%2 == 1 {
 				role, style = "Assistant", transcriptAssistant
 			}
-			fits := t.message(role, c.messages[i], style)
-			t.blocks = append(t.blocks, transcriptBlock{c.messages[i], len(t.rows), fits})
+			text := c.messages[message]
+			fits := t.message(role, text, style)
+			t.blocks = append(t.blocks, transcriptBlock{message: text, end: len(t.rows), fits: fits})
 		}
 		t.chatEnd = len(t.rows)
 		t.partial, t.stream = "", chatMarkdown{}
@@ -133,11 +165,11 @@ func (a *console) transcript() {
 		t.partial, t.runID, t.open = c.partial, c.runID, a.executionOpen
 		if t.runID != "" {
 			if t.open {
-				t.add("[-] Execution   Ctrl-G close", transcriptExecution)
+				t.add("[-] Execution   Ctrl-] close", transcriptExecution)
 				t.wrap(chatSafe(t.runID), "    Run ID: ", "            ", transcriptBody, false, nil)
 				t.add("    Ctrl-O inspect this run", transcriptBody)
 			} else {
-				t.add("[+] Execution   Ctrl-G details", transcriptExecution)
+				t.add("[+] Execution   Ctrl-] details", transcriptExecution)
 			}
 		}
 	}
@@ -158,6 +190,29 @@ func (a *console) transcript() {
 			a.scroll = min(a.scroll, a.maxScroll())
 		}
 	}
+}
+
+// Compare contiguous model-message spans without merging or copying chat data.
+// In chats without extras this is just one prefix comparison.
+func (t *transcriptLayout) shared(c *conversation) (blocks, entries int) {
+	for i, entry := range c.entries {
+		at := entry.after + i
+		blocks += sharedMessages(t.blocks[blocks:], c.messages[blocks-i:entry.after])
+		if blocks != at || at == len(t.blocks) || t.blocks[at].entry != entry {
+			return blocks, i
+		}
+		blocks++
+	}
+	entries = len(c.entries)
+	return blocks + sharedMessages(t.blocks[blocks:], c.messages[blocks-entries:]), entries
+}
+
+func sharedMessages(blocks []transcriptBlock, messages []string) int {
+	i, end := 0, min(len(blocks), len(messages))
+	for i < end && blocks[i].entry == (transcriptEntry{}) && blocks[i].message == messages[i] {
+		i++
+	}
+	return i
 }
 
 func (a *console) chatViewport() {
@@ -191,7 +246,7 @@ func (a *console) chatScrollKey(k key) bool {
 		a.scroll = 0
 	case "scroll-bottom":
 		a.scroll = a.maxScroll()
-	case "\x07": // Ctrl-G
+	case "\x1d": // Ctrl-]
 		if a.chat.runID != "" {
 			a.executionOpen = !a.executionOpen
 			a.transcript()

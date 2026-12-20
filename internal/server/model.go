@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
@@ -157,9 +158,10 @@ func (a *api) runModel(w http.ResponseWriter, r *http.Request) {
 
 func (a *api) streamModel(w *auditResponse, r *http.Request, c engine.ModelRequest) {
 	type record struct {
-		Delta string       `json:"delta,omitzero"`
-		View  *engine.View `json:"view,omitempty"`
-		Error string       `json:"error,omitzero"`
+		Delta string             `json:"delta,omitzero"`
+		Tool  *agent.Observation `json:"tool,omitempty"`
+		View  *engine.View       `json:"view,omitempty"`
+		Error string             `json:"error,omitzero"`
 	}
 	rc := http.NewResponseController(w)
 	write := func(ctx context.Context, item record) bool {
@@ -185,12 +187,16 @@ func (a *api) streamModel(w *auditResponse, r *http.Request, c engine.ModelReque
 		rc.SetWriteDeadline(time.Time{})
 		return true
 	}
-	// Losing the provisional subscriber never stops or repeats the model
-	// attempt. Its own deadline and the journal still govern the outcome.
+	// Losing the live subscriber never stops or repeats model work. Its
+	// own deadline and the journal still govern the outcome.
 	delivering := true
-	v, err := a.commands(r).ModelStream(policy.Operator, r.PathValue("id"), c, func(ctx context.Context, delta string) {
+	v, err := a.commands(r).ModelToolStream(policy.Operator, r.PathValue("id"), c, func(ctx context.Context, delta string) {
 		if delivering {
 			delivering = write(ctx, record{Delta: delta})
+		}
+	}, func(ctx context.Context, observation agent.Observation) {
+		if delivering {
+			delivering = write(ctx, record{Tool: &observation})
 		}
 	})
 	if !w.started {

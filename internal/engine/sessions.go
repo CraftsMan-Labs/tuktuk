@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/plan"
 )
 
@@ -23,8 +24,9 @@ type SessionSummary struct {
 
 type Session struct {
 	SessionSummary
-	Binding  string   `json:"binding"`
-	Messages []string `json:"messages"`
+	Binding   string              `json:"binding"`
+	Messages  []string            `json:"messages"`
+	ToolCalls []agent.Observation `json:"toolCalls,omitempty"`
 }
 
 type Activity struct {
@@ -89,7 +91,11 @@ func (r *run) session() (Session, bool) {
 		}
 		title = title[:end] + "…"
 	}
-	return Session{SessionSummary: SessionSummary{ID: r.ID, Created: r.Created, Account: s.Account, Model: s.Model, Title: strings.Join(strings.Fields(title), " "), Turns: len(messages)/2 + 1}, Binding: last.Binding, Messages: append(messages, *r.tasks[0].output)}, true
+	return Session{
+		SessionSummary: SessionSummary{ID: r.ID, Created: r.Created, Account: s.Account, Model: s.Model, Title: strings.Join(strings.Fields(title), " "), Turns: len(messages)/2 + 1},
+		Binding:        last.Binding, Messages: append(messages, *r.tasks[0].output),
+		ToolCalls: slices.Clone(r.tasks[0].toolCalls),
+	}, true
 }
 
 func (e *Engine) Session(id string) (Session, error) {
@@ -149,7 +155,7 @@ func (e *Engine) Activity(search string, offset, limit int, decisionsOnly bool) 
 				}
 				decision := false
 				switch t.Phase {
-				case "approval", "review", "reconcile", "model", "workspace", "answer":
+				case "approval", "review", "reconcile", "model", "workspace", "answer", "find":
 					decision = true
 				}
 				if decisionsOnly && !decision || !matchesText(needle, r.ID, r.PlanID, t.ID, t.StepID, t.Phase) {

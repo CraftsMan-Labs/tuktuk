@@ -127,20 +127,26 @@ type modelState struct {
 	actor          string
 	recovered      bool
 	onDelta        func(context.Context, string) // Live delivery for one newly committed chat intent.
+	onTool         func(context.Context, agent.Observation)
 	agent          *agentState
 }
 
 func (e *Engine) Model(actor, id string, c ModelRequest) (View, error) {
-	return e.model(actor, id, c, nil)
+	return e.model(actor, id, c, nil, nil)
 }
 
 // ModelStream observes provisional deltas from a newly authorized chat, never
 // from a replay or other request. The returned view reflects committed state.
 func (e *Engine) ModelStream(actor, id string, c ModelRequest, onDelta func(context.Context, string)) (View, error) {
-	return e.model(actor, id, c, onDelta)
+	return e.model(actor, id, c, onDelta, nil)
 }
 
-func (e *Engine) model(actor, id string, c ModelRequest, onDelta func(context.Context, string)) (View, error) {
+// ModelToolStream also reports native observations after their journal commits.
+func (e *Engine) ModelToolStream(actor, id string, c ModelRequest, onDelta func(context.Context, string), onTool func(context.Context, agent.Observation)) (View, error) {
+	return e.model(actor, id, c, onDelta, onTool)
+}
+
+func (e *Engine) model(actor, id string, c ModelRequest, onDelta func(context.Context, string), onTool func(context.Context, agent.Observation)) (View, error) {
 	if !operatorCommand(actor, policy.ModelInfer, id) {
 		return View{}, policy.ErrDenied
 	}
@@ -178,13 +184,16 @@ func (e *Engine) model(actor, id string, c ModelRequest, onDelta func(context.Co
 		if !ok {
 			return View{}, ErrConflict
 		}
+		if s.Chat && hasPrivateFind(s.Tools) && !findProfileAllowed() {
+			return View{}, policy.ErrDenied
+		}
 		if err := e.commit(r, intent); err != nil {
 			return View{}, err
 		}
-		if s.Chat && onDelta != nil {
+		if s.Chat && (onDelta != nil || onTool != nil) {
 			m := t.model
-			m.onDelta = onDelta
-			defer func() { m.onDelta = nil }()
+			m.onDelta, m.onTool = onDelta, onTool
+			defer func() { m.onDelta, m.onTool = nil, nil }()
 		}
 	}
 	e.drainLocked(r)
@@ -337,14 +346,14 @@ func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 	case !e.modelDispatchPolicy(r, t, s).Allowed:
 		failure = modelScopeFailure()
 	default:
-		text, err := e.inferModelLocked(r, t, s, s.Prompt)
+		out, err := e.inferModelLocked(r, t, s, s.Prompt)
 		if err == ErrStopping {
 			return
 		}
 		if err == context.Canceled && t.Blocked() {
 			failure = modelStopped
 		} else if err == nil {
-			kind, output = "model.completed", &text
+			kind, output = "model.completed", &out.Text
 		} else {
 			failure = modelFailureReason(err)
 			if errors.Is(err, model.ErrUncertain) {
@@ -355,19 +364,19 @@ func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 	e.commit(r, t.modelResult(s, kind, output, failure))
 }
 
-func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (string, error) {
+func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (model.TextOutput, error) {
 	defer e.expireLocked(r)
 	ctx, ok := e.taskWorkLocked(r, t)
 	if !ok {
 		if e.life.ctx.Err() != nil {
-			return "", ErrStopping
+			return model.TextOutput{}, ErrStopping
 		}
-		return "", context.Canceled
+		return model.TextOutput{}, context.Canceled
 	}
 	defer e.finishTaskWorkLocked(r, t)
 	decision := e.modelDispatchPolicy(r, t, s)
 	if !decision.Permits(policy.Approval | policy.Inspection) {
-		return "", model.ErrAuth
+		return model.TextOutput{}, model.ErrAuth
 	}
 	m := t.model
 	request := model.TextRequest{
@@ -377,7 +386,9 @@ func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (
 		MaxOutputTokens:   r.outputTokenCap(t.attemptOrdinal),
 		OnDelta:           m.onDelta,
 	}
-	m.onDelta = nil
+	if m.agent == nil {
+		m.onDelta = nil
+	}
 	if a := m.agent; a != nil {
 		request.Agent = &model.AgentContext{
 			Goal: s.Prompt, History: a.history, Tools: s.Tools, Workspace: a.workspace,
@@ -387,5 +398,5 @@ func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (
 	r.mu.Unlock()
 	out, err := model.Infer(ctx, e.root, request)
 	r.mu.Lock()
-	return out.Text, err
+	return out, err
 }

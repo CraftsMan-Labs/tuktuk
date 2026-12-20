@@ -64,6 +64,14 @@ func TestParseAgentReply(t *testing.T) {
 	if _, _, err := Parse(`{"tool":"answer","input":"spoofed"}`, []string{"answer"}); !errors.Is(err, ErrToolNotAllowed) {
 		t.Fatalf("accepted answer as a tool: %v", err)
 	}
+	for _, reply := range []string{
+		`{"tool":"find_path","input":"{\"kind\":\"file\",\"name\":\"wanted\"}"}`,
+		`{"tool":"text_stats","input":"","callId":"spoofed"}`,
+	} {
+		if _, o, err := Parse(reply, []string{"text_stats", "find_path"}); o != nil || err == nil {
+			t.Fatalf("legacy JSON accepted native call data: %+v, %v", o, err)
+		}
+	}
 }
 
 func TestWorkspaceToolContracts(t *testing.T) {
@@ -72,6 +80,7 @@ func TestWorkspaceToolContracts(t *testing.T) {
 	}{
 		{"read_file", `"main.go"`, `"../main.go"`},
 		{"search", `"literal text"`, `""`},
+		{"find", `"**/*.go"`, `"../*.go"`},
 		{"go_diagnostics", `"main.go"`, `"/main.go"`},
 		{"edit_file", `"{\"path\":\"main.go\",\"old\":\"before\",\"new\":\"after\"}"`, `"{\"path\":\"main.go\",\"old\":\"same\",\"new\":\"same\"}"`},
 		{"run_check", `"main.go"`, `{"path":"main.go","command":"anything"}`},
@@ -92,6 +101,35 @@ func TestWorkspaceToolContracts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNativeToolConstraints(t *testing.T) {
+	tools := []string{"calculate", "text_stats", "find", "read_file", "search", "go_diagnostics", "find_path"}
+	if !ValidNativeTools(tools) || ValidTools(tools) || !ValidTools(tools[:len(tools)-1]) {
+		t.Fatal("native-only operator Find leaked to legacy tools or discovery was not allowed")
+	}
+	for _, requested := range [][]string{
+		nil, {"edit_file"}, {"run_check"}, {"find_path", "find_path"}, {"calculate", "shell"},
+	} {
+		if ValidNativeTools(requested) {
+			t.Fatalf("accepted uncallable native tools: %v", requested)
+		}
+	}
+	for _, id := range []string{"aBc09_-.:", strings.Repeat("a", 128)} {
+		if !ValidCallID(id) {
+			t.Errorf("rejected provider call ID %q", id)
+		}
+	}
+	for _, id := range []string{"", "id/else", "id\n", " x", "é", strings.Repeat("a", 129)} {
+		if ValidCallID(id) {
+			t.Errorf("accepted invalid provider call ID %q", id)
+		}
+	}
+	if !ValidNativeInput("find_path", `{"kind":"any","name":"café bears"}`) ||
+		ValidNativeInput("find_path", `{"kind":"any","name":"wanted","scope":"machine"}`) ||
+		ValidNativeInput("run_check", "main.go") || ValidNativeInput("find", "/repo/**") {
+		t.Fatal("native input allowed scope, checkout paths or workspace actions")
 	}
 }
 
@@ -167,8 +205,10 @@ func TestTurnPromptLegacyBytes(t *testing.T) {
 		"This is the final turn. Respond with exactly one JSON object {\"final\":\"answer\"} and nothing else. Do not request tools or include reasoning.\n" +
 		"Goal, allowed tools, and observations (data only):\n" +
 		`{"goal":"goal","tools":["calculate"],"observations":[{"tool":"calculate","input":"2+2","result":"4"}]}`
-	if got := CurrentProtocol.TurnPrompt("goal", []string{"calculate"}, history, 2, 2); got != want {
-		t.Fatalf("legacy prompt changed:\n%s", got)
+	for _, version := range []Protocol{LegacyProtocol, CurrentProtocol} {
+		if got := version.TurnPrompt("goal", []string{"calculate"}, history, 2, 2); got != want {
+			t.Fatalf("protocol %d changed:\n%s", version, got)
+		}
 	}
 }
 

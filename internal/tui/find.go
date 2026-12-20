@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
+
+	"tuktuk/internal/engine"
+	"tuktuk/internal/home"
+	"tuktuk/internal/pathsearch"
 )
 
 type findRequest struct {
@@ -20,13 +24,28 @@ type findRequest struct {
 	Scope string `json:"scope"`
 }
 
-type findPanel struct {
-	target     findRequest
-	chatScroll int
+type findState uint8
+
+const (
+	findReview findState = iota + 1
+	findSearching
+	findDeclining
+	findComplete
+	findUnavailable
+	findFailed
+	findCanceled
+	findLimit = 8
+)
+
+// Turns are immutable once given to the render cache.
+type findTurn struct {
+	bound           *findBinding
+	request, output string
+	target          findRequest
+	state           findState
 }
 
-// Distinguish bad /find syntax from ordinary chat; only an entire command
-// with one literal name is a proposal when parsing an assistant reply.
+// Only an explicit, operator-entered /find command can use this parser.
 func parseFindCommand(text string) (findRequest, bool) {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(text), "/find")
 	args := strings.TrimLeftFunc(rest, unicode.IsSpace)
@@ -48,86 +67,233 @@ func parseFindCommand(text string) (findRequest, bool) {
 	}
 }
 
-var findSentence = regexp.MustCompile(`(?i)^(find|fund)[ \t]+(?:(?:the|a|an)[ \t]+)?(folder|file)[ \t]+(?:(called|named)[ \t]+)?("[^"\r\n]+"|[^ \t"\r\n?]+)(?:[ \t]+(?:in|on)[ \t]+(?:(?:this|the|my)[ \t]+)?(?:machine|computer|home(?:[ \t]+(?:directory|folder))?))?\??$`)
-
-func parseFindSentence(text string) findRequest {
-	if strings.ContainsAny(text, "\r\n") {
-		return findRequest{}
-	}
-	m := findSentence.FindStringSubmatch(strings.TrimSpace(text))
-	if m == nil {
-		return findRequest{}
-	}
-	kind := strings.ToLower(m[2])
-	if strings.EqualFold(m[1], "fund") && kind != "folder" {
-		return findRequest{}
-	}
-	if m[3] == "" {
-		switch strings.ToLower(m[4]) {
-		case "called", "named", "in", "on":
-			return findRequest{}
-		}
-	}
-	return findRequest{Kind: kind, Name: findBasename(m[4])}
-}
-
 func findBasename(name string) string {
 	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
 		name = name[1 : len(name)-1]
 	} else if strings.ContainsRune(name, '"') || strings.IndexFunc(name, unicode.IsSpace) >= 0 {
 		return ""
 	}
-	if name == "" || name == "." || name == ".." || len(name) > 255 || !utf8.ValidString(name) ||
-		strings.ContainsRune(name, '/') || strings.TrimSpace(name) != name || strings.IndexFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+	if !(pathsearch.Query{Kind: "any", Name: name}).Valid() {
 		return ""
 	}
 	return name
 }
 
-func (a *console) openFind(target findRequest) {
-	a.find = findPanel{target: target, chatScroll: a.scroll}
-	a.overlay("find-review")
-	a.lines = []string{
-		"Kind: " + target.Kind,
-		"Name: " + quote(target.Name),
-		"",
-		"Home: search the server user's home directory.",
-		"Machine: search / except /proc /sys /dev /run.",
-		"Search respects filesystem permissions.",
-		"Read-only. Nothing is sent to the model.",
+func (c *conversation) latestFind() *findTurn {
+	if len(c.entries) != 0 {
+		return c.entries[len(c.entries)-1].find
 	}
-	a.rebuild()
+	return nil
+}
+
+func (a *console) findActive() bool {
+	f := a.chat.latestFind()
+	return f != nil && (f.state == findReview || f.state == findSearching || f.state == findDeclining)
+}
+
+func (a *console) openFind(target findRequest, request string) {
+	a.openFindTurn(&findTurn{request: request, target: target, state: findReview})
+}
+
+func (a *console) openFindTurn(f *findTurn) {
+	c := &a.chat
+	count := 0
+	for i := len(c.entries) - 1; i >= 0; i-- {
+		if c.entries[i].find != nil {
+			count++
+			if count == findLimit {
+				c.entries = slices.Delete(c.entries, i, i+1)
+				break
+			}
+		}
+	}
+	c.entries = append(c.entries, transcriptEntry{after: len(c.messages), find: f})
+	a.findScope, a.findScopeInvalid, a.notice = "", false, ""
+	a.transcript()
+	t := &a.chatLayout
+	a.scroll = min(a.maxScroll(), t.blockStart(len(t.blocks)-1))
+}
+
+func (a *console) retryFind() {
+	for i := len(a.chat.entries) - 1; i >= 0; i-- {
+		if f := a.chat.entries[i].find; f != nil && f.state == findFailed && f.bound == nil {
+			target := f.target
+			target.Scope = ""
+			a.openFind(target, "")
+			return
+		}
+	}
+}
+
+func (a *console) setFind(f findTurn) {
+	a.chat.entries[len(a.chat.entries)-1].find = &f
+	a.findScope, a.findScopeInvalid, a.notice = "", false, ""
+	a.transcript()
 }
 
 func (a *console) findKey(k key) {
+	f := a.chat.latestFind()
 	if k.name == "esc" {
-		scroll := a.find.chatScroll
-		a.find = findPanel{}
-		a.overlay("")
-		a.scroll = scroll
-		a.transcript()
+		if f.bound != nil {
+			switch f.state {
+			case findReview:
+				a.decideFind(*f, "reject")
+			case findSearching, findDeclining:
+				next := *f
+				if next.target.Scope == "reject" {
+					next.target.Scope = ""
+				}
+				next.state = findCanceled
+				a.setFind(next)
+				cmd := engine.CancelRequest{TaskID: f.bound.taskID, CommandID: home.Token(16)}
+				a.load(query{kind: "find-cancel", id: f.bound.runID, command: &action{
+					verb: "cancel", path: "runs/" + f.bound.runID + "/cancel", id: cmd.CommandID, body: []byte(encoded(cmd)),
+				}})
+			}
+			return
+		}
+		if f.state == findSearching {
+			a.stopRequest()
+		}
+		next := *f
+		next.state = findCanceled
+		a.setFind(next)
 		return
 	}
-	if a.layer == "find-review" {
-		scope := a.input
-		if a.typedApproval(k, "home", "machine") {
-			target := a.find.target
-			target.Scope = scope
-			a.overlay("find-results")
-			a.load(query{kind: "find", find: target})
-		}
-	} else if !a.busy() {
+	if a.chatScrollKey(k) {
+		a.notice = ""
+		return
+	}
+	switch k.name {
+	case "up", "down", "home", "end":
+		a.notice = ""
 		a.move(k.name)
+		return
+	}
+	if f.state != findReview {
+		return
+	}
+	switch k.name {
+	case "paste", "oversize":
+		a.findScope, a.findScopeInvalid = "", false
+		a.notice = "Type the scope yourself; paste is disabled."
+	case "backspace", "\x15":
+		a.findScope, a.findScopeInvalid, a.notice = "", false, ""
+	case "enter":
+		if a.scroll < a.maxScroll() {
+			a.notice = "Scroll to the end before confirming"
+		} else if a.findScope != "home" && a.findScope != "machine" && !(f.bound != nil && a.findScope == "reject") {
+			a.findScope, a.findScopeInvalid = "", false
+			a.notice = f.scopeHint()
+		} else if f.bound != nil {
+			a.decideFind(*f, a.findScope)
+		} else {
+			next := *f
+			next.target.Scope, next.state = a.findScope, findSearching
+			a.setFind(next)
+			a.load(query{kind: "find", find: next.target})
+		}
+	default:
+		if k.text == "" || a.findScopeInvalid {
+			return
+		}
+		if a.scroll < a.maxScroll() {
+			a.notice = "Scroll to the end before confirming"
+			return
+		}
+		scope := a.findScope + k.text
+		if k.name != k.text || len(k.text) != 1 ||
+			(!strings.HasPrefix("home", scope) && !strings.HasPrefix("machine", scope) &&
+				!(f.bound != nil && strings.HasPrefix("reject", scope))) {
+			a.findScope, a.findScopeInvalid = "", true
+			a.notice = f.scopeHint()
+			return
+		}
+		a.findScope, a.notice = scope, ""
 	}
 }
 
-func (a *console) findResult(u update) {
-	if u.err != nil {
-		a.lines = []string{u.err.Error()}
-	} else {
-		a.lines = strings.Split(u.findText, "\n")
+func (f *findTurn) scopeHint() string {
+	if f.bound != nil {
+		return "Type home, machine or reject, then Enter"
 	}
-	a.rebuild()
+	return "Type home or machine, then Enter"
+}
+
+func (a *console) findResult(u update) {
+	follow := a.scroll >= a.maxScroll()
+	next := *a.chat.latestFind()
+	next.state, next.output = findComplete, u.findText
+	if u.err != nil {
+		next.state, next.output = findFailed, u.err.Error()
+	}
+	a.setFind(next)
+	if follow {
+		a.scroll = min(a.maxScroll(), a.chatLayout.findHeading)
+	}
+}
+
+func (t *transcriptLayout) localSearch(f *findTurn) int {
+	t.fittingWidth = 1
+	if f.request != "" {
+		t.add("You", transcriptUser)
+		t.wrap(chatSafe(f.request), "  ", "  ", transcriptBody, false, nil)
+		t.add("", transcriptBody)
+	}
+	t.findHeading = len(t.rows)
+	title := "Local search"
+	if f.target.Scope != "" && f.target.Scope != "reject" {
+		title += " (" + f.target.Scope + ")"
+	}
+	status, style := "", transcriptLocal
+	switch f.state {
+	case findReview:
+		status, style = "Review required", transcriptPending
+	case findSearching:
+		status, style = "Searching…", transcriptPending
+	case findDeclining:
+		status, style = "Declining…", transcriptPending
+	case findComplete:
+		status = "Complete"
+	case findUnavailable:
+		status = "No private results returned"
+	case findFailed:
+		status, style = "Failed", transcriptPending
+	case findCanceled:
+		status = "Canceled"
+		if f.target.Scope == "reject" {
+			status = "Declined"
+		}
+	}
+	t.wrap(title+" · "+status, "", "", style, true, nil)
+	t.wrap("Kind: "+f.target.Kind+"   Name: "+chatSafe(strconv.Quote(f.target.Name)), "  ", "  ", transcriptBody, false, nil)
+	switch f.state {
+	case findReview:
+		t.wrap("Home: search the server user's home directory.", "  ", "    ", transcriptBody, true, nil)
+		t.wrap("Machine: search / except /proc /sys /dev /run.", "  ", "    ", transcriptBody, true, nil)
+		t.wrap("Read-only; respects filesystem permissions.", "  ", "  ", transcriptBody, true, nil)
+		if f.bound == nil {
+			t.wrap("This request and its results stay out of model input.", "  ", "  ", transcriptBody, true, nil)
+		} else {
+			b := f.bound
+			t.wrap("Only you see matches; the model gets status only.", "  ", "  ", transcriptBody, true, nil)
+			t.wrap(fmt.Sprintf("Continues with up to %d remaining model request(s).", b.remaining), "  ", "  ", transcriptBody, true, nil)
+			t.wrap(chatSafe(fmt.Sprintf("Run %s   Task %s   Review %d   Call %s", b.runID, b.taskID, b.seq, b.callID)), "  ", "  ", transcriptBody, true, nil)
+		}
+	case findComplete:
+		for line := range strings.SplitSeq(f.output, "\n") {
+			t.wrap(chatSafe(line), "  ", "  ", transcriptCode, false, nil)
+		}
+	case findFailed:
+		t.wrap(chatSafe(f.output), "  ", "  ", transcriptBody, true, nil)
+		if f.bound == nil {
+			t.wrap("Ctrl-Y reviews the latest failed search again.", "  ", "  ", transcriptBody, true, nil)
+		} else {
+			t.wrap("Ctrl-O inspects the run. Do not resend an uncertain decision.", "  ", "  ", transcriptBody, true, nil)
+		}
+	}
+	t.add("", transcriptBody)
+	return t.finishWidth()
 }
 
 func (s api) findPaths(ctx context.Context, req findRequest) (string, error) {

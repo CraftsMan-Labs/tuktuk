@@ -12,6 +12,7 @@ import (
 
 var help = []string{
 	"RUNS AND WORKFLOWS", "j/k or arrows    Move selection or scroll", "Enter            Open run or choose workflow", "/                Filter by name, status or run ID", "n                New run; enter JSON or leave empty for {}", "Esc              Dismiss / clear filter / return to runs", "r                Refresh; return to live history", "q                Quit without stopping server work", "", "RUN INSPECTOR", "Tab / Shift-Tab  Next / previous task", "[ / ]            Earlier / later event page", "PgUp / PgDn      Scroll one screen", "g / G            First / last line", "c                Cancel selected task and its children", "a / x            Approve or accept / reject", "e                Edit effect body for re-review", "m                Discover accounts, then review model access", "v                Return draft or proposal with feedback", "s                Supply signal name, key and JSON value", "y / u            Resolve as applied / not applied after checking receiver", "", "SAFETY", "Review the exact target and data. Scroll with arrows or Space, then type the requested word and press Enter. Esc discards the review. Ctrl-U clears input. Pasted text cannot confirm actions.", "Quoted text uses ASCII escapes. The terminal never interprets provider control sequences. Closing a pending command does not undo it. Check run history before trying again.",
+	"f                Open a pending chat search review",
 }
 
 // Approval and operations surfaces show ASCII-escaped text. Only the ordinary
@@ -95,9 +96,22 @@ func (a *console) detail() []string {
 			if p.Draft != "" {
 				lines = append(lines, quote(p.Draft))
 			}
+			if p.Find != nil && t.Phase == "find" {
+				lines = append(lines, "LOCAL SEARCH REVIEW    f open", "Call  "+quote(p.Find.CallID), "Input  "+quote(p.Find.Input))
+			}
 		}
 		if t.Phase == "model" {
 			lines = append(lines, "Before policy redaction: "+quote(m.Prompt))
+		}
+	}
+	if len(t.ToolCalls) != 0 {
+		lines = append(lines, "", "COMMITTED TOOL CALLS")
+		for _, call := range t.ToolCalls {
+			if call.Tool == "find_path" {
+				lines = append(lines, "Local search  "+privateFindStatus(call.Result)+"  /  Call "+quote(call.CallID))
+				continue
+			}
+			lines = append(lines, "Tool  "+quote(call.Tool)+"   Call  "+quote(call.CallID), "Input  "+quote(call.Input), "Result  "+quote(call.Result))
 		}
 	}
 	if t.Effect != nil {
@@ -221,6 +235,8 @@ func (a *console) hints() string {
 		}
 	case "model":
 		cmd = "m discover models   "
+	case "find":
+		cmd = "f review search   "
 	case "signal":
 		cmd = "s signal   "
 	case "reconcile":

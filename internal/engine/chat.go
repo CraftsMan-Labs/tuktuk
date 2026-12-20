@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
 )
@@ -13,10 +14,12 @@ import (
 // ChatRequest pins one transcript, not a caller-supplied workflow. A separate
 // operator Model command must authorize the exact preview and account binding.
 type ChatRequest struct {
-	CommandID string `json:"commandId"`
-	Account   string `json:"account"`
-	Model     string `json:"model"`
-	Prompt    string `json:"prompt"`
+	CommandID string   `json:"commandId"`
+	Account   string   `json:"account"`
+	Model     string   `json:"model"`
+	Prompt    string   `json:"prompt"`
+	Tools     []string `json:"tools,omitempty"`
+	MaxTurns  int      `json:"maxTurns,omitempty"`
 }
 
 func (e *Engine) StartChat(actor string, c ChatRequest) (View, error) {
@@ -27,6 +30,18 @@ func (e *Engine) StartChat(actor string, c ChatRequest) (View, error) {
 	if !plan.ValidID(c.CommandID) || !plan.ValidID(c.Account) || !plan.ValidModelName(c.Model) || plan.ChatMessages(c.Prompt) == nil {
 		return View{}, ErrInvalid
 	}
+	ask := map[string]any{"id": "ask", "type": "model", "chat": true, "account": c.Account, "model": c.Model, "prompt": c.Prompt, "next": "done"}
+	if len(c.Tools) != 0 {
+		if !agent.ValidNativeTools(c.Tools) || c.MaxTurns < agent.MinTurns || c.MaxTurns > agent.MaxTurns {
+			return View{}, ErrInvalid
+		}
+		if hasPrivateFind(c.Tools) && !findProfileAllowed() {
+			return View{}, policy.ErrDenied
+		}
+		ask["type"], ask["tools"], ask["maxTurns"] = "agent", c.Tools, c.MaxTurns
+	} else if c.MaxTurns != 0 {
+		return View{}, ErrInvalid
+	}
 	if !e.beginWork() {
 		return View{}, ErrStopping
 	}
@@ -34,7 +49,7 @@ func (e *Engine) StartChat(actor string, c ChatRequest) (View, error) {
 	raw, err := json.Marshal(map[string]any{
 		"version": 1, "id": id, "start": "ask",
 		"steps": []map[string]any{
-			{"id": "ask", "type": "model", "chat": true, "account": c.Account, "model": c.Model, "prompt": c.Prompt, "next": "done"},
+			ask,
 			{"id": "done", "type": "end"},
 		},
 	}, json.Deterministic(true))

@@ -48,6 +48,8 @@ If you installed with a custom `PREFIX`, pass the same value to `make install`. 
 
 Restart with `tuktuk` (or `tuktuk serve` if you run the server separately), using the same `TUKTUK_HOME` and launch settings as before. Reconnect browser clients with `tuktuk web`.
 
+Keep the stopped-home backup with its matching executable and launch configuration. If you need to downgrade after starting tool-enabled chats, follow the [upgrade and rollback procedure](roadmap/plns/API-V1.md#verify-an-upgrade-and-retain-a-rollback-pair). Do not open the upgraded home with the older executable.
+
 ## Report an installation (optional)
 
 TukTuk does not send installation or plugin telemetry. If you want to report an installation, run this in the checkout with the current server running:
@@ -80,7 +82,7 @@ Use `/tools` for [built-in plugins](#use-built-in-plugins). Enter `/plugins` or 
 
 Press Ctrl-P or enter `/model` to list models available to your [configured accounts](#run-a-model-step) and permitted by local policy. Type to filter by name, ID, account or provider. Use the arrows or PgUp/PgDn to move, Ctrl-U to clear the search, Tab to inspect the destination, and Enter to select. Esc returns to your draft. The picker keeps recent choices and a catalog in memory. Ctrl-R in the picker refreshes it. Each send still checks current access.
 
-**Enter on an ordinary chat message authorizes one model request** with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. A direct [local search](#find-a-file-or-folder) opens a separate review instead of sending a model request.
+**With chat tools off, Enter authorizes one model request** with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. Use Ctrl-G to turn on [chat tools](#use-tools-in-chat) for the selected destination, or type `/find` for a [local search](#find-a-file-or-folder) without a model.
 
 Use Ctrl-J for a newline, PgUp/PgDn to scroll, Ctrl-U to clear a draft, `/new` to clear the conversation, or `/quit` to exit. The encoded conversation must fit 16 KiB. Changing model or account binding resets the conversation. This does not delete previous runs.
 
@@ -91,7 +93,8 @@ Chat shows printable Unicode directly and displays control characters as escapes
 | Ctrl-R or `/resume` | Search completed conversations. Use Left/Right for more pages. An uncached destination opens read-only until you select the original model and binding. |
 | `/branch` | Choose the last turn to keep. The next send starts an independent run. |
 | Ctrl-T or `/activity` | Find active tasks. Tab filters to decisions. Enter opens the task for review. |
-| Ctrl-G / Ctrl-O | Expand execution details / open the run inspector. |
+| Ctrl-G | Toggle chat tools for the selected destination. |
+| Ctrl-] / Ctrl-O | Expand execution details / open the run inspector. |
 
 While a reply streams, treat the text as provisional. Only a recorded answer becomes part of conversation history. If the connection breaks, inspect the run before retrying. Closing the client does not cancel an accepted request.
 
@@ -123,17 +126,37 @@ In **Workflows**, filter runs by workflow, status or ID. Choose **New run** to s
 
 Use the activity button in the header to inspect active tasks or filter to approvals. Opening a task never approves it. In **Appearance**, export a layout or import one and choose **Save layout**. The JSON file contains only a version, theme, accent, density and desktop inspector preference. Use **Cards** to [move inspector cards](#move-a-card-to-another-installation) separately.
 
+## Use tools in chat
+
+Chat starts with tools off. To let the model choose a tool, press Ctrl-G in terminal chat or select **Tools off** beside the browser composer. The setting does not carry to a different account, model or binding. You cannot continue an existing transcript under a different binding. No plugin is required.
+
+Send your question, then review the destination, exact prompt, tools, staged paths (if any) and maximum model requests before accepting potential charges. In the terminal, use PgDn or End to read through the preview, type `authorize` and press Enter. In the browser, confirm in **Review request**. The clients authorize up to **four model requests**, not four tool calls: at most one native call can run per attempt and the last request is text-only. A model can answer without using a tool and finish early. For example, ask `Use calculate to multiply 123 by 37, then report the result.`
+
+- `calculate` and `text_stats` do bounded local computation. A permitted `find_path` call asks you to approve a [private local lookup](#find-a-file-or-folder).
+- For a local model with an explicit [staged workspace grant](#review-a-coding-agent), chat can also offer the listed read tools: `find` for relative path globs, `read_file` for text, `search` for literal content matches and `go_diagnostics` for syntax. Review every granted path before authorizing. For example, after granting `find`, ask `Which staged paths match **/*.go?` Chat cannot edit files, run checks or search an unlisted path.
+
+Responses, Chat Completions and Anthropic Messages use their native tool protocols. The selected model and endpoint must support them. TukTuk does not fall back to another model or interpret assistant text, JSON or a printed `/find` as a tool call.
+
+Tool rows appear before the final reply. Inputs and results for computation and staged workspace tools are journaled and can go to the bound provider in the same run, subject to inspection. **The journal may contain staged paths and file contents in plaintext.** The tool rows themselves are separate from the user and assistant messages sent on a later chat turn. A final reply can still quote an authorized result. Private local matches are never stored or sent to the provider. See the [chat API](roadmap/plns/API-V1.md#pin-and-authorize-a-chat-run) for limits and recovery.
+
 ## Find a file or folder
 
-In terminal chat or browser **Conversations**, enter `/find folder gummy`, `/find file "meeting notes.txt"` or `/find gummy` (either kind). You can also ask “find a folder named gummy on this computer” or “fund the folder called gummy in this machine.” Use one literal base name, not a path or a glob. Direct lookups work without a model selected or configured and do not contact a provider.
+In terminal chat or browser **Conversations**, enter `/find folder gummy`, `/find file "meeting notes.txt"` or `/find gummy` (either kind). Use one literal base name, not a path or a glob. The request opens an inline **Local search** review. Direct `/find` works without a model and creates no run. A natural-language question such as “find a folder named gummy on this computer” is sent to the selected model as chat.
 
-Check the proposed kind and name, then choose **Home** (the server user’s home directory) or **Machine** (from `/` on the server). In the terminal, scroll through the review if needed, then type `home` or `machine` and press Enter. Press Esc to cancel. In the browser, choose a scope and enter the server login code when prompted, or cancel. Use the code only in the credential field, never in chat. No scope is selected for you, even if the request says “this machine.”
+Review the exact kind and name. Choose **Home** (the server user's home, not `TUKTUK_HOME`) or **Machine** (from `/` on the server). Neither is preselected. For a direct search in the terminal, type `home` or `machine` and press Enter, or press Esc to dismiss the review or cancel the search. In the browser, choose a scope and enter the server login code in the credential field. Use **Cancel** to dismiss or stop a direct search. Never enter the code in chat.
 
 The search reads directory entries, not file contents, and skips symlinks. **Machine** excludes `/proc`, `/sys`, `/dev` and `/run` and respects the server account’s filesystem permissions. It matches names without regard to case. The deadline, entry and result limits or inaccessible directories can leave results incomplete.
 
-Other prompts follow the normal chat flow and go to the selected provider. For a lookup request that goes through chat, a compatible provider can propose `find_path`, shown as a `/find` action after the reply completes. The proposal never runs automatically. Search results, including matching paths, stay in the local client, outside the chat transcript and history. TukTuk never sends those results to the provider or makes a second model call for the search.
+With [chat tools on](#use-tools-in-chat), the model may call `find_path` with a kind and a name. That pauses the run before scanning, even if your question already named a scope. Closing a client is not a decision. You can reopen a pending review after disconnecting or restarting, or cancel the run.
 
-Local search is available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles disable search and do not offer `find_path` to the provider.
+- In the terminal, press Ctrl-T, select the pending task, press Enter to open its inspector, then press `f`. Use PgDn or End to read through the review. Type `home`, `machine` or `reject` and press Enter. Esc declines an unstarted lookup.
+- In the browser, open the pending task from activity and choose **Review local search**. Choose **Approve search** with an explicit scope, or **Decline search**. Both require the server login code.
+
+After you decide a model's request, the model can continue within the budget you already approved. It receives only a fixed status (shown privately to the operator, declined or incomplete), never the matches, match count or chosen scope. The proposed name and kind and the fixed outcome are part of the run. The actual matches are available only in the current client's inline **Local search** block, in memory. They are not in the journal, saved history or a reopened run. Inspect the run after a lost response; TukTuk does not repeat an accepted lookup to recover results.
+
+Clients keep up to eight recent local searches inline. Direct requests and results stay out of model prompts and saved history. Starting a new chat, branching, resuming or switching conversations or model/account targets clears these searches. Selecting the first model in the current chat does not clear them.
+
+Local search is available when `TUKTUK_PROFILE` is unset or `connected`. The `restricted` and `air-gapped` profiles disable scans and omit `find_path` from chat. An already pending request can still be declined.
 
 ## Route a synthetic case
 
@@ -362,7 +385,7 @@ Each new prompt includes this task’s goal and previous tool inputs and results
 
 Check the timeline before continuing an interrupted turn. An intent consumes a turn even if its outcome is unknown. Restart does not grant new calls or reset the budget. A continuation uses the original account binding. Cancel the task rather than switching providers mid-loop.
 
-TukTuk pins the agent prompt format when a run starts. Runs created before version pinning keep the original format, including when resumed after an upgrade. New runs use version 2, which distinguishes a returned answer from a callable tool. Current permissions still apply. An unsupported protocol stops startup. Use a compatible binary rather than editing journal records. Older binaries that reject the new field cannot reopen new agent runs.
+TukTuk pins the workflow agent prompt format when a run starts. Runs created before version pinning keep the original format, including when resumed after an upgrade. New non-chat runs use version 2, which distinguishes a returned answer from a callable tool. Current permissions still apply. [Native chat tools](#use-tools-in-chat) use structured provider calls instead; they do not reinterpret the workflow agent's JSON protocol. Older readers may reject new plans or journal records. Keep the matching old executable and stopped-home backup; never edit journal records to downgrade.
 
 ## Return an agent draft for revision
 
@@ -398,7 +421,7 @@ Add `workspaces` to the `lab` account in `models.json`. The key `demo` must matc
 {
   "mode":"local","url":"http://127.0.0.1:8080/v1","models":["demo"],
   "workspaces":{
-    "demo":{"id":"sample","files":["add.go"],"tools":["read_file","search","go_diagnostics","edit_file"]}
+    "demo":{"id":"sample","files":["add.go"],"tools":["find","read_file","search","go_diagnostics","edit_file"]}
   }
 }
 ```
@@ -414,10 +437,11 @@ Save `workflows/fix.json`:
 ]}
 ```
 
-Start `./tuktuk run fix input.json` with `{}`. Review the account, allowed files, requested tools and budget as for a [bounded agent](#run-a-bounded-agent). The model sees the goal, not a directory listing. Name relevant paths in the goal or grant `search`. A grant may list up to 32 exact relative paths. Only tools listed in both the plan and the grant can access them.
+Start `./tuktuk run fix input.json` with `{}`. Review the account, allowed files, requested tools and budget as for a [bounded agent](#run-a-bounded-agent). The model sees the goal, not a directory listing. Name relevant paths in the goal, or include `find` (paths) or `search` (contents) in both lists. A grant may list up to 32 exact relative paths. Only tools listed in both the plan and the grant can access them.
 
 | Tool | Input and result |
 | --- | --- |
+| `find` | Relative glob (for example `**/*.go`). Finds paths among granted staged files only. A bare basename pattern matches at any depth; a trailing `/` matches ancestor directories of granted files. No host scan or extra access. |
 | `read_file` | Relative path. Returns bounded file text. |
 | `search` | Literal text. Returns matching lines with file names and line numbers. |
 | `go_diagnostics` | Relative path. Reports Go syntax errors without building, loading dependencies or running the program. |

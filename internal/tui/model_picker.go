@@ -42,10 +42,12 @@ func (a *console) checkModelTarget(account string) {
 	if d.binding == "" || account != "" && d.account != account {
 		return
 	}
-	if _, ok := a.cachedDestination(d.account, d.name, d.binding); !ok {
+	if current, ok := a.cachedDestination(d.account, d.name, d.binding); !ok {
 		c.resetSession()
 		c.target = destination{}
 		a.transcript()
+	} else if d.mode != "" {
+		c.target = current
 	}
 }
 
@@ -289,7 +291,7 @@ func (a *console) pickModel(k key) {
 		if d.mode == "chatgpt" {
 			a.lines = append(a.lines, "Manage usage: https://chatgpt.com/settings/usage")
 		}
-		if d.modelKey() != a.chat.target.modelKey() && len(a.chat.messages) > 0 {
+		if d.modelKey() != a.chat.target.modelKey() && a.chat.target.binding != "" && (len(a.chat.messages) > 0 || len(a.chat.entries) > 0) {
 			a.lines = append(a.lines, "Switching starts a new chat.")
 		}
 		a.rebuild()
@@ -308,7 +310,7 @@ func (a *console) selectModel() {
 		a.notice = "This draft can only use its original model account. Clear the draft to switch."
 		return
 	}
-	if d.modelKey() != c.target.modelKey() {
+	if c.target.binding != "" && d.modelKey() != c.target.modelKey() {
 		c.resetSession()
 	}
 	c.target = d

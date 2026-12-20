@@ -84,6 +84,7 @@ func (a *console) workspaceResult(q query, u update) {
 		c := &a.chat
 		c.resetSession()
 		c.messages, c.runID, c.target = s.Messages, s.ID, d
+		c.addToolCalls(s.ToolCalls, len(s.Messages)-1)
 		a.openChat()
 		if !ok {
 			a.notice = "Read-only / Ctrl-P to select the original model"
@@ -164,8 +165,17 @@ func (a *console) workspaceKey(k key) {
 		if b.branch {
 			c := &a.chat
 			prefix := c.messages[:(b.index+1)*2]
+			entries := c.entries
 			c.resetSession()
 			c.messages = prefix[:len(prefix):len(prefix)]
+			for _, entry := range entries {
+				if entry.after >= len(prefix) {
+					break
+				}
+				if entry.call != nil && entry.after%2 == 1 {
+					c.entries = append(c.entries, entry)
+				}
+			}
 			a.openChat()
 			a.notice = "Branch ready / next send creates a new run"
 		} else if a.layer == "activity" {

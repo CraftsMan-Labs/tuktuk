@@ -97,8 +97,8 @@ data: {"type":"content_block_stop"}
 				return res, err
 			})}
 			out, err := s.respond(t.Context(), root, "selected", grant{Mode: tc.mode, URL: "https://provider.example"}, "synthetic-private-key", turnRequest{Stream: tc.stream, Model: "metered"}, 50, func() error { return nil }, nil)
-			if tc.fail && (out != "" || !errors.Is(err, ErrUncertain)) || !tc.fail && (out == "" || err != nil) {
-				t.Fatalf("response output %q, error %v", out, err)
+			if tc.fail && (out != (TextOutput{}) || !errors.Is(err, ErrUncertain)) || !tc.fail && (out.Text == "" || out.Call != nil || err != nil) {
+				t.Fatalf("response output %+v, error %v", out, err)
 			}
 			snap, _ := ReadUsage(root)
 			m := snap.Total

@@ -165,6 +165,12 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           const source = p.intentSeq ? ` · Intent #${p.intentSeq}` : "";
           return [title,`Turn ${p.turn}${source}`];
         }
+        case "agent.find":
+          return ["Private local search requested",`Turn ${p.turn} · No search has run`];
+        case "agent.find_decided":
+          return [p.decision==="reject" ? "Local search declined" : "Local search approved",`Review #${p.approvalSeq} · Decision by ${p.actor}`];
+        case "agent.find_finished":
+          return [p.resolution==="private" ? "Private local search finished" : "Private local search incomplete","Paths are not recorded."];
         case "agent.completed":
           return ["Agent final answer recorded",`Turn ${p.turn} · Intent #${p.intentSeq} · ${p.from.stepId} → ${p.to.stepId}`];
         case "agent.drafted":
@@ -211,8 +217,10 @@ function eventTone(entry: Entry) {
       if (p.kind==="review.decided" && p.decision==="reject") return "rejected";
       if (p.kind==="agent.rejected" || p.kind==="agent.declined") return "rejected";
       if (p.kind==="agent.approved") return "waiting";
+      if (p.kind==="agent.find_decided") return p.decision==="reject" ? "rejected" : "waiting";
+      if (p.kind==="agent.find_finished") return p.resolution==="private" ? "completed" : "pending";
       if (p.kind==="agent.accepted") return "completed";
-      if (p.kind==="agent.proposed" || p.kind==="agent.drafted" || p.kind==="agent.revised") return "pending";
+      if (p.kind==="agent.proposed" || p.kind==="agent.drafted" || p.kind==="agent.revised" || p.kind==="agent.find") return "pending";
       if (p.kind==="failed") return "failed";
       if (p.kind==="effect.resolved") return p.resolution==="applied" ? "completed" : "failed";
       if (p.kind==="effect.accepted") return "completed";
@@ -236,7 +244,7 @@ function eventLink(entry: Entry, links: ReadonlyMap<number,EventLink>) {
     case "approval.requested": case "review.requested": case "review.edited": case "review.invalidated":
     case "model.requested": case "model.paused": case "model.uncertain":
     case "agent.requested": case "agent.paused": case "agent.uncertain":
-    case "agent.proposed": case "agent.drafted": case "agent.revised": return links.get(entry.seq);
+    case "agent.proposed": case "agent.drafted": case "agent.revised": case "agent.find": return links.get(entry.seq);
   }
 }
 

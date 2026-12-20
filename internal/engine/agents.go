@@ -29,6 +29,8 @@ type agentState struct {
 	history   []agent.Observation
 	workspace string
 	pending   *workspaceAction
+	find      *agent.Observation
+	findScan  *findScan
 	draft     string
 }
 
@@ -51,6 +53,10 @@ func (m *modelState) preview(s plan.Step, phase string) *ModelPreview {
 		p.Agent = &agent.Preview{
 			Turn: turn, MaxTurns: s.MaxTurns, Tools: slices.Clone(s.Tools), History: slices.Clone(a.history),
 			Workspace: a.workspace, ReviewFinal: s.ReviewFinal, Draft: a.draft,
+		}
+		if phase == "find" && a.find != nil {
+			proposal := *a.find
+			p.Agent.Find = &proposal
 		}
 		if a.pending != nil {
 			proposal := a.pending.proposal
@@ -81,7 +87,7 @@ func (t *task) autoAgentIntent(s plan.Step) change {
 func (t *task) agentResult(kind string, to Checkpoint) change {
 	c := t.change(kind, to)
 	c.Turn = t.model.agent.attempts
-	if t.Phase == "infer" || t.Phase == "apply" {
+	if t.Phase == "infer" || t.Phase == "apply" || t.Phase == "find_apply" {
 		c.IntentSeq = t.model.intentSeq
 	}
 	return c
@@ -167,6 +173,14 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 	if s.Type != "agent" || t.model == nil || t.model.agent == nil {
 		return change{}, false
 	}
+	if s.Chat {
+		switch t.Phase {
+		case "find":
+			return r.findDecision(t, c.Actor, r.readFindDecision(c))
+		case "find_apply":
+			return t.findFinished(c.Resolution)
+		}
+	}
 	blocked := t.Blocked()
 	switch t.Phase {
 	case "workspace", "apply":
@@ -198,17 +212,27 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 	case "infer":
 		finalTurn := t.model.agent.attempts == s.MaxTurns
 		switch c.Kind {
+		case "agent.find":
+			if !blocked && !finalTurn && s.Chat {
+				return t.expectedFind(s, c.Observation)
+			}
 		case "agent.proposed":
-			if !blocked && !finalTurn {
+			if !blocked && !finalTurn && !s.Chat {
 				return t.expectedProposal(s, c)
 			}
 		case "agent.observed":
 			if !blocked && !finalTurn && c.Observation != nil {
+				if s.Chat && !t.validNativeCall(s, *c.Observation) {
+					break
+				}
 				if workspaceRead(c.Observation.Tool) {
 					return t.expectedRead(s, c.Observation)
 				}
 				o, err := agent.Observe(c.Observation.Tool, c.Observation.Input, s.Tools)
 				if err == nil {
+					if s.Chat {
+						o.CallID = c.Observation.CallID
+					}
 					expected := t.agentResult(c.Kind, Checkpoint{"waiting", s.ID, "agent"})
 					expected.Observation = o
 					return expected, true
@@ -216,6 +240,9 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 			}
 		case "agent.completed", "agent.drafted":
 			if !blocked && c.Output != nil && strings.TrimSpace(*c.Output) != "" && len(*c.Output) <= model.MaxOutputBytes {
+				if s.Chat {
+					return t.agentAnswer(s, c.Output), true
+				}
 				// A recorded final must fit inside a feasible provider reply.
 				wire, err := json.Marshal(struct {
 					Final string `json:"final"`
@@ -264,6 +291,9 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 
 func (r *run) installAgent(t *task, seq int, c change) {
 	if c.Kind == "agent.requested" {
+		if r.plan.Steps[t.StepID].Chat {
+			t.toolCalls = nil
+		}
 		t.model = &modelState{seq: seq, agent: &agentState{prompt: c.Prompt, history: []agent.Observation{}}}
 		return
 	}
@@ -296,6 +326,22 @@ func (r *run) installAgent(t *task, seq int, c change) {
 	case "agent.proposed":
 		m.seq, m.intentSeq, m.recovered = seq, 0, false
 		a.pending = &workspaceAction{*c.Observation, *c.Proposal}
+	case "agent.find":
+		m.seq, m.intentSeq, m.recovered = seq, 0, false
+		a.find = c.Observation
+	case "agent.find_decided", "agent.find_finished":
+		if c.Kind == "agent.find_decided" {
+			r.recordFindCommand(c)
+		}
+		if c.Observation == nil {
+			// The operator approved the pinned proposal; only its original command can scan.
+			m.intentSeq, m.recovered = seq, false
+		} else {
+			a.find, a.findScan = nil, nil
+			m.seq, m.intentSeq, m.recovered, m.warning = seq, 0, false, c.Error
+			a.history = append(a.history, *c.Observation)
+			t.toolCalls = a.history
+		}
 	case "agent.approved", "agent.rejected":
 		r.recordWorkspaceCommand(c)
 		m.intentSeq, m.recovered = seq, false
@@ -304,17 +350,31 @@ func (r *run) installAgent(t *task, seq int, c change) {
 		m.seq, m.intentSeq, m.recovered, m.warning = seq, 0, false, c.Error
 		if c.Observation != nil {
 			a.history = append(a.history, *c.Observation)
+			if c.Observation.CallID != "" {
+				t.toolCalls = a.history
+			}
 		}
 		if c.Kind != "agent.paused" && (t.Phase == "model" || t.Phase == "agent") {
-			if s := r.plan.Steps[t.StepID]; a.attempts < s.MaxTurns {
+			if s := r.plan.Steps[t.StepID]; !s.Chat && a.attempts < s.MaxTurns {
 				a.prompt = r.plan.AgentProtocol.TurnPrompt(s.Prompt, s.Tools, a.history, a.attempts+1, s.MaxTurns)
 			}
 		}
 	case "agent.completed":
 		t.output = c.Output
 	}
-	if t.Phase != "infer" && t.Phase != "agent" && t.Phase != "model" && t.Phase != "workspace" && t.Phase != "apply" && t.Phase != "answer" {
+	switch t.Phase {
+	case "infer", "agent", "model", "workspace", "apply", "answer", "find", "find_apply":
+	default:
 		t.model = nil
+	}
+}
+
+func (e *Engine) commitAgentObservation(r *run, t *task, c change) {
+	onTool := t.model.onTool
+	if e.commit(r, c) == nil && onTool != nil && c.Observation != nil && c.Observation.CallID != "" {
+		r.mu.Unlock()
+		defer r.mu.Lock()
+		onTool(e.life.ctx, *c.Observation)
 	}
 }
 
@@ -340,8 +400,11 @@ func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 	case !e.modelDispatchPolicy(r, t, s).Allowed:
 		finish("agent.failed", modelScopeFailure())
 		return
+	case s.Chat && hasPrivateFind(s.Tools) && !findProfileAllowed():
+		finish("agent.failed", modelDisabled)
+		return
 	}
-	text, err := e.inferModelLocked(r, t, s, m.agent.prompt)
+	out, err := e.inferModelLocked(r, t, s, m.agent.prompt)
 	switch {
 	case err == ErrStopping:
 		return
@@ -350,6 +413,13 @@ func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 		return
 	case t.Blocked():
 		finish("agent.paused", modelStopped)
+		return
+	case errors.Is(err, agent.ErrToolNotAllowed) && s.Chat:
+		reason := agentToolDenied
+		if m.agent.attempts == s.MaxTurns {
+			reason = agentBudget
+		}
+		finish("agent.failed", reason)
 		return
 	case err != nil:
 		finish("agent.failed", modelFailureReason(err))
@@ -360,7 +430,13 @@ func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 	if finalTurn {
 		tools = nil // The last prompt asks for a final answer only.
 	}
-	answer, observation, err := agent.Parse(text, tools)
+	var answer string
+	var observation *agent.Observation
+	if s.Chat {
+		answer, observation, err = t.nativeReply(s, out, tools)
+	} else {
+		answer, observation, err = agent.Parse(out.Text, tools)
+	}
 	switch {
 	case finalTurn && errors.Is(err, agent.ErrToolNotAllowed):
 		finish("agent.failed", agentBudget)
@@ -370,12 +446,14 @@ func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 		finish("agent.failed", agentInvalidReply)
 	case observation != nil && r.modelBudgetExhausted():
 		e.commit(r, r.agentLimit(t, s))
+	case observation != nil && observation.Tool == privateFindTool:
+		e.commit(r, t.agentFind(observation))
 	case observation != nil && workspace.IsTool(observation.Tool):
 		e.prepareWorkspaceLocked(r, t, s, *observation)
 	case observation != nil:
 		c := t.agentResult("agent.observed", Checkpoint{"waiting", s.ID, "agent"})
 		c.Observation = observation
-		e.commit(r, c)
+		e.commitAgentObservation(r, t, c)
 	default:
 		e.commit(r, t.agentAnswer(s, &answer))
 	}

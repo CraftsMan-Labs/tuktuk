@@ -40,7 +40,7 @@ export interface EffectIntent {
   key: string;
   createdAt: string;
 }
-export interface Observation { tool: string; input: string; result: string; feedback?: string }
+export interface Observation { tool: string; input: string; result: string; feedback?: string; callId?: string }
 export interface WorkspaceCheck { path: string; args: string[] | null; sha256: string }
 export interface WorkspaceGrant { id: string; files: string[]; tools: string[]; check?: WorkspaceCheck }
 export interface WorkspaceProposal { path: string; sha256: string; old?: string; new?: string; check?: WorkspaceCheck }
@@ -51,6 +51,7 @@ export interface AgentPreview {
   history: Observation[];
   workspace?: string;
   proposal?: WorkspaceProposal;
+  find?: Observation;
   reviewFinal?: boolean;
   draft?: string;
 }
@@ -71,13 +72,14 @@ export interface ModelAccount {
   models: string[];
   labels?: Record<string,string>;
   workspaces?: Record<string,WorkspaceGrant>;
+  localFind?: boolean;
   binding: string;
   status: "ready" | "disabled" | "unavailable" | "no-models" | "sign-in-required" | "consent-required";
 }
 interface Checkpoint {
   state: "pending" | "waiting" | "sleeping" | "completing" | Outcome;
   stepId: string;
-  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "agent" | "workspace" | "apply" | "answer" | "done";
+  phase: "execute" | "approval" | "signal" | "join" | "cleanup" | "effect" | "review" | "reconcile" | "model" | "infer" | "agent" | "workspace" | "apply" | "answer" | "find" | "find_apply" | "done";
 }
 export interface Task extends Checkpoint {
   id: string;
@@ -93,6 +95,7 @@ export interface Task extends Checkpoint {
   model?: ModelProposal;
   output?: string;
   outputKind?: "agent";
+  toolCalls?: Observation[];
 }
 interface SignalReceipt {
   name: string;
@@ -132,6 +135,9 @@ type Transition = { version: 1; taskId: string; from: Checkpoint; to: Checkpoint
   | { kind: "agent.proposed"; turn: number; intentSeq: number; proposal: WorkspaceProposal; workspace: string }
   | { kind: "agent.approved" | "agent.rejected"; turn: number; approvalSeq: number; actor: string; commandId: string; decision: Decision }
   | { kind: "agent.observed"; turn: number; intentSeq?: number; observation: Observation }
+  | { kind: "agent.find"; turn: number; intentSeq: number; observation: Observation }
+  | { kind: "agent.find_decided"; turn: number; approvalSeq: number; actor: string; commandId: string; decision: "home" | "machine" | "reject" }
+  | { kind: "agent.find_finished"; turn: number; observation: Observation; resolution: "private" | "incomplete" | "interrupted" }
   | { kind: "agent.completed"; turn: number; intentSeq: number; output: string }
   | { kind: "agent.drafted"; turn: number; intentSeq: number; output: string }
   | { kind: "agent.accepted" | "agent.declined"; turn: number; approvalSeq: number; actor: string; commandId: string; decision: "accept" | "reject" }
@@ -189,10 +195,11 @@ function sameAgent(a: AgentPreview | undefined, b: AgentPreview | undefined) {
   if (!a || !b) return a===b;
   return a.turn===b.turn && a.maxTurns===b.maxTurns && a.tools.length===b.tools.length
     && a.reviewFinal===b.reviewFinal && a.draft===b.draft && a.workspace===b.workspace && sameProposal(a.proposal,b.proposal)
+    && a.find?.callId===b.find?.callId && a.find?.input===b.find?.input
     && a.tools.every((tool,i) => tool===b.tools[i]) && a.history.length===b.history.length
-    && a.history.every(({tool,input,result,feedback},i) => {
+    && a.history.every(({tool,input,result,feedback,callId},i) => {
       const prior = b.history[i];
-      return tool===prior.tool && input===prior.input && result===prior.result && feedback===prior.feedback;
+      return tool===prior.tool && input===prior.input && result===prior.result && feedback===prior.feedback && callId===prior.callId;
     });
 }
 export function sameModel(a: ModelProposal | undefined, b: ModelProposal) {

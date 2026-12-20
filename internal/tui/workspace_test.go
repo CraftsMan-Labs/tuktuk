@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/engine"
 )
 
@@ -56,7 +57,18 @@ func TestResumeAndBranchWithoutDiscovery(t *testing.T) {
 	a.openChat()
 	original := []string{"first", "one", "second", "two"}
 	session := engine.Session{SessionSummary: engine.SessionSummary{ID: "source", Account: "lab", Model: "demo"}, Binding: strings.Repeat("a", 64), Messages: original}
+	session.ToolCalls = []agent.Observation{
+		{Tool: "calculate", Input: "6*7", Result: "42", CallID: "call-latest"},
+		{Tool: "find_path", Input: `{"kind":"file","name":"private-query"}`, Result: agent.FindPrivate, CallID: "find-latest"},
+	}
 	a.workspaceResult(query{kind: "resume"}, update{session: session})
+	rows := strings.Join(a.rows, "\n")
+	if !strings.Contains(rows, "Tool · calculate") || strings.Index(rows, "Tool · calculate") >= strings.LastIndex(rows, "Assistant\n") {
+		t.Fatal("completed checkpoint omitted its latest run's call", rows)
+	}
+	if !strings.Contains(rows, "Local search · Complete (private results not saved)") || strings.Contains(rows, "private-query") || strings.Contains(rows, "guess matches") {
+		t.Fatal("resumed search did not show status only", rows)
+	}
 	typeKeys(&a, "blocked")
 	if a.busy() || a.chat.draft != "blocked" || !strings.Contains(a.notice, "read-only") {
 		t.Fatal("cold resume spent old authority")
@@ -67,6 +79,9 @@ func TestResumeAndBranchWithoutDiscovery(t *testing.T) {
 	a.handle(key{name: "enter"})
 	if !slices.Equal(a.chat.messages, original[:2]) || a.chat.runID != "" || a.busy() {
 		t.Fatal("branch included later messages or dispatched")
+	}
+	if strings.Contains(strings.Join(a.rows, "\n"), "Tool · calculate") {
+		t.Fatal("branch included a call from a dropped turn")
 	}
 	a.chat.messages = append(a.chat.messages, "different")
 	if original[2] != "second" {

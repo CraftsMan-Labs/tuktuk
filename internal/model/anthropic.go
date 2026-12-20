@@ -1,17 +1,47 @@
 package model
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"io"
 	"strings"
+
+	"tuktuk/internal/agent"
 )
+
+type anthropicRequest struct {
+	Model      string               `json:"model"`
+	Messages   any                  `json:"messages"`
+	Stream     bool                 `json:"stream"`
+	MaxTokens  int                  `json:"max_tokens"`
+	Tools      []wireTool           `json:"tools,omitempty"`
+	ToolChoice *anthropicToolChoice `json:"tool_choice,omitempty"`
+}
+
+type anthropicToolChoice struct {
+	Type            string `json:"type"`
+	DisableParallel bool   `json:"disable_parallel_tool_use"`
+}
+
+type anthropicHistoryMessage struct {
+	Role    string                  `json:"role"`
+	Content []anthropicHistoryBlock `json:"content"`
+}
+
+type anthropicHistoryBlock struct {
+	Type      string         `json:"type"`
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	Input     jsontext.Value `json:"input,omitempty"`
+	ToolUseID string         `json:"tool_use_id,omitempty"`
+	Content   *string        `json:"content,omitzero"`
+}
 
 type anthropicBlock struct {
 	Type  string         `json:"type"`
+	ID    string         `json:"id"`
 	Text  *string        `json:"text"`
 	Name  string         `json:"name"`
 	Input jsontext.Value `json:"input"`
@@ -29,22 +59,22 @@ func anthropicStop(reason string) bool {
 	return reason == "end_turn" || reason == "stop_sequence"
 }
 
-func readAnthropicMessage(body io.Reader, search bool, configuredCap int, usage *usageSample) (string, error) {
+func readAnthropicMessage(body io.Reader, calls *nativeTurn, configuredCap int, usage *usageSample) (TextOutput, error) {
 	var msg anthropicMessage
 	if err := readJSON(body, maxResponseBytes, &msg); errors.Is(err, ErrOutputLimit) {
-		return "", outputLimit()
+		return TextOutput{}, outputLimit()
 	} else if err != nil {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	if msg.Type != "message" || msg.Role != "assistant" {
-		return "", ErrUncertain
+		return TextOutput{}, ErrUncertain
 	}
 	usage.capture(msg.Usage, usageAnthropic)
-	if !anthropicStop(msg.StopReason) && !(search && msg.StopReason == "tool_use") {
-		return "", ErrUncertain
+	if !anthropicStop(msg.StopReason) && msg.StopReason != "tool_use" {
+		return TextOutput{}, ErrUncertain
 	}
 	if err := checkOutputTokens(msg.Usage, configuredCap); err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	var text strings.Builder
 	var call *anthropicBlock
@@ -52,7 +82,7 @@ func readAnthropicMessage(body io.Reader, search bool, configuredCap int, usage 
 		block := &msg.Content[i]
 		if block.Type == "tool_use" {
 			if msg.StopReason != "tool_use" || call != nil {
-				return "", ErrUncertain
+				return TextOutput{}, ErrUncertain
 			}
 			call = block
 			continue
@@ -61,18 +91,18 @@ func readAnthropicMessage(body io.Reader, search bool, configuredCap int, usage 
 			continue
 		}
 		if block.Type != "text" || block.Text == nil {
-			return "", ErrUncertain
+			return TextOutput{}, ErrUncertain
 		}
 		if len(*block.Text) > MaxOutputBytes-text.Len() {
-			return "", outputLimit()
+			return TextOutput{}, outputLimit()
 		}
 		text.WriteString(*block.Text)
 	}
 	if msg.StopReason == "tool_use" {
 		if call == nil {
-			return "", ErrUncertain
+			return TextOutput{}, ErrUncertain
 		}
-		return searchProposal(call.Name, call.Input)
+		return calls.parseCall(call.ID, call.Name, call.Input)
 	}
 	return completed(&text)
 }
@@ -85,7 +115,7 @@ func anthropicBlockIndex(got *int, want int, block string) bool {
 	return want == 0 && block != "tool_use"
 }
 
-func readAnthropicStream(ctx context.Context, body io.Reader, search bool, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (string, error) {
+func readAnthropicStream(ctx context.Context, body io.Reader, calls *nativeTurn, configuredCap int, onDelta func(context.Context, string), usage *usageSample) (TextOutput, error) {
 	var call *anthropicBlock
 	var args strings.Builder
 	var text strings.Builder
@@ -114,7 +144,7 @@ func readAnthropicStream(ctx context.Context, body io.Reader, search bool, confi
 			return false, nil
 		case "message_start":
 			if started || event.Message.Type != "" && event.Message.Type != "message" ||
-				event.Message.Role != "assistant" || len(event.Message.Content) != 0 {
+				event.Message.Role != "assistant" || len(event.Message.Content) != 0 || event.Message.StopReason != "" {
 				return false, ErrUncertain
 			}
 			started = true
@@ -137,7 +167,10 @@ func readAnthropicStream(ctx context.Context, body io.Reader, search bool, confi
 			block = event.Block.Type
 			switch block {
 			case "tool_use":
-				if !search || call != nil || event.Block.Name != findPathTool || len(event.Block.Input) > maxFindArgs {
+				if !calls.offers(event.Block.Name) {
+					return false, errUnsolicitedCall
+				}
+				if call != nil || !agent.ValidCallID(event.Block.ID) || len(event.Block.Input) > maxNativeArgs {
 					return false, ErrUncertain
 				}
 				call = &event.Block
@@ -157,7 +190,7 @@ func readAnthropicStream(ctx context.Context, body io.Reader, search bool, confi
 			switch block {
 			case "tool_use":
 				if event.Delta.Type != "input_json_delta" || event.Delta.Partial == nil ||
-					len(*event.Delta.Partial) > maxFindArgs-args.Len() {
+					len(*event.Delta.Partial) > maxNativeArgs-args.Len() {
 					return false, ErrUncertain
 				}
 				args.WriteString(*event.Delta.Partial)
@@ -190,20 +223,18 @@ func readAnthropicStream(ctx context.Context, body io.Reader, search bool, confi
 		return false, nil
 	})
 	if err != nil {
-		return "", err
+		return TextOutput{}, err
 	}
 	if call != nil {
 		if args.Len() != 0 {
-			// Anthropic starts streamed tool input with an empty object. Do
-			// not accept two different inputs for a single proposal.
-			input := bytes.TrimSpace(call.Input)
-			if len(input) != 0 && (len(input) < 2 || input[0] != '{' ||
-				input[len(input)-1] != '}' || len(bytes.TrimSpace(input[1:len(input)-1])) != 0) {
-				return "", ErrUncertain
+			// A streamed tool-use block starts with an empty input object.
+			var initial map[string]jsontext.Value
+			if json.Unmarshal(call.Input, &initial) != nil || initial == nil || len(initial) != 0 {
+				return TextOutput{}, ErrUncertain
 			}
-			return searchProposal(call.Name, []byte(args.String()))
+			return calls.parseCall(call.ID, call.Name, []byte(args.String()))
 		}
-		return searchProposal(call.Name, call.Input)
+		return calls.parseCall(call.ID, call.Name, call.Input)
 	}
 	return completed(&text)
 }

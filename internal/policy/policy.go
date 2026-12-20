@@ -218,9 +218,14 @@ func Authorize(profile deployment.Profile, q Request) Decision {
 			}
 		case WorkspaceTarget:
 			tool, ok := agent.ContractFor(target.Tool)
-			if !ok || tool.Execution == agent.PureTool || target.TaskRef != g.TaskRef ||
+			if !ok || target.TaskRef != g.TaskRef ||
 				g.Workspace == "" || target.Workspace != g.Workspace || !slices.Contains(g.Tools, target.Tool) {
 				break
+			}
+			switch tool.Execution {
+			case agent.WorkspaceRead, agent.WorkspaceEdit, agent.WorkspaceCheck:
+			default:
+				return Decision{}
 			}
 			if tool.Execution == agent.WorkspaceCheck && profile != deployment.Connected {
 				break

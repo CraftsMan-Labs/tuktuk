@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/builtin"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/extensions"
@@ -36,6 +37,7 @@ type update struct {
 	link     string
 	err      error
 	partial  string
+	toolCall *agent.Observation
 	sessions engine.PageResult[engine.SessionSummary]
 	activity engine.PageResult[engine.Activity]
 	session  engine.Session
@@ -57,6 +59,8 @@ type query struct {
 	plugin         *pluginRequest
 	tool           builtin.Request
 	find           findRequest
+	findDecision   engine.FindDecision
+	chat           *chatPreview
 }
 
 func (s api) open(ctx context.Context, path string, body []byte, stream bool) (*http.Response, error) {
@@ -133,9 +137,11 @@ func (s api) fetch(ctx context.Context, q query) (u update) {
 		u.err = s.request(ctx, "runs", nil, &u.runs)
 	case "plans":
 		u.err = s.request(ctx, "plans", nil, &u.plans)
+	case "find-decision":
+		u = s.sendFindDecision(ctx, q.findDecision)
 	case "models":
 		u.err = s.request(ctx, "models", nil, &u.accounts)
-	case "submit":
+	case "submit", "find-cancel":
 		var v engine.View
 		if q.command.verb == "signal" {
 			var reply struct {
@@ -211,6 +217,12 @@ func (a *console) watch() {
 
 func (a *console) receive(u update) {
 	q := a.pending
+	if u.toolCall != nil {
+		a.chat.partial = ""
+		a.chat.addToolCall(u.toolCall, len(a.chat.messages))
+		a.transcript()
+		return
+	}
 	if u.partial != "" {
 		a.chat.partial = u.partial
 		a.transcript()

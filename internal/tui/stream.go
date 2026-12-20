@@ -11,13 +11,14 @@ import (
 	"strings"
 	"time"
 
+	"tuktuk/internal/agent"
 	"tuktuk/internal/engine"
 	"tuktuk/internal/model"
 )
 
 func (s api) streamChat(ctx context.Context, q query, out chan<- update) {
 	v, err := s.chatResponse(ctx, q, out)
-	if err == nil && (v.ID != q.id || v.PlanID != "chat" || len(v.Tasks) != 1 || v.Tasks[0].ID != v.ID || v.LastSeq < 1) {
+	if err == nil && (!validChatView(v) || v.ID != q.id) {
 		err = errors.New("invalid chat result")
 	}
 	select {
@@ -50,17 +51,30 @@ func (s api) chatResponse(ctx context.Context, q query, out chan<- update) (*eng
 	var next time.Time
 	for scanner.Scan() {
 		var item struct {
-			Delta string       `json:"delta"`
-			View  *engine.View `json:"view"`
-			Error string       `json:"error"`
+			Delta string             `json:"delta"`
+			Tool  *agent.Observation `json:"tool"`
+			View  *engine.View       `json:"view"`
+			Error string             `json:"error"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &item) != nil || item.Error != "" || reader.N == 0 {
 			break
 		}
-		if item.View != nil && item.Delta == "" {
-			return item.View, nil
+		if item.Delta == "" {
+			switch {
+			case item.View != nil && item.Tool == nil:
+				return item.View, nil
+			case item.View == nil && item.Tool != nil && agent.ValidCallID(item.Tool.CallID):
+				text.Reset()
+				next = time.Time{}
+				select {
+				case out <- update{toolCall: item.Tool}:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				continue
+			}
 		}
-		if item.View != nil || item.Delta == "" || text.Len()+len(item.Delta) > model.MaxOutputBytes {
+		if item.View != nil || item.Tool != nil || item.Delta == "" || text.Len()+len(item.Delta) > model.MaxOutputBytes {
 			break
 		}
 		text.WriteString(item.Delta)

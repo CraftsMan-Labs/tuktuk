@@ -108,8 +108,8 @@ func TestCustomCompletionRejectsPartialOutput(t *testing.T) {
 		strings.Replace(completionStop, "stop", "length", 1) + completionDone,
 		completionStop + `data: {"choices":[],"usage":{"completion_tokens":11}}` + "\n\n" + completionDone,
 		completionStop + completionDelta + completionDone} {
-		out, err := readCompletionStream(t.Context(), strings.NewReader(completionDelta+tail), false, 10, nil, nil)
-		if out != "" || !errors.Is(err, ErrUncertain) {
+		out, err := readCompletionStream(t.Context(), strings.NewReader(completionDelta+tail), nil, 10, nil, nil)
+		if out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
 			t.Fatal("accepted partial stream", tail, out, err)
 		}
 	}
@@ -117,7 +117,7 @@ func TestCustomCompletionRejectsPartialOutput(t *testing.T) {
 		`{"choices":[{"message":{"role":"assistant","content":"partial"},"finish_reason":"length"}]}`,
 		`{"choices":[{"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],"usage":{"completion_tokens":11}}`,
 	} {
-		if out, err := readCompletion(strings.NewReader(body), false, 10, nil); out != "" || !errors.Is(err, ErrUncertain) {
+		if out, err := readCompletion(strings.NewReader(body), nil, 10, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
 			t.Fatal("accepted incomplete or over-budget answer", out, err)
 		}
 	}

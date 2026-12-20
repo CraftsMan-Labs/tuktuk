@@ -3,7 +3,6 @@ package engine
 import (
 	"errors"
 	"slices"
-	"strings"
 
 	"tuktuk/internal/agent"
 	"tuktuk/internal/model"
@@ -121,7 +120,8 @@ func workspaceRead(tool string) bool {
 // Workspace bytes are historical data, unlike a recomputable pure result.
 // Validate their shape and authority without opening any file during replay.
 func (t *task) expectedRead(s plan.Step, o *agent.Observation) (change, bool) {
-	if o.Feedback != "" || !slices.Contains(s.Tools, o.Tool) || !workspace.ValidInput(o.Tool, o.Input) || len(o.Result) > workspace.MaxResultBytes || strings.IndexByte(o.Result, 0) >= 0 {
+	if o.Feedback != "" || !slices.Contains(s.Tools, o.Tool) || !workspace.ValidInput(o.Tool, o.Input) ||
+		!workspace.ValidReadResult(o.Tool, o.Input, o.Result) || (!s.Chat && o.CallID != "") {
 		return change{}, false
 	}
 	c := t.agentResult("agent.observed", Checkpoint{"waiting", s.ID, "agent"})
@@ -131,7 +131,7 @@ func (t *task) expectedRead(s plan.Step, o *agent.Observation) (change, bool) {
 
 func (t *task) expectedProposal(s plan.Step, c change) (change, bool) {
 	o := c.Observation
-	if o == nil || o.Result != "" || o.Feedback != "" || c.Proposal == nil || !slices.Contains(s.Tools, o.Tool) || !workspace.ValidProposal(o.Tool, o.Input, *c.Proposal) {
+	if o == nil || o.Result != "" || o.Feedback != "" || o.CallID != "" || c.Proposal == nil || !slices.Contains(s.Tools, o.Tool) || !workspace.ValidProposal(o.Tool, o.Input, *c.Proposal) {
 		return change{}, false
 	}
 	d := t.agentResult("agent.proposed", Checkpoint{"waiting", s.ID, "workspace"})
@@ -268,7 +268,7 @@ func (e *Engine) prepareWorkspaceLocked(r *run, t *task, s plan.Step, o agent.Ob
 	if !ok {
 		c = r.workspaceFailure(t, s, workspaceDenied)
 	}
-	e.commit(r, c)
+	e.commitAgentObservation(r, t, c)
 }
 
 func (e *Engine) applyWorkspaceLocked(r *run, t *task, s plan.Step) {

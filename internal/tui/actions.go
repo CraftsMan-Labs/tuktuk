@@ -122,6 +122,10 @@ func billingMode(mode string) string {
 func (a *console) modelConsent(accounts []model.Account) error {
 	t := a.selected()
 	m := t.Model
+	native := a.view.PlanID == "chat" && m.Agent != nil
+	if native && m.Warning != "" {
+		return errors.New("Native chat did not confirm this attempt. Do not resend; inspect the recorded run.")
+	}
 	for _, account := range accounts {
 		if account.Account != m.Account || account.Status != "ready" || !model.ValidBinding(account.Binding) || !slices.Contains(account.Models, m.Model) || m.Binding != "" && m.Binding != account.Binding {
 			continue
@@ -136,14 +140,32 @@ func (a *console) modelConsent(accounts []model.Account) error {
 		if p := m.Agent; p != nil {
 			cmd.MaxTurns = p.MaxTurns
 			calls = p.MaxTurns - p.Turn + 1
-			details = append(details, "Tools  "+strings.Join(p.Tools, ", "), "Subsequent prompts include tool inputs, results and review feedback.")
+			details = append(details, "Tools  "+strings.Join(p.Tools, ", "))
+			if native {
+				if slices.Contains(p.Tools, "find_path") {
+					if !account.LocalFind {
+						return errors.New("Private local search is not allowed")
+					}
+					details = append(details, "Private local searches require separate review; only status reaches the model.")
+				}
+				details = append(details, "Subsequent requests can include staged tool inputs and results.")
+			} else {
+				details = append(details, "Subsequent prompts include tool inputs, results and review feedback.")
+			}
 			if slices.ContainsFunc(p.Tools, workspace.IsTool) {
 				g, ok := account.Workspaces[m.Model]
 				if !ok || account.Mode != "local" || !g.Allows(p.Tools) || p.Workspace != "" && p.Workspace != g.ID {
 					return errors.New("Workspace is not granted")
 				}
 				cmd.Workspace = g.ID
-				details = append(details, "Workspace grant  "+encoded(g), "Each edit or check requires separate approval.")
+				if native {
+					details = append(details, "Staged read-only grant  "+g.ID)
+					for _, path := range g.Files {
+						details = append(details, "  "+quote(path))
+					}
+				} else {
+					details = append(details, "Workspace grant  "+encoded(g), "Each edit or check requires separate approval.")
+				}
 			}
 			if p.ReviewFinal {
 				details = append(details, "Final answers require review.")

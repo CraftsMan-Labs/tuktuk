@@ -121,6 +121,7 @@ type run struct {
 	modelCommands     map[command]ModelRequest
 	workspaceCmds     map[command]WorkspaceDecision
 	agentReviews      map[command]AgentReview
+	findCommands      map[command]FindDecision
 	activeWork        map[*task]context.CancelFunc
 	modelAttempts     int
 	startCommandID    string
@@ -484,6 +485,7 @@ func (r *run) view() View {
 		if t.model != nil && !t.Blocked() {
 			public.Model = t.model.preview(s, t.Phase)
 		}
+		public.ToolCalls = slices.Clone(t.toolCalls)
 		if t.output != nil {
 			text := *t.output
 			public.Output = &text

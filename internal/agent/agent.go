@@ -29,6 +29,7 @@ type Observation struct {
 	Input    string `json:"input"`
 	Result   string `json:"result"`
 	Feedback string `json:"feedback,omitempty"`
+	CallID   string `json:"callId,omitempty"`
 }
 
 type Preview struct {
@@ -38,16 +39,43 @@ type Preview struct {
 	History     []Observation       `json:"history"`
 	Workspace   string              `json:"workspace,omitempty"`
 	Proposal    *workspace.Proposal `json:"proposal,omitempty"`
+	Find        *Observation        `json:"find,omitempty"`
 	Draft       string              `json:"draft,omitempty"`
 	ReviewFinal bool                `json:"reviewFinal,omitzero"`
 }
 
 func ValidTools(tools []string) bool {
+	return validTools(tools, false)
+}
+
+// ValidNativeTools allows only read-only workspace, pure and operator Find tools.
+func ValidNativeTools(tools []string) bool {
+	return validTools(tools, true)
+}
+
+func validTools(tools []string, native bool) bool {
 	if len(tools) == 0 {
 		return false
 	}
 	for i, tool := range tools {
-		if _, ok := ContractFor(tool); !ok || slices.Contains(tools[:i], tool) {
+		c, ok := ContractFor(tool)
+		if !ok || (native && !nativeTool(c.Execution)) || (!native && c.Execution == OperatorFind) ||
+			slices.Contains(tools[:i], tool) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidCallID checks the provider call identity used to correlate native turns.
+func ValidCallID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := range len(id) {
+		b := id[i]
+		if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+			b == '_' || b == '-' || b == '.' || b == ':') {
 			return false
 		}
 	}
@@ -122,7 +150,7 @@ func Parse(reply string, tools []string) (final string, observation *Observation
 		return "", nil, errors.New("expected string tool and input fields")
 	}
 	c, ok := ContractFor(tool)
-	if !ok || !slices.Contains(tools, tool) {
+	if !ok || c.Execution == OperatorFind || !slices.Contains(tools, tool) {
 		return "", nil, ErrToolNotAllowed
 	}
 	if err := c.validateInput(tool, input); err != nil {

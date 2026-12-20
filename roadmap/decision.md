@@ -57,6 +57,14 @@ The static text step can’t represent a previous assistant reply without mixing
 
 Existing plans and journals retain their meaning. Before rolling back to an older binary, stop the server and preserve the home. Use a verified pre-chat backup in a separate home: older readers reject the new step member. Don’t strip it from a journal or replay the request as plain text.
 
+### Native tools in chat
+
+The text-only chat contract cannot return a result to the model as a tool message. That affects both read-only questions about a staged workspace and private name lookups that need a decision in either client. A workflow that asks the provider to print JSON can run tools for its own task, but it loses the provider's call identity and structured multi-message exchange. An inspector card can display a result; it cannot authorize the next turn or preserve a shared, resumable review. Inferring authority from a sentence or an assistant's `/find` text would cross that boundary.
+
+Reuse the bounded [agent step](plns/MILESTONE-10.md), [workspace grants](plns/MILESTONE-11.md) and model authorization. Add opt-in tools to the chat preview and map the permitted schemas and correlated observations onto each adapter's native messages. Allow one call per attempt and reserve the last attempt for text. The engine owns budgets, grants and replay; neither client nor provider can widen them. A staged read is eligible for that local model and journal, subject to inspection. A host lookup requires a separate, durable operator decision and gives the model only a fixed status. Keep explicit `/find` local and model-free. No plugin, shell, new runtime or third-party code is required.
+
+Tools remain off by default. Existing text chat requests and non-chat agent plans and journals keep their meaning. A new chat agent plan or transition is not safe to open with an old reader. For a behavioral rollback, turn tools off and cancel any pending run you do not intend to finish. For a binary rollback, stop intake and follow the [matched executable, configuration and stopped-home restore procedure](plns/API-V1.md#verify-an-upgrade-and-retain-a-rollback-pair). Preserve the upgraded home separately; do not strip fields or replay newer runs as text. An old backup cannot recover newer receipts or transient search results.
+
 ## Where I draw the security boundary
 
 I want as few external dependencies as practical, but I won’t write my own cryptography to reach zero. I’ll use the standard library first and apply the same [dependency review](feature-matrix.md#dependency-approval) to build tools, transitive packages and code copied into the repository.

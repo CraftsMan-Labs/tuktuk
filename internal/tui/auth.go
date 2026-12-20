@@ -188,6 +188,7 @@ func (a *console) suspendModelAccount(account string) {
 		// credential behind. Keep history readable, but require selection
 		// against a confirmed catalog before it can be sent again.
 		a.chat.target.mode = ""
+		a.chat.tools = false
 	}
 }
 

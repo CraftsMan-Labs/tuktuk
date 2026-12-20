@@ -32,7 +32,7 @@ func (t *task) complete(kind, outcome string) change {
 }
 
 func (t *task) unresolved() bool {
-	return t.effect != nil || t.Phase == "infer" || t.Phase == "apply"
+	return t.effect != nil || t.Phase == "infer" || t.Phase == "apply" || t.Phase == "find_apply"
 }
 
 func (r *run) cancelIntent(t *task, actor, id string) (change, bool) {

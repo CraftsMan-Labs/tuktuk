@@ -472,6 +472,16 @@ details pre { margin-top:1rem }
 #chat-progress::after { content:""; display:block; block-size:var(--chat-actions-height) }
 .chat-message { min-width:0; overflow-wrap:anywhere }
 .chat-message + .chat-message { margin-block-start:1.3rem }
+.chat-tool-list:not(:empty) { display:grid; min-width:0; gap:.6rem; margin-block:1rem }
+.chat-tool-list .chat-find { margin:0 }
+.chat-tool {
+  min-width:0; margin:0; padding:.36rem .65rem;
+  border:1px solid var(--line); border-inline-start:3px solid var(--blue);
+  border-radius:6px; background:var(--side); overflow-wrap:anywhere;
+}
+.chat-tool > summary { padding-block:.2rem; color:var(--ink); font:650 .79rem/1.45 var(--mono); cursor:pointer }
+.chat-tool > dl { margin-block:.3rem .15rem }
+.chat-tool :is(pre,code),.chat-grant-files { unicode-bidi:isolate; overflow-wrap:anywhere }
 .chat-message > h3 { display:flex; align-items:baseline; gap:.65rem; color:var(--green); font:700 .74rem/1.5 var(--mono); letter-spacing:.07em; margin-block-end:.5rem; text-transform:uppercase }
 .chat-question { margin-inline-start:clamp(.6rem,5%,2.25rem); padding:.8rem 1rem; background:color-mix(in srgb,var(--wash) 72%,var(--bg)); border-radius:10px 10px 2px 10px }
 .chat-question > h3 { color:var(--soft); margin-block-end:.28rem }
@@ -527,6 +537,8 @@ details pre { margin-top:1rem }
 .chat-composer-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.45rem; margin-top:.62rem }
 #chat-model-open { min-width:0; max-width:50%; text-align:start; justify-content:start; color:var(--green) }
 #chat-model-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#chat-tools-toggle { font-family:var(--mono); font-size:.76rem }
+#chat-tools-toggle[aria-pressed=true] { border-color:currentColor; color:var(--green); background:var(--wash) }
 #chat-review-open { margin-inline-start:auto }
 #chat-execution { display:flex; justify-content:space-between; align-items:center; gap:.4rem; margin-block-end:.42rem; font:.73rem/1.4 var(--mono); color:var(--soft) }
 #chat-error { font-size:.84rem; border-inline-start:3px solid var(--red); background:var(--rose); padding:.5rem .65rem; margin-block:.4rem }
@@ -542,23 +554,43 @@ details pre { margin-top:1rem }
 .chat-model-choice code { grid-column:1; grid-row:2; color:var(--soft); font-size:.76rem }
 .chat-model-choice span { color:var(--green); font-size:.76rem }
 #chat-review-evidence h3 { margin-block:.85rem .35rem }
-.chat-find-proposal { margin-block-start:.65rem; color:var(--green); background:var(--wash) }
-.chat-find-evidence { grid-template-columns:auto minmax(0,1fr); margin-block:1rem; background:var(--side) }
-#chat-find-name { white-space:pre-wrap; overflow-wrap:anywhere }
-.chat-find-scope { display:flex; flex-wrap:wrap; gap:.45rem; min-width:0; margin:0; padding:0; border:0 }
-.chat-find-scope legend { margin-block-end:.35rem; font-size:.88rem; font-weight:600 }
+.chat-grant-files { margin:0; padding-inline-start:1.1rem }
+.task-find-review { margin-block-start:.45rem }
+.chat-find {
+  padding:.7rem .85rem; border:1px solid var(--line); border-inline-start:3px solid var(--green);
+  border-radius:8px; background:var(--side);
+}
+.chat-find > h3 { justify-content:space-between; flex-wrap:wrap; gap:.2rem .6rem; margin-block-end:.4rem }
+.chat-find-badge { color:var(--soft); font-size:.68rem; font-weight:600; letter-spacing:0; text-transform:none }
+.chat-find-evidence { grid-template-columns:auto minmax(0,1fr); margin-block:.45rem; padding:.4rem .6rem }
+.chat-find-evidence code { white-space:pre-wrap; overflow-wrap:anywhere; font-variant-ligatures:none }
+.chat-find-status,.chat-find-policy,.chat-find-error { font-size:.81rem }
+.chat-find[data-find-state=searching] .chat-find-status { color:var(--blue) }
+.chat-find[data-find-state=completed] .chat-find-status { color:var(--green) }
+.chat-find-model-status {
+  margin-block-start:.5rem; padding-block-start:.45rem; border-block-start:1px solid var(--line);
+  font-size:.78rem; color:var(--soft); white-space:pre-wrap; unicode-bidi:plaintext;
+}
+.chat-find-form { margin-block-start:.55rem }
+.chat-find-fields { display:flex; flex-wrap:wrap; align-items:end; gap:.3rem .55rem }
+.chat-find-scope { display:flex; flex-wrap:wrap; gap:.4rem; min-width:0; margin:0; padding:0; border:0 }
+.chat-find-scope legend { margin-block-end:.28rem; font-size:.83rem; font-weight:600 }
 .chat-find-scope label {
-  display:flex; align-items:center; flex:1 1 8rem; gap:.6rem; min-height:2.75rem; margin:0;
-  padding:.45rem .7rem; border:1px solid var(--line); border-radius:8px; cursor:pointer;
+  display:flex; align-items:center; gap:.5rem; min-height:2.65rem; margin:0; padding:.34rem .65rem;
+  border:1px solid var(--line); border-radius:7px; background:var(--bg); cursor:pointer;
 }
 .chat-find-scope label:has(input:checked) { border-color:currentColor; color:var(--green); background:var(--wash) }
-.chat-find-scope input { width:1.1rem; height:1.1rem; flex:none; margin:0; accent-color:var(--green) }
-#chat-find-fields > label { margin-block:.95rem .25rem }
-#chat-find-fields p,#chat-find-form [role] { font-size:.84rem }
-#chat-find-policy { margin-block-start:.5rem }
-#chat-find-status:not(:empty),#chat-find-result { margin-block-start:.85rem }
-#chat-find-text { margin-block-start:.45rem; max-height:35dvh; overflow-wrap:anywhere; direction:ltr; unicode-bidi:isolate }
-#chat-find-form footer { flex-wrap:wrap }
+.chat-find-scope input { width:1rem; height:1rem; flex:none; margin:0; accent-color:var(--green) }
+.chat-find-policy { flex-basis:100%; line-height:1.4 }
+.chat-find-login { flex:1 1 8rem; min-width:0; max-width:21rem; margin:0; font-size:.83rem; font-weight:600 }
+.chat-find-code { margin:.22rem 0 0; padding:.4rem .6rem }
+.chat-find-actions { display:flex; flex-wrap:wrap; gap:.4rem; margin-block-start:.6rem }
+.chat-find-actions button { padding:.33rem .65rem; font-size:.83rem }
+.chat-find-error { margin-block:.35rem 0 }
+.chat-find-text {
+  margin-block-start:.45rem; padding:.55rem .65rem; max-height:none; overflow:visible;
+  overflow-wrap:anywhere; direction:ltr; unicode-bidi:isolate; font-variant-ligatures:none;
+}
 
 @media (max-width:700px) {
   #workspace { --workspace-header:97px; grid-template-rows:var(--workspace-header) auto minmax(0,1fr) }
@@ -582,6 +614,8 @@ details pre { margin-top:1rem }
   .chat-text { font-size:max(1.035rem,15px); line-height:1.62 }
   .chat-code-header { padding-inline:.55rem }
   .chat-code pre { padding:.65rem .7rem }
+  .chat-find { padding:.65rem .7rem }
+  .chat-find-code { font-size:max(1rem,16px) }
   .chat-composer-shell { padding-block-start:.45rem }
   #chat-composer { padding:.42rem .55rem }
   #chat-draft { min-height:3.25rem; font-size:max(1rem,16px) }

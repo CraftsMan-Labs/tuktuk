@@ -188,18 +188,18 @@ func TestResponseOutputBounds(t *testing.T) {
 	const textPrefix = `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"`
 	const textSuffix = `"}]}]}`
 	max := strings.Repeat("é", MaxOutputBytes/2)
-	if out, err := readResponse(strings.NewReader(textPrefix + max + textSuffix), false, 0, nil); out != max || err != nil {
-		t.Fatalf("exact byte limit: output length %d, %v", len(out), err)
+	if out, err := readResponse(strings.NewReader(textPrefix+max+textSuffix), nil, 0, nil); out != (TextOutput{Text: max}) || err != nil {
+		t.Fatalf("exact byte limit: output length %d, %v", len(out.Text), err)
 	}
 	for _, body := range []string{textPrefix + max + "!" + textSuffix, localTurn + strings.Repeat(" ", maxResponseBytes)} {
-		if out, err := readResponse(strings.NewReader(body), false, 0, nil); out != "" || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrOutputLimit) {
-			t.Fatalf("oversized response: output length %d, %v", len(out), err)
+		if out, err := readResponse(strings.NewReader(body), nil, 0, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrOutputLimit) {
+			t.Fatalf("oversized response: output length %d, %v", len(out.Text), err)
 		}
 	}
 	for _, status := range []string{"incomplete", "failed", ""} {
 		body := strings.Replace(localTurn, `"completed"`, `"`+status+`"`, 1)
-		if out, err := readResponse(strings.NewReader(body), false, 0, nil); out != "" || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("nonterminal response %q: %q, %v", status, out, err)
+		if out, err := readResponse(strings.NewReader(body), nil, 0, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("nonterminal response %q: %+v, %v", status, out, err)
 		}
 	}
 }
@@ -207,16 +207,16 @@ func TestResponseOutputBounds(t *testing.T) {
 func TestStreamRequiresBoundedTerminalCompletion(t *testing.T) {
 	const delta = "\ufeff: keepalive\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"partial\"}\r\n\r\n"
 	const terminal = "data: {\"type\":\"response.completed\"}\n\n"
-	if out, err := readStream(t.Context(), strings.NewReader(delta+terminal), false, 0, nil, nil); out != "partial" || err != nil {
-		t.Fatalf("valid stream: %q, %v", out, err)
+	if out, err := readStream(t.Context(), strings.NewReader(delta+terminal), nil, 0, nil, nil); out != (TextOutput{Text: "partial"}) || err != nil {
+		t.Fatalf("valid stream: %+v, %v", out, err)
 	}
 	for _, ending := range []string{"", strings.TrimSuffix(terminal, "\n"), "data: [DONE]\n\n", "data: {\"type\":\"response.incomplete\"}\n\n"} {
-		if out, err := readStream(t.Context(), strings.NewReader(delta+ending), false, 0, nil, nil); out != "" || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("nonterminal stream %q: %q, %v", ending, out, err)
+		if out, err := readStream(t.Context(), strings.NewReader(delta+ending), nil, 0, nil, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("nonterminal stream %q: %+v, %v", ending, out, err)
 		}
 	}
-	if out, err := readStream(t.Context(), strings.NewReader(delta+"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture-private\"}}}\n\n"), false, 0, nil, nil); out != "" || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrLimit) || strings.Contains(err.Error(), "fixture-private") {
-		t.Fatalf("stream usage limit: %q, %v", out, err)
+	if out, err := readStream(t.Context(), strings.NewReader(delta+"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture-private\"}}}\n\n"), nil, 0, nil, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrLimit) || strings.Contains(err.Error(), "fixture-private") {
+		t.Fatalf("stream usage limit: %+v, %v", out, err)
 	}
 	oversize, err := json.Marshal(strings.Repeat("é", MaxOutputBytes/2+1))
 	if err != nil {
@@ -227,8 +227,8 @@ func TestStreamRequiresBoundedTerminalCompletion(t *testing.T) {
 		"data: " + strings.Repeat("x", maxEventBytes) + "\n\n" + terminal,
 		strings.Repeat(":"+strings.Repeat("x", 4094)+"\n", maxResponseBytes/4096) + terminal,
 	} {
-		if out, err := readStream(t.Context(), strings.NewReader(body), false, 0, nil, nil); out != "" || !errors.Is(err, ErrOutputLimit) || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("oversized stream: output length %d, %v", len(out), err)
+		if out, err := readStream(t.Context(), strings.NewReader(body), nil, 0, nil, nil); out != (TextOutput{}) || !errors.Is(err, ErrOutputLimit) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("oversized stream: output length %d, %v", len(out.Text), err)
 		}
 	}
 }
@@ -243,11 +243,11 @@ func TestProvisionalDeltasRespectStreamBudgets(t *testing.T) {
 		{tail: "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":6}}}\n\n", cap: 5},
 	} {
 		var seen strings.Builder
-		text, err := readStream(t.Context(), strings.NewReader(prefix+tc.tail), false, tc.cap, func(_ context.Context, delta string) {
+		out, err := readStream(t.Context(), strings.NewReader(prefix+tc.tail), nil, tc.cap, func(_ context.Context, delta string) {
 			seen.WriteString(delta)
 		}, nil)
-		if text != "" || !errors.Is(err, ErrUncertain) || seen.String() != "partial" {
-			t.Fatalf("settled = %q, err = %v, provisional length = %d", text, err, seen.Len())
+		if out != (TextOutput{}) || !errors.Is(err, ErrUncertain) || seen.String() != "partial" {
+			t.Fatalf("settled = %+v, err = %v, provisional length = %d", out, err, seen.Len())
 		}
 	}
 }
@@ -255,16 +255,16 @@ func TestProvisionalDeltasRespectStreamBudgets(t *testing.T) {
 func TestMalformedTextPartCannotProducePartialSuccess(t *testing.T) {
 	for _, part := range []string{`{"type":"output_text"}`, `{"type":"output_text","text":null}`, `{"type":"output_text","text":[]}`} {
 		body := `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"},` + part + `]}]}`
-		if out, err := readResponse(strings.NewReader(body), false, 0, nil); out != "" || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("malformed part %s: %q, %v", part, out, err)
+		if out, err := readResponse(strings.NewReader(body), nil, 0, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("malformed part %s: %+v, %v", part, out, err)
 		}
 	}
 	for _, delta := range []string{"", `,"delta":null`, `,"delta":[]`} {
 		body := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n" +
 			"data: {\"type\":\"response.output_text.delta\"" + delta + "}\n\n" +
 			"data: {\"type\":\"response.completed\"}\n\n"
-		if out, err := readStream(t.Context(), strings.NewReader(body), false, 0, nil, nil); out != "" || !errors.Is(err, ErrUncertain) {
-			t.Fatalf("malformed delta %q: %q, %v", delta, out, err)
+		if out, err := readStream(t.Context(), strings.NewReader(body), nil, 0, nil, nil); out != (TextOutput{}) || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("malformed delta %q: %+v, %v", delta, out, err)
 		}
 	}
 }

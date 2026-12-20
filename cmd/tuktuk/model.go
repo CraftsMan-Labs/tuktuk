@@ -211,8 +211,15 @@ func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pendi
 		}
 		remaining := agent.MaxTurns - agent.Turn + 1
 		answer = "yes " + strconv.Itoa(remaining)
-		question = fmt.Sprintf("Agent turn %d of %d. Tools: %q. Tool inputs and results return to this provider.\nAuthorize up to %d model requests? Type %s:",
-			agent.Turn, agent.MaxTurns, agent.Tools, remaining, answer)
+		disclosure := "Tool inputs and results return to this provider."
+		if slices.Contains(agent.Tools, "find_path") {
+			disclosure = "Local Find requires separate approval. Only its status returns to this provider, not matching paths or search scope."
+			if len(agent.Tools) > 1 {
+				disclosure += " Other tool inputs and results return to this provider."
+			}
+		}
+		question = fmt.Sprintf("Agent turn %d of %d. Tools: %q. %s\nAuthorize up to %d model requests? Type %s:",
+			agent.Turn, agent.MaxTurns, agent.Tools, disclosure, remaining, answer)
 	}
 	if _, err := fmt.Fprintln(output, question); err != nil {
 		return err

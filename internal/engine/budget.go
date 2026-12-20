@@ -69,7 +69,8 @@ func (r *run) overBudget(kind string) bool {
 }
 
 func needsModelBudget(kind string) bool {
-	return kind == "model.intent" || kind == "agent.intent" || kind == "agent.revised" || kind == "agent.approved"
+	return kind == "model.intent" || kind == "agent.intent" || kind == "agent.revised" ||
+		kind == "agent.approved" || kind == "agent.find_decided"
 }
 
 func (r *run) overExplicitBudget(kind string) bool {
@@ -84,7 +85,7 @@ func (r *run) attemptsExhausted(t *task) bool {
 	case "execute":
 		kind := r.plan.Steps[t.StepID].Type
 		return (kind == "agent" || kind == "model") && !t.Blocked()
-	case "model", "agent", "workspace":
+	case "model", "agent", "workspace", "find":
 		return !t.Blocked()
 	}
 	// Do not discard a final draft or interrupt an unresolved request.

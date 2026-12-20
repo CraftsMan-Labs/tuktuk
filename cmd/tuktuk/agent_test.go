@@ -56,3 +56,22 @@ func TestAgentModelConsentDisclosesReviewScope(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentModelConsentKeepsLocalFindPrivate(t *testing.T) {
+	pending := &engine.ModelPreview{Agent: &agent.Preview{
+		Turn: 1, MaxTurns: 4, Tools: []string{"find_path", "calculate"},
+	}}
+	var out strings.Builder
+	if err := confirmModel(strings.NewReader("yes 4\n"), &out, "run", "child", pending, model.Account{Mode: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Local Find requires separate approval",
+		"Only its status returns to this provider, not matching paths or search scope",
+		"Other tool inputs and results return to this provider",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q: %s", want, &out)
+		}
+	}
+}

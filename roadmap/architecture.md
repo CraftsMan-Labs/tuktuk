@@ -57,11 +57,27 @@ Each durable event has a run ID and increasing sequence number. The browser read
 
 ## Models, agents and memory
 
-The `agent` step can call pure functions. A local model can also use [explicitly granted workspace tools](../README.md#review-a-coding-agent). Each task keeps its own observation history. The engine pins the account, model grants and workspace policy and records an intent for each attempt. The operator approves the remaining turn budget, then decides each proposed file edit or checker invocation separately. Replay validates saved workspace observations without reading live files. The `model` step still requires one approval per request and has no tools. Shared memory, isolated agent workspaces and agent messaging below are design goals.
+A workflow `agent` step can call pure functions or, for a local model, [explicitly granted workspace tools](../README.md#review-a-coding-agent). It keeps its pinned JSON prompt protocol and task-local observation history. The engine pins the account, model grants and workspace policy and records an intent for each attempt. The operator approves the turn budget, then decides each proposed file edit or checker invocation separately. Replay validates saved workspace observations without reading live files. A `model` step still requires one approval per request and has no tools.
 
 With `reviewFinal: true`, a draft waits for the operator before it becomes task output. The operator can [return a draft or workspace proposal](../README.md#return-an-agent-draft-for-revision) without executing the proposal. The engine records feedback against that task and review sequence, then waits for fresh model consent. The original binding and remaining budget survive restart. No other task receives the feedback.
 
 The built-in text contract sends validated requests through a Responses adapter. A test-only contract accepts a record and returns a score through the same dispatcher. Production plans still expose only text inference. A future model family needs its own input and output validation before plans can use it. Model output is data, not authorization to act.
+
+### Native tools in chat
+
+[Chat tools](plns/API-V1.md#pin-and-authorize-a-chat-run) reuse the agent loop but keep the original encoded messages as the goal and prompt. Adapters use provider-native schemas and correlate each accepted call with its recorded result. Each attempt accepts either text or one call; the final attempt has no tools. Only committed results can feed another request. Account, workspace and inspection checks still apply. The clients keep tool rows separate from messages and cannot replay them as instructions in a new run.
+
+The three reference systems inform different parts of the design:
+
+| Reference | Behavior | TukTuk boundary |
+| --- | --- | --- |
+| [Pi agent loop](https://github.com/earendil-works/pi/tree/main/packages/agent) | Returns tool results to the model under the original call IDs. It can process batches, in parallel by default or sequentially. The coding agent's optional `find` matches paths by glob. | Reuse the call/result shape, but accept only one call per inference attempt. `find` matches a fixed staged grant, not the process's working tree. |
+| [Oh My Pi](https://github.com/can1357/oh-my-pi) (OMP) | Uses in-process glob and content tools, displays calls as distinct rows or cards, and dispatches under configurable read/write/execution approval tiers. | Keep tool output visible but literal; chat gets narrowly selected reads, never a general shell or OMP's approval modes. |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) | Uses a typed tool registry, execution guards and a separate, one-shot approval service that fails closed without an answerer. Different clients can present the decision. | Keep review and dispatch in the shared engine, not the UI. Bind private Find to an exact task, sequence and command ID. Do not import DSH's plugin runtime or execution hosts. |
+
+An authorized staged `find` result can be journaled and returned to that local model like a `read_file` result. A `find_path` call instead waits for the operator to decline or choose an explicit server search scope. Its result data lives only in the response to that operator; replay uses the stored fixed status and never scans anew. An explicit operator `/find` has no run or provider exchange. Natural-language prompts use normal chat and never start searches by text matching.
+
+Shared memory, isolated agent workspaces and agent messaging remain design goals.
 
 An agent combines a model, instructions, permitted tools, context sources and a budget. Run agents in isolated workspaces. Allow direct messages and explicit artifact transfers through the server, subject to sender and recipient permissions. A child cannot inherit more authority than its parent can delegate.
 

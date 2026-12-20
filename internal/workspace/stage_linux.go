@@ -150,25 +150,36 @@ func (f stageFile) check(file *os.File, write bool) error {
 	return nil
 }
 
-func (f stageFile) read(ctx context.Context, write bool) ([]byte, error) {
-	if ctx.Err() != nil {
-		return nil, errCanceled
-	}
+// pin validates the named regular file without opening its contents.
+func (f stageFile) pin(write bool) (*os.File, error) {
 	fd, err := syscall.Openat(int(f.dir.Fd()), f.name, openPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, errStageFile
 	}
 	pinned := os.NewFile(uintptr(fd), f.name)
-	defer pinned.Close()
 	if err := f.check(pinned, write); err != nil {
+		pinned.Close()
 		return nil, err
 	}
 	if mountID(pinned) != f.mount {
+		pinned.Close()
 		return nil, errStageFile
 	}
+	return pinned, nil
+}
+
+func (f stageFile) read(ctx context.Context, write bool) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, errCanceled
+	}
+	pinned, err := f.pin(write)
+	if err != nil {
+		return nil, err
+	}
+	defer pinned.Close()
 	// Reopen the pinned, already-validated inode without looking up the staged
 	// name a second time. A substituted link or special file cannot be opened.
-	file, err := os.Open("/proc/self/fd/" + strconv.Itoa(fd))
+	file, err := os.Open("/proc/self/fd/" + strconv.FormatUint(uint64(pinned.Fd()), 10))
 	if err != nil {
 		return nil, errStageFile
 	}

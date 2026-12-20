@@ -212,6 +212,12 @@ func ParseWithProtocol(data []byte, protocol agent.Protocol) (*Plan, error) {
 				len(s.Prompt) <= agent.MaxGoalBytes && strings.TrimSpace(s.Prompt) != "" &&
 				agent.ValidTools(s.Tools) && s.MaxTurns >= agent.MinTurns && s.MaxTurns <= agent.MaxTurns &&
 				ValidID(s.NextStep) && len(protocol.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)) <= agent.MaxPromptBytes
+			if s.Chat {
+				valid = len(members) == 9 && members["reviewFinal"] == nil &&
+					ValidID(s.Account) && ValidModelName(s.Model) && ValidID(s.NextStep) &&
+					ChatMessages(s.Prompt) != nil && agent.ValidNativeTools(s.Tools) &&
+					s.MaxTurns >= agent.MinTurns && s.MaxTurns <= agent.MaxTurns
+			}
 		case "signal":
 			pair := [2]string{s.Signal, s.Key}
 			valid = ValidID(s.Signal) && ValidID(s.Key) && ValidID(s.OnSignal) && !signals[pair]
