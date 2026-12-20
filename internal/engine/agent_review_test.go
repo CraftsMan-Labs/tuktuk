@@ -57,6 +57,26 @@ func reviewedAgent(t *testing.T, doc, draft string) (*os.Root, *engine.Engine, e
 	return root, e, v, &posts
 }
 
+func TestUnknownAgentProtocolStopsRecovery(t *testing.T) {
+	_, _, v, _ := reviewedAgent(t, boundedPlan, "five")
+	const pin = `"agentProtocol":2`
+	if !bytes.Contains(v.Events[0].Payload, []byte(pin)) {
+		t.Fatal("new agent run did not pin protocol 2")
+	}
+	for _, invalid := range []string{"0", "null", "255"} {
+		root := fresh(t)
+		reopen(t, root)
+		payload := v.Events[0].Payload
+		payload = bytes.Replace(payload, []byte(pin), []byte(`"agentProtocol":`+invalid), 1)
+		if _, err := store.Append(root, v.ID, nil, "run.created", payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.Open(root); err == nil {
+			t.Fatalf("scheduled a run with protocol %s", invalid)
+		}
+	}
+}
+
 func TestAgentReviewRecovery(t *testing.T) {
 	root, _, v, posts := reviewedAgent(t, boundedPlan, "five")
 	e := reopen(t, root)
@@ -72,6 +92,9 @@ func TestAgentReviewRecovery(t *testing.T) {
 		}
 	}
 	pending, err := e.ReviewAgent(actor, v.ID, c)
+	if err == nil && !strings.Contains(pending.Task.Model.Prompt, "not a callable tool") {
+		t.Fatal("new run continued with the historical revision protocol")
+	}
 	if err != nil || pending.Task.Phase != "model" || pending.Task.Model.Agent.Turn != 2 || pending.Task.Model.Agent.Draft != "" {
 		t.Fatal("expected fresh consent for remaining attempt", pending.Task, err)
 	}

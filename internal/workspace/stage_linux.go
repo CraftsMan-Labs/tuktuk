@@ -120,13 +120,16 @@ func (s stage) file(path string) (stageFile, error) {
 	}
 }
 
-func (s stage) read(path string, write bool) ([]byte, error) {
+func (s stage) read(ctx context.Context, path string, write bool) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, errCanceled
+	}
 	f, err := s.file(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.close()
-	return f.read(write)
+	return f.read(ctx, write)
 }
 
 func (f stageFile) close() {
@@ -147,7 +150,10 @@ func (f stageFile) check(file *os.File, write bool) error {
 	return nil
 }
 
-func (f stageFile) read(write bool) ([]byte, error) {
+func (f stageFile) read(ctx context.Context, write bool) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, errCanceled
+	}
 	fd, err := syscall.Openat(int(f.dir.Fd()), f.name, openPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, errStageFile
@@ -171,6 +177,9 @@ func (f stageFile) read(write bool) ([]byte, error) {
 	if err != nil {
 		return nil, errStageFile
 	}
+	if ctx.Err() != nil {
+		return nil, errCanceled
+	}
 	if len(data) > maxFileBytes {
 		return nil, errFileSize
 	}
@@ -181,6 +190,9 @@ func (f stageFile) read(write bool) ([]byte, error) {
 }
 
 func (f stageFile) replace(ctx context.Context, prefix []byte, replacement string, suffix []byte) error {
+	if ctx.Err() != nil {
+		return errCanceled
+	}
 	dir := int(f.dir.Fd())
 	name := ".edit-" + rand.Text()
 	fd, err := syscall.Openat(dir, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)

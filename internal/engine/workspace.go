@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -56,9 +55,13 @@ func (r *run) recordWorkspaceCommand(c change) {
 }
 
 func (e *Engine) DecideWorkspace(actor, id string, c WorkspaceDecision) (View, error) {
-	if !policy.Check(actor, "workspace:decide", id).Allowed {
+	if !operatorCommand(actor, policy.WorkspaceDecide, id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !c.valid() {
 		return View{}, ErrInvalid
 	}
@@ -77,6 +80,9 @@ func (e *Engine) DecideWorkspace(actor, id string, c WorkspaceDecision) (View, e
 		if t == nil {
 			return View{}, ErrMissing
 		}
+		if !r.ownsStep(t, t.StepID) {
+			return View{}, policy.ErrDenied
+		}
 		d, ok := r.workspaceDecision(t, actor, c)
 		if !ok {
 			return View{}, ErrConflict
@@ -86,11 +92,11 @@ func (e *Engine) DecideWorkspace(actor, id string, c WorkspaceDecision) (View, e
 		}
 	}
 	e.drainLocked(r)
-	return r.view(0), r.fault
+	return e.commandView(r, r.fault)
 }
 
 func (r *run) workspaceDecision(t *task, actor string, c WorkspaceDecision) (change, bool) {
-	if t.Phase != "workspace" || r.blocked(t) || t.model.seq != c.Seq || !c.valid() || !policy.Check(actor, "workspace:decide", r.ID).Allowed {
+	if t.Phase != "workspace" || t.Blocked() || t.model.seq != c.Seq || !c.valid() || !policy.RecordedOperator(actor, policy.WorkspaceDecide) {
 		return change{}, false
 	}
 	if _, used := r.workspaceCmds[command{actor, c.CommandID}]; used {
@@ -108,7 +114,8 @@ func (r *run) workspaceDecision(t *task, actor string, c WorkspaceDecision) (cha
 }
 
 func workspaceRead(tool string) bool {
-	return tool == "read_file" || tool == "search" || tool == "go_diagnostics"
+	contract, ok := agent.ContractFor(tool)
+	return ok && contract.Execution == agent.WorkspaceRead
 }
 
 // Workspace bytes are historical data, unlike a recomputable pure result.
@@ -166,7 +173,7 @@ func (t *task) actionResult(result string) (change, bool) {
 }
 
 func (r *run) workspaceFailure(t *task, s plan.Step, reason modelFailure) change {
-	blocked := r.blocked(t)
+	blocked := t.Blocked()
 	c := t.agentFailure(s, "agent.failed", reason, blocked)
 	if blocked {
 		// Keep the stop outcome. Control can now finish cancellation without
@@ -176,26 +183,52 @@ func (r *run) workspaceFailure(t *task, s plan.Step, reason modelFailure) change
 	return c
 }
 
+func workspaceDispatchPolicy(r *run, t *task, s plan.Step, o agent.Observation) bool {
+	m := t.model
+	if !operatorCommand(m.actor, policy.ModelInfer, r.ID) || t.Blocked() {
+		return false
+	}
+	scope := r.taskScope(t)
+	ref := scope.TaskRef
+	actor := policy.ActingTask(scope)
+	ref.Step = s.ID
+	target := policy.WorkspaceTarget{TaskRef: ref, Workspace: m.agent.workspace, Tool: o.Tool}
+	switch t.Phase {
+	case "infer":
+		return m.intentSeq > 0 &&
+			liveAuthorization(actor, policy.WorkspacePrepare, target).Permits(policy.Approval)
+	case "apply":
+		// The action must follow explicit approval, not merely a reviewed
+		// proposal. The adapter rechecks the inspected digest and checker.
+		return m.intentSeq > m.seq && m.agent.pending.request == o &&
+			liveAuthorization(actor, policy.WorkspaceApply, target).Permits(policy.Approval|policy.Inspection)
+	default:
+		return false
+	}
+}
+
 // As with inference, the drain owns this task while I/O is in flight. A stop
 // cancels discovery or the checker but cannot undo an already committed edit.
 func (e *Engine) workspaceIOLocked(r *run, t *task, s plan.Step, o agent.Observation) (string, *workspace.Proposal, modelFailure) {
+	defer e.expireLocked(r)
 	m := t.model
 	a := m.agent
-	if !r.agentCanInfer(t, s) || r.blocked(t) {
+	ctx, ok := e.taskWorkLocked(r, t)
+	if !ok {
 		return "", nil, workspaceDenied
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	r.activeModel, m.cancel = t, cancel
+	defer e.finishTaskWorkLocked(r, t)
+	if !workspaceDispatchPolicy(r, t, s, o) {
+		return "", nil, workspaceDenied
+	}
 	r.mu.Unlock()
-	defer func() {
-		cancel()
-		r.mu.Lock()
-		r.activeModel, m.cancel = nil, nil
-	}()
+	defer r.mu.Lock()
 	g, err := model.Workspace(ctx, e.root, s.Account, s.Model, m.lockedBinding, s.Tools)
 	if err != nil || g.ID != a.workspace || ctx.Err() != nil {
 		return "", nil, workspaceDenied
 	}
+	// Prepare and Apply authorize the exact requested file (or the grant's
+	// exact set for search) before opening the workspace.
 	if a.pending != nil {
 		result, err := workspace.Apply(ctx, e.root, g, o.Tool, o.Input, a.pending.proposal)
 		if errors.Is(err, workspace.ErrStale) {
@@ -206,7 +239,7 @@ func (e *Engine) workspaceIOLocked(r *run, t *task, s plan.Step, o agent.Observa
 		}
 		return result, nil, ""
 	}
-	result, p, err := workspace.Prepare(e.root, g, o.Tool, o.Input)
+	result, p, err := workspace.Prepare(ctx, e.root, g, o.Tool, o.Input)
 	if err != nil {
 		return "", nil, workspaceDenied
 	}
@@ -215,7 +248,10 @@ func (e *Engine) workspaceIOLocked(r *run, t *task, s plan.Step, o agent.Observa
 
 func (e *Engine) prepareWorkspaceLocked(r *run, t *task, s plan.Step, o agent.Observation) {
 	result, p, reason := e.workspaceIOLocked(r, t, s, o)
-	if r.blocked(t) {
+	if e.life.ctx.Err() != nil {
+		return
+	}
+	if t.Blocked() {
 		e.commit(r, t.agentFailure(s, "agent.paused", modelStopped, true))
 		return
 	}

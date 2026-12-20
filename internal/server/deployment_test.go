@@ -41,10 +41,16 @@ func TestDeploymentRestart(t *testing.T) {
 		probe("GET", "/api/ui/layout", 200)
 		if profile != "connected" {
 			probe("POST", "/hooks/source", 403)
+			probe("POST", "/api/ui/deliver/source", 403)
 			probe("GET", "/api/ui/events", 204)
 			probe("POST", "/api/plugins/import", 403)
 			probe("POST", "/api/plugins/privatewidget/enable", 403)
 			probe("GET", "/api/plugins/privatewidget/export", 403)
+			probe("GET", "/api/plugins/cards", 403)
+			probe("POST", "/api/plugins/preview", 403)
+			for _, action := range []string{"disable", "remove", "update"} {
+				probe("POST", "/api/plugins/privatewidget/"+action, 403)
+			}
 		}
 		cancel()
 	}

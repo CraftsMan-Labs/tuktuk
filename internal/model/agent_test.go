@@ -36,12 +36,18 @@ func TestAgentInspectionBeforeDiscovery(t *testing.T) {
 		{"assembled prompt", "assembled", agent.Observation{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			history := []agent.Observation{tc.obs}
+			var history []agent.Observation
+			if tc.obs.Tool != "" {
+				history = []agent.Observation{tc.obs}
+			}
 			tools := []string{"text_stats", "calculate"}
-			prompt := agent.TurnPrompt(tc.goal, tools, history, 2, 3)
-			out, err := InferAgent(t.Context(), root, "lab", "demo", prompt, strings.Repeat("a", 64), tc.goal, history, tools, "")
-			if out != "" || !errors.Is(err, ErrSensitiveInput) || strings.Contains(err.Error(), "private") {
-				t.Fatalf("sensitive input was not privately blocked: %q, %v", out, err)
+			prompt := agent.CurrentProtocol.TurnPrompt(tc.goal, tools, history, 2, 3)
+			out, err := Infer(t.Context(), root, TextRequest{
+				Account: "lab", Model: "demo", Prompt: prompt, Binding: strings.Repeat("a", 64),
+				Agent: &AgentContext{Goal: tc.goal, History: history, Tools: tools},
+			})
+			if out.Text != "" || !errors.Is(err, ErrSensitiveInput) || strings.Contains(err.Error(), "private") {
+				t.Fatalf("sensitive input was not privately blocked: %q, %v", out.Text, err)
 			}
 		})
 	}

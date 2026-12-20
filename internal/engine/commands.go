@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json/jsontext"
 
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
 )
@@ -26,17 +27,61 @@ type CancelRequest struct {
 	CommandID string `json:"commandId"`
 }
 
+func liveAuthorization(actor policy.Actor, op policy.Operation, resource policy.Resource) policy.Decision {
+	profile, err := deployment.Current()
+	if err != nil {
+		return policy.Decision{}
+	}
+	return policy.Authorize(profile, policy.Request{Actor: actor, Operation: op, Resource: resource})
+}
+
+func operatorCommand(actor string, op policy.Operation, runID string) bool {
+	return liveAuthorization(policy.AuthenticatedOperator(actor), op, policy.CommandTarget{Run: runID}).Permits(0)
+}
+
+func (r *run) ownsStep(t *task, step string) bool {
+	owner, ok := r.plan.Owners[step]
+	return ok && r.byID[t.ID] == t && (owner == "" && t.ID == r.ID || owner != "" && t.ID == childID(owner))
+}
+
+func (r *run) taskScope(t *task) policy.TaskScope {
+	ref := policy.TaskRef{Run: r.ID, Task: t.ID, Step: t.StepID}
+	if !r.ownsStep(t, t.StepID) {
+		return policy.TaskScope{}
+	}
+	s := r.plan.Steps[t.StepID]
+	scope := policy.TaskScope{TaskRef: ref, Action: s.Action, Account: s.Account, Model: s.Model, Tools: s.Tools}
+	if m := t.model; m != nil {
+		scope.Binding = m.lockedBinding
+		if scope.Binding == "" {
+			scope.Binding = m.attemptBinding
+		}
+		if m.agent != nil {
+			scope.Workspace = m.agent.workspace
+		}
+	}
+	return scope
+}
+
 func (e *Engine) Start(actor string, c Start) (View, error) {
-	if !policy.Check(actor, "run:start", c.PlanID).Allowed {
+	if !liveAuthorization(policy.AuthenticatedOperator(actor), policy.RunStart, policy.StartTarget{Plan: c.PlanID}).Permits(0) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	return e.start(actor, c.PlanID, c.CommandID, c.Input)
 }
 
 func (e *Engine) Decide(actor, id string, c Decision) (View, error) {
-	if !policy.Check(actor, "approval:decide", id).Allowed {
+	if !operatorCommand(actor, policy.ApprovalDecide, id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !plan.ValidID(c.CommandID) || (c.Decision != "approve" && c.Decision != "reject") {
 		return View{}, ErrInvalid
 	}
@@ -55,7 +100,7 @@ func (e *Engine) Decide(actor, id string, c Decision) (View, error) {
 	var target *task
 	if id == c.RunID && c.ApprovalSeq > 0 {
 		for _, t := range r.tasks {
-			if t.approval == c.ApprovalSeq && t.StepID == c.StepID && !r.blocked(t) {
+			if t.approval == c.ApprovalSeq && t.StepID == c.StepID && !t.Blocked() && r.ownsStep(t, c.StepID) {
 				target = t
 				break
 			}
@@ -74,9 +119,13 @@ func (e *Engine) Decide(actor, id string, c Decision) (View, error) {
 }
 
 func (e *Engine) Cancel(actor, id string, c CancelRequest) (View, error) {
-	if !policy.Check(actor, "task:cancel", id).Allowed {
+	if !operatorCommand(actor, policy.TaskCancel, id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !plan.ValidID(c.TaskID) || !plan.ValidID(c.CommandID) {
 		return View{}, ErrInvalid
 	}
@@ -94,6 +143,10 @@ func (e *Engine) Cancel(actor, id string, c CancelRequest) (View, error) {
 	if t == nil {
 		r.mu.Unlock()
 		return View{}, ErrMissing
+	}
+	if !r.ownsStep(t, t.StepID) {
+		r.mu.Unlock()
+		return View{}, policy.ErrDenied
 	}
 	intent, ok := r.cancelIntent(t, actor, c.CommandID)
 	if !ok {

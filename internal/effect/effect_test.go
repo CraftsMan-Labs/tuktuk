@@ -221,11 +221,11 @@ func TestDispatchAcceptedBeforeAck(t *testing.T) {
 				conn.Close()
 			})
 			registry, i, body, clock := intent(url, strategy)
-			if registry.Dispatch(i, body, false, clock) {
+			if registry.Dispatch(t.Context(), i, body, false, clock, nil) {
 				t.Fatal("missing acknowledgement confirmed acceptance")
 			}
 			assertRequests(post(strategy))
-			if got := registry.Dispatch(i, body, true, clock); got != (strategy != "manual") {
+			if got := registry.Dispatch(t.Context(), i, body, true, clock, allowResend); got != (strategy != "manual") {
 				t.Fatalf("recovery confirmation = %v for %q", got, strategy)
 			}
 			switch strategy {
@@ -258,7 +258,7 @@ func TestDispatchHTTPStatuses(t *testing.T) {
 					registry, i, body, clock := intent(url, "verify")
 					recovery := method == http.MethodGet
 					want := status == 200 || status == 204 || (!recovery && status == 201) || (recovery && status == 404)
-					if got := registry.Dispatch(i, body, recovery, clock); got != want {
+					if got := registry.Dispatch(t.Context(), i, body, recovery, clock, allowResend); got != want {
 						t.Errorf("confirmation = %v, want %v", got, want)
 					}
 					switch {
@@ -296,7 +296,7 @@ func TestDispatchDeploymentCeiling(t *testing.T) {
 			})
 			registry, i, body, clock := intent(url, "verify")
 			for _, recovery := range []bool{false, true} {
-				if got := registry.Dispatch(i, body, recovery, clock); got != tc.allowed {
+				if got := registry.Dispatch(t.Context(), i, body, recovery, clock, allowResend); got != tc.allowed {
 					t.Errorf("dispatch with recovery=%v: got %v, want %v", recovery, got, tc.allowed)
 				}
 			}
@@ -318,7 +318,7 @@ func TestDispatchDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, "/elsewhere", http.StatusSeeOther)
 	})
 	registry, i, body, clock := intent(url, "verify")
-	if registry.Dispatch(i, body, false, clock) || registry.Dispatch(i, body, true, clock) {
+	if registry.Dispatch(t.Context(), i, body, false, clock, nil) || registry.Dispatch(t.Context(), i, body, true, clock, allowResend) {
 		t.Fatal("confirmed an effect through a redirect")
 	}
 	assertRequests(post("verify"), get)
@@ -334,29 +334,29 @@ func TestDispatchRechecksPinnedGrantAndWindow(t *testing.T) {
 		"strategy":    {URL: url, Strategy: "verify"},
 		"ttl":         {URL: url, Strategy: "idempotent", TTLSeconds: 301},
 	} {
-		if (effect.Registry{i.Action: target}).Dispatch(i, body, true, clock) {
+		if (effect.Registry{i.Action: target}).Dispatch(t.Context(), i, body, true, clock, nil) {
 			t.Errorf("confirmed with changed %s", name)
 		}
 	}
-	if (effect.Registry{}).Dispatch(i, body, false, clock) {
+	if (effect.Registry{}).Dispatch(t.Context(), i, body, false, clock, nil) {
 		t.Error("confirmed without a grant")
 	}
-	if registry.Dispatch(i, []byte(`{"case":43}`), false, clock) {
+	if registry.Dispatch(t.Context(), i, []byte(`{"case":43}`), false, clock, nil) {
 		t.Error("confirmed different bytes than the pinned digest")
 	}
 	upper := i
 	upper.Digest = strings.ToUpper(i.Digest)
-	if registry.Dispatch(upper, body, true, clock) {
+	if registry.Dispatch(t.Context(), upper, body, true, clock, nil) {
 		t.Error("confirmed a noncanonical digest")
 	}
 	expiry := i.CreatedAt.Add(300 * time.Second)
 	for _, instant := range []time.Time{i.CreatedAt.Add(-time.Nanosecond), expiry, expiry.Add(time.Nanosecond)} {
-		if registry.Dispatch(i, body, true, instant.UTC) {
+		if registry.Dispatch(t.Context(), i, body, true, instant.UTC, nil) {
 			t.Errorf("confirmed outside the dedup window at %s", instant)
 		}
 	}
 	assertRequests()
-	if !registry.Dispatch(i, body, true, expiry.Add(-time.Second).UTC) {
+	if !registry.Dispatch(t.Context(), i, body, true, expiry.Add(-time.Second).UTC, nil) {
 		t.Error("did not recover within the dedup window")
 	}
 	assertRequests(post("idempotent"))
@@ -365,6 +365,7 @@ func TestDispatchRechecksPinnedGrantAndWindow(t *testing.T) {
 func TestDispatchBoundsRetryByDedupWindow(t *testing.T) {
 	cancelled := make(chan struct{}, 1)
 	url, assertRequests := receiver(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():
 			select {
@@ -378,7 +379,7 @@ func TestDispatchBoundsRetryByDedupWindow(t *testing.T) {
 	registry, i, body, _ := intent(url, "idempotent")
 	clock := i.CreatedAt.Add(300*time.Second - 500*time.Millisecond).UTC
 	started := time.Now()
-	if registry.Dispatch(i, body, true, clock) {
+	if registry.Dispatch(t.Context(), i, body, true, clock, nil) {
 		t.Error("an unanswered POST confirmed acceptance")
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
@@ -390,4 +391,27 @@ func TestDispatchBoundsRetryByDedupWindow(t *testing.T) {
 		t.Error("receiver connection remained open past the dedup window")
 	}
 	assertRequests(post("idempotent"))
+}
+
+func allowResend() bool { return true }
+
+func TestVerifyRecoveryReauthorizesBeforeResending(t *testing.T) {
+	var revoked atomic.Bool
+	url, assertRequests := receiver(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			revoked.Store(true)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	registry, i, body, clock := intent(url, "verify")
+	if registry.Dispatch(t.Context(), i, body, true, clock, func() bool { return !revoked.Load() }) {
+		t.Fatal("effect was confirmed after the verification receiver revoked the grant")
+	}
+	assertRequests(get)
+	if registry.Dispatch(t.Context(), i, body, true, clock, nil) {
+		t.Fatal("effect was confirmed without a current grant check")
+	}
+	assertRequests(get, get)
 }

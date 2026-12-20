@@ -156,6 +156,42 @@ func TestHookTransportBoundary(t *testing.T) {
 		check(t, signed(http.MethodPost, path, withPayloadSize(connector.MaxPayloadBytes)), http.StatusOK)
 	})
 
+	t.Run("workspace needs session, origin and source signature", func(t *testing.T) {
+		const target = "/api/ui/deliver/crm"
+		body := strings.Replace(hookTestBody, "receipt", "workspace", 1)
+		login := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"code":"`+secret+`"}`))
+		login.Host = host
+		login.Header.Set("Origin", origin)
+		cookie := check(t, login, http.StatusNoContent).Result().Cookies()[0]
+		request := func() *http.Request {
+			r := signed("POST", target, body)
+			r.Header.Set("Origin", origin)
+			r.AddCookie(cookie)
+			return r
+		}
+		r := request()
+		r.Header.Del("Cookie")
+		check(t, r, http.StatusUnauthorized)
+		r = request()
+		r.Header.Del("Origin")
+		check(t, r, http.StatusForbidden)
+		r = request()
+		r.Header.Del(hookSignature)
+		check(t, r, http.StatusUnauthorized)
+		r = request()
+		r.Header.Set(hookSignature, grant.Sign(timestamp, []byte("different")))
+		check(t, r, http.StatusUnauthorized)
+		start := check(t, request(), http.StatusOK)
+		var first, retry map[string]string
+		if json.Unmarshal(start.Body.Bytes(), &first) != nil || first["result"] != "started" || first["runId"] == "" {
+			t.Fatal("workspace did not start a run")
+		}
+		w := check(t, signed("POST", path, body), http.StatusOK)
+		if json.Unmarshal(w.Body.Bytes(), &retry) != nil || retry["result"] != "duplicate" || retry["runId"] != first["runId"] {
+			t.Fatal("workspace delivery did not deduplicate against signed hook")
+		}
+	})
+
 	t.Run("invalid registry fails closed on reload", func(t *testing.T) {
 		before := len(e.List())
 		if err := home.Atomic(root, "connectors.json", []byte(hookTestConfig+" broken")); err != nil {

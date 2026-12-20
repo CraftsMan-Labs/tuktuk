@@ -116,25 +116,25 @@ func TestLocalInferenceRequiresFreshGrantedModel(t *testing.T) {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 	const prompt = "Static\ninput only!"
-	if _, err := Infer(ctx, root, "lab", "ungranted", prompt, list[0].Binding); !errors.Is(err, ErrNotAllowed) {
+	if _, err := Infer(ctx, root, TextRequest{Account: "lab", Model: "ungranted", Prompt: prompt, Binding: list[0].Binding}); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("ungranted model: %v", err)
 	}
 	if gets.Load() != 1 || posts.Load() != 0 {
 		t.Fatal("ungranted model caused network activity")
 	}
-	if _, err := Infer(ctx, root, "lab", "demo", prompt, strings.Repeat("0", 64)); !errors.Is(err, ErrBinding) {
+	if _, err := Infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: prompt, Binding: strings.Repeat("0", 64)}); !errors.Is(err, ErrBinding) {
 		t.Fatalf("stale approval: %v", err)
 	}
 	catalogOnlyOther.Store(true)
-	if _, err := Infer(ctx, root, "lab", "demo", prompt, list[0].Binding); !errors.Is(err, ErrNotAllowed) {
+	if _, err := Infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: prompt, Binding: list[0].Binding}); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("removed model: %v", err)
 	}
 	if posts.Load() != 0 {
 		t.Fatal("stale/disappeared model dispatched an inference")
 	}
 	catalogOnlyOther.Store(false)
-	if out, err := Infer(ctx, root, "lab", "demo", prompt, list[0].Binding); err != nil || out != " local greeting\n" {
-		t.Fatalf("infer = %q, %v", out, err)
+	if out, err := Infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: prompt, Binding: list[0].Binding}); err != nil || out.Text != " local greeting\n" {
+		t.Fatalf("infer = %q, %v", out.Text, err)
 	}
 	if gets.Load() != 4 || posts.Load() != 1 {
 		t.Fatalf("catalog requests %d; inference requests %d", gets.Load(), posts.Load())
@@ -166,7 +166,7 @@ func TestDefaultLocalProfileDoesNotTouchCloud(t *testing.T) {
 		if a.Status != "disabled" || a.Binding != "" || a.Identity != "" || len(a.Models) != 0 {
 			t.Fatalf("cloud status leaked access: %+v", a)
 		}
-		if _, err := s.infer(ctx, root, a.Account, "demo", "test", strings.Repeat("0", 64)); !errors.Is(err, ErrDisabled) {
+		if _, err := s.infer(ctx, root, TextRequest{Account: a.Account, Model: "demo", Prompt: "test", Binding: strings.Repeat("0", 64)}); !errors.Is(err, ErrDisabled) {
 			t.Fatalf("%s was not blocked: %v", a.Account, err)
 		}
 	}
@@ -230,7 +230,7 @@ func TestAPIRotationAndInFlightProfileChangePreventDispatch(t *testing.T) {
 	writeConfig(t, root, c)
 	const prompt = "Static\ninput only!"
 	calls = nil
-	if _, err := s.infer(ctx, root, "api", "demo", prompt, first.Binding); !errors.Is(err, ErrBinding) || !slices.Equal(calls, []string{"GET " + openAIBase + "/models"}) {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "api", Model: "demo", Prompt: prompt, Binding: first.Binding}); !errors.Is(err, ErrBinding) || !slices.Equal(calls, []string{"GET " + openAIBase + "/models"}) {
 		t.Fatalf("rotated key: calls %v, error %v", calls, err)
 	}
 	fresh, err := s.list(ctx, root)
@@ -238,7 +238,7 @@ func TestAPIRotationAndInFlightProfileChangePreventDispatch(t *testing.T) {
 		t.Fatal("credential rotation did not invalidate the previous approval")
 	}
 	calls = nil
-	if _, err := s.infer(ctx, root, "api", "demo", prompt, fresh[0].Binding); !errors.Is(err, ErrUncertain) || strings.Contains(err.Error(), "first-synthetic-key") {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "api", Model: "demo", Prompt: prompt, Binding: fresh[0].Binding}); !errors.Is(err, ErrUncertain) || strings.Contains(err.Error(), "first-synthetic-key") {
 		t.Fatalf("unexpected failure reporting: %v", err)
 	}
 	if !slices.Equal(calls, []string{"GET " + openAIBase + "/models", "POST " + openAIBase + "/responses"}) {
@@ -246,7 +246,7 @@ func TestAPIRotationAndInFlightProfileChangePreventDispatch(t *testing.T) {
 	}
 	switchProfile = true
 	calls = nil
-	if _, err := s.infer(ctx, root, "api", "demo", prompt, fresh[0].Binding); !errors.Is(err, ErrDisabled) || !slices.Equal(calls, []string{"GET " + openAIBase + "/models"}) {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "api", Model: "demo", Prompt: prompt, Binding: fresh[0].Binding}); !errors.Is(err, ErrDisabled) || !slices.Equal(calls, []string{"GET " + openAIBase + "/models"}) {
 		t.Fatalf("profile disabled during discovery: calls %v, error %v", calls, err)
 	}
 }
@@ -305,15 +305,22 @@ func TestChatGPTUsesVisibleCatalogAndSameCredential(t *testing.T) {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 	const prompt = "Static\ninput only!"
-	if out, err := s.infer(ctx, root, "plan", "demo", prompt, list[0].Binding); out != "hello" || err != nil || posts != 1 {
-		t.Fatalf("ChatGPT inference: %q, %v, posts %d", out, err, posts)
+	if out, err := s.infer(ctx, root, TextRequest{Account: "plan", Model: "demo", Prompt: prompt, Binding: list[0].Binding}); out.Text != "hello" || err != nil || posts != 1 {
+		t.Fatalf("ChatGPT inference: %q, %v, posts %d", out.Text, err, posts)
+	}
+	var provisional strings.Builder
+	if out, err := s.infer(ctx, root, TextRequest{
+		Account: "plan", Model: "demo", Binding: list[0].Binding, Chat: true, Prompt: `["Static\ninput only!"]`,
+		OnDelta: func(_ context.Context, text string) { provisional.WriteString(text) },
+	}); err != nil || out.Text != "hello" || provisional.String() != "hello" || posts != 2 {
+		t.Fatalf("ChatGPT chat: output %q, provisional %q, posts %d, %v", out.Text, provisional.String(), posts, err)
 	}
 	rotateAt = tokenCalls + 2 // Change token after the catalog but before POST.
-	if _, err := s.infer(ctx, root, "plan", "demo", prompt, list[0].Binding); !errors.Is(err, ErrBinding) || posts != 1 {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "plan", Model: "demo", Prompt: prompt, Binding: list[0].Binding}); !errors.Is(err, ErrBinding) || posts != 2 {
 		t.Fatalf("credential changed while discovering models: %v, posts %d", err, posts)
 	}
 	denied = true
-	if _, err := s.infer(ctx, root, "plan", "demo", prompt, list[0].Binding); !errors.Is(err, ErrAuth) || strings.Contains(err.Error(), "fixture-secret") || posts != 1 {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "plan", Model: "demo", Prompt: prompt, Binding: list[0].Binding}); !errors.Is(err, ErrAuth) || strings.Contains(err.Error(), "fixture-secret") || posts != 2 {
 		t.Fatalf("declined consent: %v, posts %d", err, posts)
 	}
 	declined, err := s.list(ctx, root)
@@ -379,7 +386,7 @@ func TestDeploymentCeilingsDoNotReachForbiddenServices(t *testing.T) {
 				if profile == "restricted" && account == "lab" {
 					continue
 				}
-				if _, err := s.infer(ctx, root, account, "demo", "clean", strings.Repeat("0", 64)); !denied(err) {
+				if _, err := s.infer(ctx, root, TextRequest{Account: account, Model: "demo", Prompt: "clean", Binding: strings.Repeat("0", 64)}); !denied(err) {
 					t.Errorf("%s inference: %v", account, err)
 				}
 			}

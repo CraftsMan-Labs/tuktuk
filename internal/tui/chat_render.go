@@ -1,0 +1,177 @@
+package tui
+
+import "fmt"
+
+type chatMasthead struct {
+	width        int
+	model        destination
+	title, scope string
+}
+
+func (a *console) chatHeading(n int) (string, string) {
+	d, h := a.chat.target, &a.masthead
+	if h.width != n || h.model != d {
+		h.width, h.model = n, d
+		badge := "No model selected"
+		h.scope = a.rule(n)
+		if d.binding != "" {
+			badge = printable(d.account) + " / " + printable(d.name)
+			switch mode := billingMode(d.mode); {
+			case d.mode == "":
+				h.scope = "Read-only session / Ctrl-P choose model"
+			case mode != "":
+				h.scope = mode + " / sends history"
+				if n >= 60 {
+					h.scope = mode + " / Enter sends chat history"
+				}
+			default:
+				h.scope = "Enter sends chat history"
+			}
+		}
+		h.title = align("TUKTUK   /   Chat", fit(badge, n-19), n)
+	}
+	return h.title, h.scope
+}
+
+func (a *console) drawChat(set func(int, string, string), n int) {
+	if a.layer == "picker" || a.pending.kind == "models" {
+		a.drawModels(set, n)
+		return
+	}
+	if a.layer == "sessions" || a.layer == "activity" {
+		a.drawSessions(set, n)
+		return
+	}
+	if a.layer != "" {
+		a.drawChatOverlay(set, n)
+		return
+	}
+	c := &a.chat
+	title, scope := a.chatHeading(n)
+	set(0, title, "1;36")
+	set(1, scope, "2;36")
+	a.chatViewport()
+	height, room := a.composerHeight(), a.chatRoom
+	statusRow := a.height - 3 - height
+	if len(a.rows) == 0 {
+		set(2, "What would you like to work on?", "1")
+		if room > 1 && c.target.binding == "" {
+			set(3, "/login    Continue with ChatGPT", "36")
+			if room > 2 {
+				set(4, "/model    Choose a configured model", "36")
+			}
+			if room > 3 {
+				set(5, "/runs     Workflows and approvals", "36")
+			}
+			if room > 4 {
+				set(6, "/provider Add an API provider", "36")
+			}
+			if room > 5 {
+				set(7, "/plugins  Inspector cards", "36")
+			}
+		}
+	} else {
+		for i, s := range a.rows[a.scroll:min(len(a.rows), a.scroll+room)] {
+			set(i+2, s, transcriptStyles[a.chatLayout.styles[a.scroll+i]])
+		}
+	}
+
+	hints := "Enter send  ^J newline  Alt-Up/Down history"
+	status := "Ctrl-P models  Ctrl-R chats  Ctrl-T activity"
+	if n >= 72 {
+		hints = "Enter send   Ctrl-J newline   Alt-Up/Down history   PgUp/PgDn transcript"
+		status = "/ commands   ^P models   ^R sessions   ^T activity   ^B plugins"
+	} else if n < len(status) {
+		status = "^P models   ^R sessions   ^T activity"
+	}
+	if c.target.binding != "" && c.target.mode == "" {
+		hints = "Read-only   ^J newline  Alt-Up/Down history"
+	}
+	if a.busy() {
+		status, hints = a.chatBusyStatus(), "PgUp/PgDn transcript   Ctrl-C detach"
+	} else if a.notice != "" {
+		status = a.notice
+	} else if a.scroll < a.maxScroll() {
+		status = "History paused   PgDn or Ctrl-End to latest"
+	} else if c.recall != 0 {
+		status = "History   Alt-Up/Down to browse or restore"
+	}
+
+	if !a.busy() {
+		if cmds := c.commands(); len(cmds) != 0 {
+			count := min(len(cmds), max(0, room-1), 4)
+			first := max(0, c.slash-count+1)
+			for i, cmd := range cmds[first : first+count] {
+				prefix, style := "  ", ""
+				if first+i == c.slash {
+					prefix, style = "> ", "1;7;36"
+				}
+				set(statusRow-count+i, fmt.Sprintf("%s%-10s%s", prefix, cmd.name, cmd.hint), style)
+			}
+			status, hints = "", "Up/Down move   Tab fill   Enter run   Esc close"
+		}
+	}
+	set(statusRow, status, "33")
+	set(statusRow+1, a.rule(n), "2;36")
+	a.drawComposer(set, statusRow+2, height)
+	set(a.height-1, hints, "2")
+}
+
+func (a *console) chatBusyStatus() string {
+	switch a.pending.kind {
+	case "login", "logout":
+		return "Reading account settings..."
+	case "connect":
+		return "Waiting for browser sign-in..."
+	case "disconnect":
+		return "Signing out..."
+	case "runs":
+		return "Opening run history..."
+	case "page":
+		return "Opening execution..."
+	default:
+		return "Waiting for reply..."
+	}
+}
+
+func (a *console) drawChatOverlay(set func(int, string, string), n int) {
+	c := &a.chat
+	title, badge := "TUKTUK   /   Models", "Details"
+	status, hints := "Enter  Select this model", "Ctrl-R refresh   PgUp/PgDn scroll   Esc back"
+	switch a.layer {
+	case "setup":
+		badge = "Setup"
+		status, hints = "Enter ChatGPT   Ctrl-N API provider", "Ctrl-R refresh   PgUp/PgDn scroll   Esc back"
+	case "login", "logout":
+		title, badge = "TUKTUK   /   Accounts", fmt.Sprintf("%d / %d", c.choice+1, len(c.auth.Accounts))
+		hints = "Esc cancel"
+		if len(c.auth.Accounts) > 1 {
+			hints = "Up/Down switch account   Esc cancel"
+		}
+		status = "Enter  Continue with ChatGPT"
+		if a.layer == "logout" {
+			status = "Enter  Sign out"
+		}
+	case "browser":
+		title, badge = "TUKTUK   /   Sign in", "ChatGPT"
+		status, hints = "", "u show link   PgDn scroll   Esc cancel"
+	}
+	set(0, align(title, fit(badge, n-19), n), "1;36")
+	for i, s := range a.rows[a.scroll:min(len(a.rows), a.scroll+a.room())] {
+		style := ""
+		if i+a.scroll == 0 {
+			style = "1;36"
+		}
+		set(i+2, s, style)
+	}
+	if a.busy() {
+		status = a.chatBusyStatus()
+	} else if a.scroll < a.maxScroll() {
+		status = "PgDn  Review more"
+	} else if a.notice != "" {
+		status = a.notice
+	}
+	set(a.height-4, status, "33")
+	set(a.height-3, a.rule(n), "2;36")
+	set(a.height-1, hints, "2")
+}

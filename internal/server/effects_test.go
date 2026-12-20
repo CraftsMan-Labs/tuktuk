@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -122,20 +122,21 @@ func TestResolveEffectAPI(t *testing.T) {
 	}
 }
 
-func TestShutdownCommitsInFlightEffect(t *testing.T) {
-	entered := make(chan struct{}, 1)
+func TestShutdownInterruptsEffectAndDrainsBeforeUnlock(t *testing.T) {
+	entered := make(chan struct{})
+	aborted := make(chan struct{})
 	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		close(entered)
 		select {
-		case entered <- struct{}{}:
-		default:
+		case <-r.Context().Done():
+			close(aborted)
+		case <-release:
 		}
-		<-release
-		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer receiver.Close()
-	defer unblock()
+	defer close(release)
 	root := effectHome(t, receiver.URL)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -146,7 +147,7 @@ func TestShutdownCommitsInFlightEffect(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		unblock()
+		// A held request body is closed by its later defer before this join.
 		<-done
 	}()
 	deadline, stop := context.WithTimeout(t.Context(), 5*time.Second)
@@ -198,6 +199,24 @@ func TestShutdownCommitsInFlightEffect(t *testing.T) {
 	case <-deadline.Done():
 		t.Fatal("external write did not start")
 	}
+	// Hold a different, already accepted HTTP handler open. Its body has not
+	// been decoded and it must not admit a run after shutdown begins.
+	conn, err := (&net.Dialer{}).DialContext(deadline, "tcp4", string(address))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	const queued = `{"planId":"notify","commandId":"late","input":{}}`
+	if _, err := fmt.Fprintf(conn, "POST /api/runs HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\nExpect: 100-continue\r\n\r\n", address, secret, len(queued)); err != nil {
+		t.Fatal(err)
+	}
+	held := bufio.NewReader(conn)
+	response, err := http.ReadResponse(held, nil)
+	if err != nil || response.StatusCode != http.StatusContinue {
+		t.Fatalf("server did not accept the held request body: %v, %v", response, err)
+	}
+	response.Body.Close()
 	cancel()
 	wait("closed server listener", func() bool {
 		conn, err := net.DialTimeout("tcp4", string(address), 50*time.Millisecond)
@@ -206,26 +225,40 @@ func TestShutdownCommitsInFlightEffect(t *testing.T) {
 		}
 		return errors.Is(err, syscall.ECONNREFUSED)
 	})
+	select {
+	case <-aborted:
+	case <-deadline.Done():
+		t.Fatal("shutdown did not cancel the receiver request")
+	}
 	lock, err := root.Open(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	lock.Close()
-	if !errors.Is(err, syscall.EWOULDBLOCK) {
-		t.Fatalf("home lock released before external write finished: %v", err)
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("home lock released before HTTP drain: %v", err)
 	}
-	unblock()
+	if _, err := io.WriteString(conn, queued); err != nil {
+		t.Fatal(err)
+	}
+	response, err = http.ReadResponse(held, nil)
+	if err != nil || response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("held request was not rejected on shutdown: %v, %v", response, err)
+	}
+	response.Body.Close()
 	select {
 	case <-done:
 		if serveErr != nil {
 			t.Fatal(serveErr)
 		}
 	case <-deadline.Done():
-		t.Fatal("server did not shut down after the write finished")
+		t.Fatal("server did not shut down after the handler drained")
 	}
 	if err := <-started; err != nil {
 		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("home remains locked after shutdown: %v", err)
 	}
 	// Load the journal without engine recovery so recovery cannot hide a lost acknowledgement.
 	logs, err := store.Load(root)
@@ -233,7 +266,7 @@ func TestShutdownCommitsInFlightEffect(t *testing.T) {
 		t.Fatalf("expected a committed run: %v, %v", logs, err)
 	}
 	for _, events := range logs {
-		accepted := 0
+		terminal := ""
 		for _, event := range events {
 			var c struct {
 				Kind string `json:"kind"`
@@ -241,12 +274,12 @@ func TestShutdownCommitsInFlightEffect(t *testing.T) {
 			if err := json.Unmarshal(event.Payload, &c); err != nil {
 				t.Fatal(err)
 			}
-			if c.Kind == "effect.accepted" {
-				accepted++
+			if c.Kind == "effect.accepted" || c.Kind == "effect.uncertain" {
+				terminal = c.Kind
 			}
 		}
-		if accepted != 1 {
-			t.Fatalf("shutdown retained %d accepted writes, want one", accepted)
+		if terminal != "effect.uncertain" {
+			t.Fatalf("shutdown did not preserve uncertainty, got %q", terminal)
 		}
 	}
 }

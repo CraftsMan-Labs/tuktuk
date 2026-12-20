@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"tuktuk/internal/agent"
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
@@ -25,6 +26,7 @@ const (
 	modelUnavailable    modelFailure = "unavailable"
 	modelDisabled       modelFailure = "profile_disabled"
 	modelInspection     modelFailure = "inspection_blocked"
+	modelTokenCap       modelFailure = "token_cap_unsupported"
 	modelUnconfirmed    modelFailure = "unconfirmed"
 	modelStopped        modelFailure = "stopped"
 )
@@ -47,6 +49,8 @@ func (f modelFailure) warning() string {
 		return "The deployment profile does not allow this model account."
 	case modelInspection:
 		return "Input inspection blocked this request. Review the prompt and account policy."
+	case modelTokenCap:
+		return "The provider cannot enforce this workflow's output token limit."
 	case modelUnconfirmed:
 		return "No completed model response was recorded."
 	case modelStopped:
@@ -58,7 +62,10 @@ func (f modelFailure) warning() string {
 
 func modelFailureReason(err error) modelFailure {
 	switch {
-	case errors.Is(err, model.ErrSensitiveInput), errors.Is(err, model.ErrInspectionRequired):
+	case errors.Is(err, model.ErrTokenCap), errors.Is(err, model.ErrTokenCapUnsupported):
+		return modelTokenCap
+	case errors.Is(err, model.ErrSensitiveInput), errors.Is(err, model.ErrInspectionRequired),
+		errors.Is(err, model.ErrGovernanceBlocked), errors.Is(err, model.ErrGovernanceRequired):
 		return modelInspection
 	case errors.Is(err, model.ErrBinding):
 		return modelBindingChanged
@@ -119,14 +126,28 @@ type modelState struct {
 	intentSeq      int
 	actor          string
 	recovered      bool
-	cancel         context.CancelFunc
+	onDelta        func(context.Context, string) // Live delivery for one newly committed chat intent.
 	agent          *agentState
 }
 
 func (e *Engine) Model(actor, id string, c ModelRequest) (View, error) {
-	if !policy.Check(actor, "model:infer", id).Allowed {
+	return e.model(actor, id, c, nil)
+}
+
+// ModelStream observes provisional deltas from a newly authorized chat, never
+// from a replay or other request. The returned view reflects committed state.
+func (e *Engine) ModelStream(actor, id string, c ModelRequest, onDelta func(context.Context, string)) (View, error) {
+	return e.model(actor, id, c, onDelta)
+}
+
+func (e *Engine) model(actor, id string, c ModelRequest, onDelta func(context.Context, string)) (View, error) {
+	if !operatorCommand(actor, policy.ModelInfer, id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !c.valid() {
 		return View{}, ErrInvalid
 	}
@@ -149,20 +170,29 @@ func (e *Engine) Model(actor, id string, c ModelRequest) (View, error) {
 		if t == nil {
 			return View{}, ErrMissing
 		}
-		intent, ok := r.modelIntent(t, r.plan.Steps[t.StepID], actor, c)
+		if !r.ownsStep(t, t.StepID) {
+			return View{}, policy.ErrDenied
+		}
+		s := r.plan.Steps[t.StepID]
+		intent, ok := r.modelIntent(t, s, actor, c)
 		if !ok {
 			return View{}, ErrConflict
 		}
 		if err := e.commit(r, intent); err != nil {
 			return View{}, err
 		}
+		if s.Chat && onDelta != nil {
+			m := t.model
+			m.onDelta = onDelta
+			defer func() { m.onDelta = nil }()
+		}
 	}
 	e.drainLocked(r)
-	return r.view(0), r.fault
+	return e.commandView(r, r.fault)
 }
 
 func (r *run) modelIntent(t *task, s plan.Step, actor string, c ModelRequest) (change, bool) {
-	if t.Phase != "model" || t.model.seq != c.Seq || r.blocked(t) || !policy.Check(actor, "model:infer", s.Account).Allowed {
+	if t.Phase != "model" || t.model.seq != c.Seq || t.Blocked() || !policy.RecordedOperator(actor, policy.ModelInfer) {
 		return change{}, false
 	}
 	if locked := t.model.lockedBinding; locked != "" && c.Binding != locked {
@@ -236,7 +266,7 @@ func (r *run) expectedModel(t *task, s plan.Step, c change) (change, bool) {
 	reason := c.ModelReason
 	if reason.warning() == "" ||
 		((reason == modelUnconfirmed || reason == modelOutputLimit) && c.Kind != "model.uncertain") ||
-		(reason == modelStopped && (c.Kind != "model.paused" || !r.blocked(t))) {
+		(reason == modelStopped && (c.Kind != "model.paused" || !t.Blocked())) {
 		return change{}, false
 	}
 	return t.modelResult(s, c.Kind, nil, reason), true
@@ -268,6 +298,30 @@ func (r *run) installModel(t *task, seq int, c change) {
 	}
 }
 
+// Positive authorization here binds a live turn to its operator intent. The
+// adapter must still enforce the current account, full binding and any
+// inspection requirement against the final bytes before transmission.
+func (e *Engine) modelDispatchPolicy(r *run, t *task, s plan.Step) policy.Decision {
+	m := t.model
+	if m.intentSeq <= 0 || !model.ValidBinding(m.attemptBinding) || !operatorCommand(m.actor, policy.ModelInfer, r.ID) {
+		return policy.Decision{}
+	}
+	scope := r.taskScope(t)
+	ref := scope.TaskRef
+	ref.Step = s.ID
+	return liveAuthorization(policy.ActingTask(scope), policy.ModelDispatch, policy.ModelTarget{
+		TaskRef: ref, Account: s.Account, Model: s.Model, Binding: m.attemptBinding,
+	})
+}
+
+func modelScopeFailure() modelFailure {
+	profile, err := deployment.Current()
+	if err != nil || profile == deployment.AirGapped {
+		return modelDisabled
+	}
+	return modelUnauthorized
+}
+
 func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 	m := t.model
 	kind := "model.paused"
@@ -278,13 +332,18 @@ func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 		// The journal cannot distinguish a crash before the POST from one
 		// after billing. Never authorize recovery I/O from an old intent.
 		kind, failure = "model.uncertain", modelUnconfirmed
-	case r.blocked(t):
+	case t.Blocked():
 		failure = modelStopped
-	case !policy.Check(m.actor, "model:infer", s.Account).Allowed:
-		failure = modelUnauthorized
+	case !e.modelDispatchPolicy(r, t, s).Allowed:
+		failure = modelScopeFailure()
 	default:
 		text, err := e.inferModelLocked(r, t, s, s.Prompt)
-		if err == nil {
+		if err == ErrStopping {
+			return
+		}
+		if err == context.Canceled && t.Blocked() {
+			failure = modelStopped
+		} else if err == nil {
 			kind, output = "model.completed", &text
 		} else {
 			failure = modelFailureReason(err)
@@ -297,26 +356,36 @@ func (e *Engine) dispatchModelLocked(r *run, t *task, s plan.Step) {
 }
 
 func (e *Engine) inferModelLocked(r *run, t *task, s plan.Step, prompt string) (string, error) {
+	defer e.expireLocked(r)
+	ctx, ok := e.taskWorkLocked(r, t)
+	if !ok {
+		if e.life.ctx.Err() != nil {
+			return "", ErrStopping
+		}
+		return "", context.Canceled
+	}
+	defer e.finishTaskWorkLocked(r, t)
+	decision := e.modelDispatchPolicy(r, t, s)
+	if !decision.Permits(policy.Approval | policy.Inspection) {
+		return "", model.ErrAuth
+	}
 	m := t.model
-	ctx, cancel := context.WithCancel(context.Background())
-	r.activeModel, m.cancel = t, cancel
-	binding := m.attemptBinding
-	var history []agent.Observation
-	if m.agent != nil {
-		history = m.agent.history
+	request := model.TextRequest{
+		Account: s.Account, Model: s.Model, Binding: m.attemptBinding, Prompt: prompt,
+		Chat:              s.Chat,
+		RequireInspection: decision.Requires.Has(policy.Inspection),
+		MaxOutputTokens:   r.outputTokenCap(t.attemptOrdinal),
+		OnDelta:           m.onDelta,
+	}
+	m.onDelta = nil
+	if a := m.agent; a != nil {
+		request.Agent = &model.AgentContext{
+			Goal: s.Prompt, History: a.history, Tools: s.Tools, Workspace: a.workspace,
+			Protocol: r.plan.AgentProtocol, Turn: a.attempts, MaxTurns: s.MaxTurns,
+		}
 	}
 	r.mu.Unlock()
-	// Infer rechecks the account, destination, catalog and policy, and
-	// inspects the full input for this exact binding before sending.
-	var text string
-	var err error
-	if s.Type == "agent" {
-		text, err = model.InferAgent(ctx, e.root, s.Account, s.Model, prompt, binding, s.Prompt, history, s.Tools, m.agent.workspace)
-	} else {
-		text, err = model.Infer(ctx, e.root, s.Account, s.Model, prompt, binding)
-	}
-	cancel()
+	out, err := model.Infer(ctx, e.root, request)
 	r.mu.Lock()
-	r.activeModel, m.cancel = nil, nil
-	return text, err
+	return out.Text, err
 }

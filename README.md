@@ -6,19 +6,86 @@ Run a JSON workflow from the terminal, review it in the browser and resume it af
 
 ## Build and start
 
-On Linux, use Go 1.27, Node.js 22.19 or newer, npm and Make. From the project root:
+On Linux x86-64, use Go 1.27, Node.js 22.19 or newer, npm and Make. From the project root:
 
 ```sh
 npm ci --ignore-scripts
-make
-./tuktuk serve
+make install
+tuktuk
 ```
 
-`make` runs `npm run build:web` before `go build ./cmd/tuktuk`. Build the web assets before `go test ./...` too. The compiler is pinned in the npm lockfile. The Go module uses only the standard library.
+`make install` puts the executable in `~/.local/bin`. With that directory on your `PATH`, type `tuktuk` from any directory. It opens the terminal console and reuses a running server. Otherwise it starts a local server for this session. Quitting the owning console shuts that server down, including connections from other clients. Durable runs resume on the next launch.
+
+For independent server lifetime, run `tuktuk serve` separately. The `restricted` and `air-gapped` profiles require an existing managed server and never start one from the console. Use `make` instead of `make install` for a project-local build.
+
+`make` rebuilds the web assets from scratch and embeds them in `./tuktuk`. The TypeScript compiler is pinned in the npm lockfile. The Go module uses only the standard library.
+
+Run `make check` with the approved TypeScript packages installed and a C compiler for Go's race detector. It checks the Go module graph and installed compiler files before compiling the browser assets, runs Go tests with and without the race detector, and verifies a temporary static Linux amd64 v1 executable. It does not download dependencies or replace `./tuktuk`. See the [offline release procedure](release/README.md) for input approval and signed builds.
 
 The server binds a random port on `127.0.0.1`. It creates `~/.tuktuk` with mode `0700`. An existing home must be private, owned by you and free of symlinks. To isolate an installation, set `TUKTUK_HOME` to the same absolute path in every terminal. Only one server can hold that home at a time.
 
 In a second terminal, run `./tuktuk web`. Open the printed URL and enter the login code. Treat the code as a credential: it also authorizes CLI operations. Never put it in a URL. The server issues an in-memory browser session. After a restart, run `./tuktuk web` again for the new URL and code.
+
+For a new local client, discover supported versions with `GET /api` and use the [v1 operator API](roadmap/plns/API-V1.md) at `/api/v1`. Existing `/api` clients still work. Signed webhook paths have not changed.
+
+**Development policy:** The [foundation is frozen at milestone 28](roadmap/decision.md#foundation-freeze-after-milestone-28). Build new capabilities through workflows, [inspector packages](#add-a-live-inspector-card) or [signed integrations](#receive-signed-events) first.
+
+## Terminal console
+
+Run `tuktuk` to open the console, or `tuktuk tui` to connect only to an existing server using the same `TUKTUK_HOME`. The console uses the local v1 API. It needs a terminal of at least 48 columns by 10 rows. Set `NO_COLOR=1` for plain text.
+
+Type `/` to see commands. Use the arrows to select, Tab to complete, Enter to run, or Esc to dismiss.
+
+For a ChatGPT plan, enter `/login`. Review the account and cloud access, then press Enter to open the system browser. On the same computer, authorize TukTuk and plan usage. Press `u` for the private link if the browser doesn't open. Esc cancels a pending sign-in. After authorization, select a model with the arrows and Enter. `/logout` removes the selected account's local tokens and requests revocation. It doesn't delete runs.
+
+On a fresh home, signing in creates private `models.json` with the `connected` profile, a `personal` account and the currently visible ChatGPT model IDs. New models aren't automatically granted. With an existing file, `/login` only offers already permitted ChatGPT accounts and never rewrites the file. Restricted and air-gapped deployments cannot enable cloud access. See [cloud access](#cloud-access) for account eligibility and managed setup.
+
+For a provider API key, enter `/provider` or press Ctrl-N in the model picker. Choose Chat Completions, Responses or Anthropic Messages, then enter an account name, base URL and exact model IDs. Review the destination and charges, scroll to the end, type `save` and press Enter. Enter the key at the hidden prompt. Enter saves the account and refreshes the catalog. Shift-Tab goes back and Esc cancels before submission. Never paste the key into chat. See [custom accounts](#add-a-custom-account) for browser and CLI setup.
+
+Enter `/plugins` or press Ctrl-B to [manage inspector cards](#move-a-card-to-another-installation) without leaving the terminal. Press `l` in the plugin list for the live inspector. The run detail view also shows enabled cards below the journal.
+
+Press Ctrl-P or enter `/model` to list models available to your [configured accounts](#run-a-model-step) and permitted by local policy. Type to filter by name, ID, account or provider. Use the arrows or PgUp/PgDn to move, Ctrl-U to clear the search, Tab to inspect the destination, and Enter to select. Esc returns to your draft. The picker keeps recent choices and a catalog in memory. Ctrl-R in the picker refreshes it. Each send still checks current access.
+
+**Enter on a message authorizes one request** with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. Chat does not read the working directory or run tools.
+
+Use Ctrl-J for a newline, PgUp/PgDn to scroll, Ctrl-U to clear a draft, `/new` to clear the conversation, or `/quit` to exit. The encoded conversation must fit 16 KiB. Changing model or account binding resets the conversation. This does not delete previous runs.
+
+| In chat | Action |
+| --- | --- |
+| Ctrl-R or `/resume` | Search completed conversations. Use Left/Right for more pages. An uncached destination opens read-only until you select the original model and binding. |
+| `/branch` | Choose the last turn to keep. The next send starts an independent run. |
+| Ctrl-T or `/activity` | Find active tasks. Tab filters to decisions. Enter opens the task for review. |
+| Ctrl-G / Ctrl-O | Expand execution details / open the run inspector. |
+
+While a reply streams, treat the text as provisional. Only a recorded answer becomes part of conversation history. If the connection breaks, inspect the run before retrying. Closing the client does not cancel an accepted request.
+
+Enter `/runs` for the workflow console. Esc from run history returns to chat. Use `n` to choose a workflow. Enter a JSON object or leave the input empty for `{}`. Review the command, type `start` and press Enter. The console shows the selected task, remaining budgets and the latest journal page. It listens for changes while the run is open.
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k`, arrows, Enter | Move, scroll or open the selected item |
+| `/`, `r` | Filter a list, refresh it or resume live history |
+| `p` | Manage inspector cards from the workflow console |
+| Tab / Shift-Tab, `[` / `]` | Switch tasks or page through history |
+| `a`, `x`, `e` | Review approval, rejection or a replacement effect body |
+| `m`, `v` | Discover model accounts and review consent, or return a draft or proposal with feedback |
+| `s`, `c` | Supply a signal or cancel the selected task |
+| `y`, `u` | Record an uncertain write as applied or not applied **after checking the receiver** |
+| `?`, Esc, `q` | Help, back or quit. Ctrl-C exits during entry. |
+
+Use bracketed paste for JSON or feedback, not confirmations. Ctrl-U clears an entry. The console escapes non-ASCII and control characters. Review the complete text before typing the requested word. Closing the client does not undo a command. Check run history before retrying an interrupted request. Keep the terminal, its logs and any multiplexer sessions private.
+
+For performance measurements and deployment review, see [foundation qualification](roadmap/plns/FOUNDATION-26-28.md). Local checks cannot authorize a classified deployment.
+
+## Browser workspace
+
+With the server running, use `tuktuk web` to get the URL and login code. Open **Conversations** to choose a model or resume a completed turn. The browser and terminal read the same checkpoints. Search includes earlier messages, so keep search terms and request URLs private. Review the destination and prompt before authorizing a request. Workflows remain available without a model.
+
+Open **Models** to [add an API provider](#add-a-custom-account) or **Connect ChatGPT**. Re-enter the server login code when prompted. For a new ChatGPT setup, review the grants and follow the OpenAI link on the server computer. Changing models in a conversation starts a new chat after confirmation. Your unsent draft stays, but the new provider won’t receive earlier turns.
+
+In **Workflows**, filter runs by workflow, status or ID. Choose **New run** to search workflows, supply JSON or [deliver a signed event](#receive-signed-events). Use **Send signal** on a task to [review and deliver a signal](#wait-for-a-signal).
+
+Use the activity button in the header to inspect active tasks or filter to approvals. Opening a task never approves it. In **Appearance**, export a layout or import one and choose **Save layout**. The JSON file contains only a version, theme, accent, density and desktop inspector preference. Use **Cards** to [move inspector cards](#move-a-card-to-another-installation) separately.
 
 ## Route a synthetic case
 
@@ -55,6 +122,10 @@ Choose **New run** and submit `{"priority":"low"}` for direct completion or `{}`
 
 Plans must fit in 256 KiB and contain 1–64 reachable steps, no cycles and a reachable end. IDs use 1–64 ASCII letters, digits, underscores or hyphens. The filename must match the plan ID. Input must be a JSON object of at most 64 KiB. Only valid plans appear in **New run**.
 
+Set `maxModelAttempts` at the top of a plan to cap inference attempts across **all** its steps, parallel children and retries (1–512, default 512). Each committed intent spends one attempt, even if the provider never replies. Restart does not reset the count. The run response reports `modelAttemptsRemaining` for plans with model work. At zero, you can still review a final draft but cannot request a revision. This is not a token or currency limit.
+
+For a shared output allowance, set `maxOutputTokens`. Each intent reserves up to 4,096 output tokens, even if the response is shorter or never arrives. The ChatGPT adapter cannot enforce this setting and refuses capped requests. `maxExecutionSeconds` sets a deadline from run creation, including human waits and downtime. See [run limits](roadmap/plns/RUN-LIMITS.md).
+
 ## Wait for a signal
 
 In the example above, change `onApprove` to `confirmation` and insert this step before `resolved`:
@@ -63,7 +134,7 @@ In the example above, change `onApprove` to `confirmation` and insert this step 
 {"id":"confirmation","type":"signal","signal":"confirmed","key":"case","onSignal":"resolved"}
 ```
 
-Start a new high-priority run. After approval, `task.state` becomes `sleeping`. Deliver a JSON object of at most 64 KiB from the CLI:
+Start a new high-priority run. After approval, `task.state` becomes `sleeping`. Choose **Send signal** on the task, review the name, key and JSON value, then re-enter the server login code. If the result is uncertain, **Retry same signal** reuses the exact command ID and body. Closing the dialog discards that retry. To send a JSON object of at most 64 KiB from the CLI:
 
 ```sh
 printf '%s\n' '{"source":"synthetic"}' > "$home/value.json"
@@ -91,7 +162,9 @@ JSON
 unset key
 ```
 
-Use `deliver` to sign a local test file. Run both commands before approving the case:
+In **Workflows → New run → Deliver a signed event**, enter the source ID, select the event JSON file and enter the source’s hex key. The browser signs the exact file bytes locally. It sends the event, timestamp and signature to TukTuk, not the key. Use only trusted files: a real workflow may run.
+
+Alternatively, use `deliver` to sign a local test file. Run both commands before approving the case:
 
 ```sh
 cat > "$home/start.json" <<'JSON'
@@ -175,13 +248,39 @@ printf '{}\n' > "$home/empty.json"
 ./tuktuk models
 ```
 
-The run waits for an operator. Check the destination, billing mode, identity, model and exact prompt in the console or CLI. For the CLI, take `id`, `task.id` and `task.model.seq` from the run and `binding` from the matching ready account in `tuktuk models`. Then confirm the preview:
+The run waits for an operator. Check the destination, billing mode, identity, model and prompt in the console or CLI. The preview shows the original prompt before any policy redaction. For the CLI, take `id`, `task.id` and `task.model.seq` from the run and `binding` from the matching ready account in `tuktuk models`. Then confirm the preview:
 
 ```sh
 ./tuktuk model <run-id> <task-id> <seq> <binding>
 ```
 
 The model receives the static prompt, not workflow input, signal values, files or tool access. Output is text, never authorization. A parallel child can run a model step under the same rules. Check the task before retrying a lost reply. If dispatch was uncertain, **another attempt may incur another charge**. TukTuk never retries inference automatically or falls back to another provider.
+
+### Add a custom account
+
+With the server running, open **Models → Add API provider**. Choose OpenAI Chat Completions, OpenAI Responses or Anthropic Messages. Enter a unique account name, the base URL, exact model IDs separated by commas or new lines, the API key and the TukTuk login code. Check the destination, then choose **Save and refresh**. The refresh can contact other configured providers. If you want both a ChatGPT plan and a custom account on a fresh home, connect ChatGPT first. Once `models.json` exists, ChatGPT sign-in requires an existing grant.
+
+For CLI setup instead, stop the server and close the console that owns it. For OpenAI-compatible Chat Completions:
+
+```sh
+tuktuk models add gateway https://provider.example/v1 org/model-name
+```
+
+For [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create) or a compatible gateway:
+
+```sh
+tuktuk models add --anthropic claude https://api.anthropic.com claude-sonnet-4-6
+```
+
+`--anthropic` sets `mode: "anthropic"`. TukTuk sends `x-api-key` and `anthropic-version: 2023-06-01` to `/v1/messages`. A base ending in `/v1` also works. For a gateway, keep its path prefix, for example `https://provider.example/anthropic`.
+
+At the CLI, enter the API key at the hidden prompt, or pipe it on stdin from a secret manager. All three setup methods save the key in plaintext in private `models.json` (mode `0600`) and create a `connected` profile on first use. None overwrites an account or switches an existing local profile to connected. For an existing local profile, review all accounts before changing `profile` to `connected`. Restricted and air-gapped deployments disable custom accounts.
+
+Start `tuktuk`, open `/model` and select the model. In the browser, refresh the model catalog. For workflows, use `gateway` as the account and `org/model-name` as the model. Listing uses the configured IDs without calling `/models`; the first authorized request tests the key and model.
+
+For OpenAI-compatible endpoints, TukTuk appends `/chat/completions` by default (`mode: "custom"`). For a Responses provider, put `--responses` after `add` (`mode: "custom-responses"`). Both send the key as a Bearer token. Include any version prefix in the base URL, but not the final request path.
+
+Use HTTPS except for literal loopback addresses such as `http://127.0.0.1:8080/v1`. To rotate a key or change the model list, edit the account’s `key` or `models` in `models.json`, then refresh the picker.
 
 ### Cloud access
 
@@ -214,6 +313,8 @@ One approval permits up to 2–8 turns in total, not just one billable request. 
 Each new prompt includes this task’s goal and previous tool inputs and results. The provider sees those values, and the journal retains them in plaintext. Account inspection rules check both the original fields and the assembled prompt. Keep goals within 4,096 UTF-8 bytes and tool inputs within 512 bytes. The full prompt must fit 16 KiB.
 
 Check the timeline before continuing an interrupted turn. An intent consumes a turn even if its outcome is unknown. Restart does not grant new calls or reset the budget. A continuation uses the original account binding. Cancel the task rather than switching providers mid-loop.
+
+TukTuk pins the agent prompt format when a run starts. Runs created before version pinning keep the original format, including when resumed after an upgrade. New runs use version 2, which distinguishes a returned answer from a callable tool. Current permissions still apply. An unsupported protocol stops startup. Use a compatible binary rather than editing journal records. Older binaries that reject the new field cannot reopen new agent runs.
 
 ## Return an agent draft for revision
 
@@ -385,11 +486,30 @@ JSON
 ./tuktuk plugin enable handbook
 ```
 
-Edit `"$home/plugins/handbook/ui.json"` while a review is open. The server checks enabled files every second and refreshes the card without resetting the review. Titles and body text are plain text, never HTML. Each file is limited to 64 KiB. Invalid edits keep the last valid card in memory. Correct them before restarting. This version accepts only the `ui:inspector` permission.
+Edit `"$home/plugins/handbook/ui.json"` while a review is open. The server checks enabled files every second and refreshes the card without resetting the review. Titles and body text are plain text, never HTML. Each file is limited to 64 KiB. Invalid v1 text edits keep the last valid card in memory. Correct them before restarting. Version 1 accepts only the `ui:inspector` permission.
 
-`plugins/enabled.json` records grants. Copying a directory into `plugins/` does not activate it. Removing its entry revokes the grant. `layouts/default.json` stores the theme and desktop inspector preference. On narrow screens the inspector starts collapsed.
+`plugins/enabled.json` records grants. Copying a directory into `plugins/` does not activate it. Removing its entry revokes the grant. `layouts/default.json` stores appearance preferences. On narrow screens the inspector starts collapsed. Before downgrading to a version that accepts only `theme` and `inspectorOpen`, back up the layout and remove `accent` and `density` from the working copy with the server stopped.
+
+[Version 2 inspector packages](roadmap/plns/EXTENSION-ISOLATION.md) can transform their own text with bounded instructions. They need a separate offline grant pinned to the reviewed files. The v1 enable command cannot authorize a transform. Neither version can run native code.
 
 ## Move a card to another installation
+
+The browser and terminal share the same packages, display permissions and live updates. Open **Workspace → Cards** from the browser’s activity button and enter the current server login code. Select **Lock**, switch tabs in Workspace or close Workspace to clear the code. In the terminal, enter `/plugins` to use your existing operator connection.
+
+In the terminal, press `i` to preview a local `.tuk` file before import. Use the arrows and Enter to inspect a card’s ID, version, display text and requested permissions. Press `l` in the list for live cards, `r` to refresh the list or Esc to go back. Type confirmations yourself after reviewing the full text.
+
+| Action | Terminal key | Result |
+| --- | --- | --- |
+| Import | `i` | Stage an archive without granting access. |
+| Enable | `e` | Grant v1 display in both clients. |
+| Export | `x` | Save the last validated enabled package to a new `.tuk` file. |
+| Disable | `d` | Withdraw v1 display and retain the files. |
+| Update | `u` | Replace an inactive or disabled package with the same ID and version. It stays inactive until approved. |
+| Remove | `r` in preview | Delete an inactive or disabled package. |
+
+Disable a card before replacing or removing it. If another operator changes the package during review, refresh and inspect it again. For v2, [grant and revoke transforms offline](roadmap/plns/EXTENSION-ISOLATION.md). Restricted and air-gapped deployments block plugins in both clients.
+
+Or use the CLI:
 
 ```sh
 ./tuktuk export plugin handbook handbook.tuk
@@ -409,13 +529,31 @@ The ZIP contains only `package.json` with SHA-256 checksums, `manifest.json` and
 
 `runs/<id>/events.jsonl` stores a synced chain of events. The server reconstructs state on startup without repeating completed steps. It discards an incomplete trailing record and stops on corrupt complete records. The hash chain cannot prove who wrote a record or detect replacement of the whole journal. Protect the home directory and backups accordingly.
 
+Stop the server before using `tuktuk storage`. [Storage maintenance](roadmap/plns/STORAGE-LIFECYCLE.md) covers offline verification, retention by age, lossless compaction and restoring an exported terminal run with a trusted digest. Compaction keeps every event, including sensitive data. It does not remove history or replace backups.
+
 The server reads older journals without rewriting their history. New task checkpoints use `task.transition` records. Back up the home before upgrading: older binaries cannot read those records. If a write fails, stop and restart the server to recover the affected run before retrying.
+
+Four shared execution slots bound active workflow work across runs. Human waits do not occupy a slot. Closing a tab does not cancel a run. On shutdown the server stops accepting work and interrupts active requests before releasing the home lock. If an external write might have reached its receiver, check its outcome before resolving it.
+
+To set service admission limits, create a private `limits.json` (mode `0600`) in the home and restart. Omit the file to keep the default behavior. Both limits are required when the file exists:
+
+```json
+{"version":1,"maxMemoryBytes":469762048,"maxJournalBytes":1073741824}
+```
+
+`maxMemoryBytes` checks Go-managed memory plus the known input or history size before admitting new runs, replay records and history reads. It is a pressure threshold, not a hard process limit. `maxJournalBytes` caps the combined file lengths of live and compressed run journals. It excludes audit logs, temporary files, exports and other home data. Use a cgroup and filesystem quota for hard host limits.
+
+Leave room for outstanding results and reconciliation. A refused append stops that run. If you receive HTTP `507`, check whether the command committed before retrying. For disk exhaustion, stop the server, compact eligible runs or increase the limit, then restart. An over-budget home cannot resume work.
+
+The browser pages through the journal. API clients can request `GET /api/runs/{id}?after=0&limit=64` (limit 1–128). `lastSeq` is the committed end, not necessarily the last event in the page. Pass the last **received** sequence as `after` to read the next page. Add `?summary=1` to run commands to omit historical events from replies. Unpaged snapshots remain available. Keep the journal readable while the service runs, including after completion.
 
 The browser and CLI share one local operator identity. `tuktuk run` prints its command ID to stderr before submission. If the reply is lost, check run history or retry `POST /api/runs` with the same `planId`, `input` and `commandId` to recover the original run. Changed content under that command ID conflicts. **Running the CLI command again creates a new run and can repeat external writes.**
 
 ## Restricted deployment
 
 Set `TUKTUK_PROFILE` on **the server**, not the client. Restart to change it. The trusted administrator must protect the launch configuration. Unset or empty preserves earlier behavior; an unknown value stops startup.
+
+Removing a connector grant blocks new deliveries. It does not cancel a run that already accepted a delivery. Use the run's stop command for that. Model discovery may query the currently granted catalog to verify the binding. If the binding changed, the old authorization cannot be used for inference or workspace access.
 
 | Profile | Maximum service access | Extensions and signed hooks |
 |---|---|---|
@@ -424,6 +562,8 @@ Set `TUKTUK_PROFILE` on **the server**, not the client. Restart to change it. Th
 | `air-gapped` | No tool or model service requests, including loopback | Disabled |
 
 For example, add `"pii_patterns":["[[:digit:]]{3}-[[:digit:]]{2}-[[:digit:]]{4}"]` to a model account to block prompts containing that format. Use Go regular expressions. Rules match text, not meaning: they can miss reformatted data. They do not scrub storage, model responses or tool requests. Workspace tools require explicit grants for a local model. Copying text into a plan loses its provenance.
+
+Use [data governance](roadmap/plns/DATA-GOVERNANCE.md) for named classes and destination-specific decisions. Redaction applies only to outgoing model data. Local journals retain originals. Effects can be denied but never silently rewritten after approval.
 
 Use the [Linux service](deploy/linux/README.md) for OS controls and the [offline release procedure](release/README.md) for approved builds. A shell variable alone cannot constrain another process. Isolate receivers independently.
 

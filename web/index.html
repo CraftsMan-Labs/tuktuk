@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>TukTuk · Workflows</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
+  <title>TukTuk · Workspace</title>
   <link rel="icon" href="/mark.svg">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
@@ -17,12 +17,15 @@
     <button class="primary">Connect to workspace</button>
     <p role="alert"></p>
   </form>
-  <div id="workspace" hidden>
+  <div id="workspace" data-mode="workflows" hidden>
     <header>
       <strong class="brand"><img src="/mark.svg" width="31" alt="">TukTuk</strong>
-      <span class="context">Workflow console</span>
+      <div class="workspace-modes" role="group" aria-label="Workspace view">
+        <button id="workflows-mode" type="button" aria-pressed="true" aria-controls="workflow-nav">Workflows</button>
+        <button id="chat-mode" type="button" aria-pressed="false" aria-controls="chat-panel">Conversations</button>
+      </div>
       <span id="connection" role="status">Local server</span>
-      <button id="model-accounts" aria-haspopup="dialog" aria-controls="model-accounts-dialog" title="Model access">
+      <button id="model-accounts" aria-label="Model accounts" aria-haspopup="dialog" aria-controls="model-accounts-dialog" title="Model access">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></svg>
         <span>Models</span>
       </button>
@@ -34,37 +37,121 @@
       </button>
     </header>
     <nav aria-label="Workflow runs">
-      <button id="new-run" class="primary"><span aria-hidden="true">＋</span> New run</button>
-      <run-list></run-list>
+      <div id="workflow-nav">
+        <div class="workflow-nav-actions">
+          <button id="new-run" class="primary" type="button"><span aria-hidden="true">＋</span> New run</button>
+          <button id="refresh-runs" type="button" title="Refresh runs" aria-label="Refresh runs">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5m5 0a8 8 0 1 0 0 5"/></svg>
+          </button>
+        </div>
+        <input id="run-search" type="search" placeholder="Filter runs…" aria-label="Filter runs by workflow, status or ID" autocomplete="off">
+        <run-list></run-list>
+      </div>
+      <div id="chat-nav" data-history-open="false" hidden>
+        <div class="chat-nav-actions">
+          <button id="chat-new" type="button" class="primary"><span aria-hidden="true">＋</span> New chat</button>
+          <button id="chat-history-toggle" type="button" aria-controls="chat-history" aria-expanded="false">History</button>
+        </div>
+        <section id="chat-history" aria-labelledby="chat-history-heading">
+          <div class="chat-history-title">
+            <h2 id="chat-history-heading">Conversations</h2>
+            <button id="chat-history-refresh" type="button" title="Refresh conversations" aria-label="Refresh conversations">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5m5 0a8 8 0 1 0 0 5"/></svg>
+            </button>
+          </div>
+          <input id="chat-search" type="search" aria-label="Search conversations" placeholder="Search conversations" autocomplete="off" maxlength="256">
+          <p id="chat-session-status" role="status"></p>
+          <ul id="chat-sessions" role="list" aria-label="Completed conversations"></ul>
+          <button id="chat-more" type="button" hidden>Load more</button>
+        </section>
+      </div>
     </nav>
     <main>
       <p role="alert" id="notice"></p>
       <run-detail></run-detail>
+      <section id="chat-panel" aria-labelledby="chat-heading" hidden>
+        <div id="chat-viewport" role="region" tabindex="0" aria-label="Conversation">
+          <div class="chat-content">
+            <div class="chat-heading">
+              <small><span aria-hidden="true">◈</span> TukTuk / Conversation</small>
+              <h1 id="chat-heading" tabindex="-1">Talk to a model.</h1>
+              <p id="chat-description">Choose where each request goes. Review exactly what it contains.</p>
+            </div>
+            <div id="chat-empty">
+              <strong>Start with a question, a note, or a draft.</strong>
+              <p>Completed turns can be reopened in the terminal or browser. Every reply takes a separate authorization.</p>
+            </div>
+            <ol id="chat-messages" aria-label="Completed turns" role="list"></ol>
+            <div id="chat-progress"></div>
+          </div>
+        </div>
+        <div class="chat-composer-shell">
+          <div id="chat-execution" hidden></div>
+          <p id="chat-error" role="alert"></p>
+          <button id="chat-unlock" type="button" hidden>Unlock draft to edit</button>
+          <form id="chat-composer">
+            <label for="chat-draft">Message</label>
+            <textarea id="chat-draft" rows="3" placeholder="Write a message…" aria-describedby="chat-guide"></textarea>
+            <div class="chat-composer-actions">
+              <button id="chat-model-open" type="button" aria-haspopup="dialog" aria-controls="chat-model-picker">Choose model</button>
+              <button id="chat-clear" type="button" hidden>Clear draft</button>
+              <button id="chat-review-open" type="submit" class="primary" aria-haspopup="dialog" aria-controls="chat-review">Review request</button>
+            </div>
+          </form>
+          <p id="chat-guide" role="status"></p>
+        </div>
+      </section>
     </main>
     <aside id="inspector">
       <h2>Inspector</h2>
       <run-inspector></run-inspector>
+      <div id="chat-inspector" hidden></div>
       <div id="widgets"></div>
     </aside>
   </div>
   <dialog id="start-dialog" aria-labelledby="form-title">
     <form id="start" method="dialog">
       <h2 id="form-title">New run</h2>
+      <input type="search" id="plan-search" placeholder="Filter workflows…" aria-label="Filter workflows" autocomplete="off" hidden>
       <label>Workflow<select id="plan" required></select></label>
-      <label>JSON input<textarea id="input" rows="7" spellcheck="false" required>{}</textarea></label>
+      <label>JSON input<textarea id="input" rows="7" spellcheck="false" placeholder="{}">{}</textarea></label>
       <p role="alert"></p>
       <footer><button type="button" id="cancel">Cancel</button><button class="primary" id="submit">Start run</button></footer>
+      <button type="button" id="open-delivery" aria-haspopup="dialog">Deliver a signed event</button>
     </form>
+  </dialog>
+  <dialog id="delivery-dialog" class="model-dialog" aria-labelledby="delivery-title">
+    <div class="model-dialog-heading">
+      <small>Workflows / Connectors</small>
+      <h2 id="delivery-title">Deliver a signed event</h2>
+      <p>Start a workflow or send a callback. Use a test file you trust: the workflow can perform external actions and stores the payload in plaintext.</p>
+    </div>
+    <form id="delivery-form" method="dialog" autocomplete="off">
+      <label>Source ID<input id="delivery-source" required maxlength="64" pattern="[a-zA-Z0-9_\-]+" spellcheck="false" autofocus></label>
+      <label>Event file<input id="delivery-file" type="file" required accept=".json,application/json"></label>
+      <label>Source signing key<input id="delivery-key" type="password" required pattern="[a-f0-9]{64}" autocomplete="off" aria-describedby="delivery-hint"></label>
+      <p id="delivery-hint">Use the source’s 64-character hex secret, not your login code. This tab signs the file locally. The key stays in this tab.</p>
+      <p role="alert"></p>
+      <footer><button type="button" id="delivery-back">Back</button><button class="primary">Sign and deliver</button></footer>
+    </form>
+    <div id="delivery-result" hidden>
+      <p role="status"></p>
+      <footer><button type="button" class="primary">View run</button></footer>
+    </div>
   </dialog>
   <dialog id="model-accounts-dialog" class="model-dialog" aria-labelledby="model-accounts-title">
     <div class="model-dialog-heading">
       <small>Models / Access</small>
       <h2 id="model-accounts-title">Model accounts</h2>
-      <p>Inspect the local endpoints, OpenAI API keys and ChatGPT sessions configured on this server. Credentials stay on the server.</p>
+      <p>Add a provider or connect your ChatGPT plan. Refresh to check the models available to this workspace.</p>
+    </div>
+    <div class="account-setup">
+      <button type="button" class="primary" id="provider-add" aria-haspopup="dialog">Add API provider</button>
+      <button type="button" id="chatgpt-connect" aria-haspopup="dialog">Connect ChatGPT</button>
     </div>
     <div class="model-catalog-bar">
       <p id="model-catalog-status" role="status">Catalog not loaded. Refresh to contact configured providers.</p>
-      <button type="button" id="model-catalog-refresh" class="primary" autofocus>Refresh catalog</button>
+      <button type="button" id="model-catalog-refresh" autofocus>Refresh catalog</button>
     </div>
     <p id="model-catalog-error" role="alert"></p>
     <div id="model-login-next" hidden>
@@ -73,6 +160,39 @@
     </div>
     <ul id="model-account-list" class="model-account-list" aria-label="Configured model accounts" role="list"></ul>
     <footer><button type="button" id="model-accounts-close">Done</button></footer>
+  </dialog>
+  <dialog id="provider-dialog" class="model-dialog" aria-labelledby="provider-title">
+    <div class="model-dialog-heading">
+      <small>Models / API access</small>
+      <h2 id="provider-title">Add API provider</h2>
+      <p>Use a trusted endpoint. An approved request sends your conversation and API key to this provider. Provider pricing applies.</p>
+    </div>
+    <form id="provider-form" method="dialog" autocomplete="off">
+      <div class="provider-fields">
+        <label>Account name<input id="provider-account" placeholder="gateway" required maxlength="64" pattern="[a-zA-Z0-9_\-]+" spellcheck="false" autocapitalize="none" autofocus></label>
+        <label>API protocol<select id="provider-mode">
+          <option value="custom">OpenAI · Chat Completions</option>
+          <option value="custom-responses">OpenAI · Responses</option>
+          <option value="anthropic">Anthropic · Messages</option>
+        </select></label>
+      </div>
+      <label>Base URL<input id="provider-url" type="url" required maxlength="2048" autocomplete="off" spellcheck="false" aria-describedby="provider-endpoint"></label>
+      <p id="provider-endpoint"></p>
+      <label>Model IDs<textarea id="provider-models" rows="2" required spellcheck="false" autocapitalize="none" placeholder="org/model-name" aria-describedby="provider-model-hint"></textarea></label>
+      <p id="provider-model-hint">Separate exact model IDs with commas or new lines. Only these models will appear.</p>
+      <div class="provider-fields">
+        <label>Provider API key<input id="provider-key" type="password" required autocomplete="off" spellcheck="false" aria-describedby="provider-storage"></label>
+        <label>TukTuk login code<input id="provider-code" type="password" required autocomplete="off" spellcheck="false" aria-describedby="provider-operator"></label>
+        <p id="provider-storage">Stored in private models.json on the server, not in your browser.</p>
+        <p id="provider-operator">Re-enter the code from <code>tuktuk web</code> to authorize this change.</p>
+      </div>
+      <p class="provider-consent">First setup enables connected access. To use a ChatGPT plan too, connect it first. Refresh can contact configured providers.</p>
+      <p role="alert"></p>
+    </form>
+    <footer>
+      <button type="button" id="provider-cancel">Cancel</button>
+      <button type="submit" class="primary" id="provider-save" form="provider-form">Save and refresh</button>
+    </footer>
   </dialog>
   <dialog id="model-confirm" class="model-dialog" aria-labelledby="model-confirm-title" aria-describedby="model-confirm-description model-confirm-warning">
     <div class="model-dialog-heading">
@@ -86,6 +206,37 @@
     <footer>
       <button type="button" id="model-confirm-back" autofocus>Back to task</button>
       <button type="button" id="model-confirm-submit" class="primary">Authorize one request</button>
+    </footer>
+  </dialog>
+  <dialog id="chat-model-picker" class="model-dialog" aria-labelledby="chat-model-picker-title">
+    <div class="model-dialog-heading">
+      <small>Conversation / Destination</small>
+      <h2 id="chat-model-picker-title">Choose a model</h2>
+      <p>Search the in-memory catalog. Only an explicit refresh contacts providers.</p>
+    </div>
+    <div class="chat-picker-controls">
+      <input id="chat-model-search" type="search" aria-label="Search models" placeholder="Filter by model, account, or provider" autocomplete="off" autofocus>
+      <button id="chat-model-refresh" type="button">Refresh catalog</button>
+    </div>
+    <p id="chat-model-status" role="status"></p>
+    <p id="chat-model-error" role="alert"></p>
+    <div id="chat-model-results" aria-label="Available models"></div>
+    <footer>
+      <button id="chat-model-accounts" type="button">Manage model accounts</button>
+      <button id="chat-model-close" type="button">Done</button>
+    </footer>
+  </dialog>
+  <dialog id="chat-review" class="model-dialog" aria-labelledby="chat-review-title" aria-describedby="chat-review-description">
+    <div class="model-dialog-heading">
+      <small>Conversation / Authorization</small>
+      <h2 id="chat-review-title">Authorize one request?</h2>
+      <p id="chat-review-description">Review the destination and exact prompt, including any previous turns. Policy may block or redact the prompt. No tools or workflow inputs are shared.</p>
+    </div>
+    <div id="chat-review-evidence"></div>
+    <p id="chat-review-error" role="alert"></p>
+    <footer>
+      <button id="chat-review-back" type="button" autofocus>Back to draft</button>
+      <button id="chat-authorize" type="button" class="primary">Authorize one request</button>
     </footer>
   </dialog>
 </body>

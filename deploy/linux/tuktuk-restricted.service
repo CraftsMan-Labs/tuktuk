@@ -1,7 +1,6 @@
 [Unit]
 Description=TukTuk (restricted)
-AssertArchitecture=|x86-64
-AssertArchitecture=|arm64
+AssertArchitecture=x86-64
 AssertControlGroupController=v2
 AssertControlGroupController=cpu memory pids
 AssertPathExists=/proc/sys/kernel/seccomp/actions_avail
@@ -11,6 +10,7 @@ Type=exec
 User=tuktuk
 Group=tuktuk
 Environment=TUKTUK_PROFILE=restricted TUKTUK_HOME=/var/lib/tuktuk-restricted
+Environment=GOMEMLIMIT=384MiB
 StateDirectory=tuktuk-restricted
 StateDirectoryMode=0700
 UMask=0077
@@ -49,7 +49,7 @@ SystemCallFilter=~@aio @keyring @privileged memfd_create memfd_secret
 SystemCallErrorNumber=EPERM
 
 KillMode=control-group
-TimeoutStopSec=15s
+TimeoutStopSec=30s
 TasksMax=64
 CPUQuota=200%
 MemoryMax=512M

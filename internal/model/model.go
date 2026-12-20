@@ -13,13 +13,9 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strings"
 	"time"
-	"unicode/utf8"
 
-	"tuktuk/internal/agent"
 	"tuktuk/internal/deployment"
-	"tuktuk/internal/plan"
 	"tuktuk/internal/siwc"
 	"tuktuk/internal/workspace"
 )
@@ -154,95 +150,6 @@ func ValidBinding(binding string) bool {
 	return true
 }
 
-// Infer rechecks authorization and discovery before sending one static turn.
-func Infer(ctx context.Context, root *os.Root, account, name, prompt, binding string) (string, error) {
-	return providers.infer(ctx, root, account, name, prompt, binding)
-}
-
-func (s service) infer(ctx context.Context, root *os.Root, account, name, prompt, binding string) (string, error) {
-	return s.inferTurn(ctx, root, account, name, prompt, binding, "", nil, nil, "")
-}
-
-// InferAgent rechecks workspace authority and inspects the prompt and raw text.
-// JSON quoting can otherwise hide delimiters or bypass anchored patterns.
-func InferAgent(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation, tools []string, workspaceID string) (string, error) {
-	return providers.inferTurn(ctx, root, account, name, prompt, binding, goal, history, tools, workspaceID)
-}
-
-func (s service) inferTurn(ctx context.Context, root *os.Root, account, name, prompt, binding, goal string, history []agent.Observation, tools []string, workspaceID string) (string, error) {
-	if !ValidBinding(binding) {
-		return "", ErrBinding
-	}
-	if len(prompt) > plan.MaxModelPromptBytes || !utf8.ValidString(prompt) || strings.TrimSpace(prompt) == "" {
-		return "", errors.New("invalid model prompt")
-	}
-	ctx, cancel := context.WithTimeout(ctx, inferTimeout)
-	defer cancel()
-	c, err := load(root)
-	if err != nil {
-		return "", err
-	}
-	g, err := c.allowed(account)
-	if err != nil {
-		return "", err
-	}
-	if !g.allows(name) {
-		return "", ErrNotAllowed
-	}
-	p := c.policy()
-	if slices.ContainsFunc(tools, workspace.IsTool) {
-		w, err := p.workspaceGrant(g, name, tools)
-		if err != nil {
-			return "", err
-		}
-		if w.ID != workspaceID {
-			return "", ErrBinding
-		}
-	}
-	if goal != "" && g.Inspection.matches(goal) {
-		return "", ErrSensitiveInput
-	}
-	for _, observation := range history {
-		if workspace.IsTool(observation.Tool) && !slices.Contains(tools, observation.Tool) {
-			return "", ErrNotAllowed
-		}
-		if g.Inspection.matches(observation.Input) || g.Inspection.matches(observation.Result) ||
-			(observation.Feedback != "" && g.Inspection.matches(observation.Feedback)) {
-			return "", ErrSensitiveInput
-		}
-		if observation.Tool == "edit_file" && len(g.Inspection) != 0 {
-			path, old, replacement, ok := workspace.EditFields(observation.Input)
-			if !ok {
-				return "", errors.New("invalid agent edit observation")
-			}
-			if g.Inspection.matches(path) || g.Inspection.matches(old) || g.Inspection.matches(replacement) {
-				return "", ErrSensitiveInput
-			}
-		}
-	}
-	turn, err := prepareTurn(g, name, prompt)
-	if err != nil {
-		return "", err
-	}
-	a, bearer, err := s.resolveBound(ctx, root, p, account, g, name, binding)
-	if err != nil {
-		return "", err
-	}
-	if g.Mode == "chatgpt" {
-		token, identity, err := s.chatGPTToken(ctx, root, p, account, g)
-		if current := checkCurrent(root, p, account, g); current != nil {
-			return "", current
-		}
-		if err != nil {
-			return "", err
-		}
-		if identity != a.Identity || token != bearer {
-			return "", ErrBinding
-		}
-	}
-	return s.respond(ctx, g, bearer, turn)
-}
-
 func checkCurrent(root *os.Root, p accountPolicy, account string, g grant) error {
 	current, err := load(root)
 	if err != nil {
@@ -315,7 +222,7 @@ func (s service) resolve(ctx context.Context, root *os.Root, p accountPolicy, ac
 	switch g.Mode {
 	case "local":
 		a.Identity = "local"
-	case "api":
+	case "api", "custom", "custom-responses", "anthropic":
 		key, err := bindingKey(root)
 		if err != nil {
 			return a, "", err
@@ -423,5 +330,6 @@ func bind(p accountPolicy, g grant, a Account) string {
 			writeList(w.Check.Args)
 		}
 	}
+	g.governance.bind(g.Models, write)
 	return hex.EncodeToString(h.Sum(nil))
 }

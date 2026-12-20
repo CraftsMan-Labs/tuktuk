@@ -37,6 +37,25 @@ func (a *api) hook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	a.deliverSigned(w, r, source)
+}
+
+// The workspace requires operator authentication in addition to the same
+// source signature as /hooks. Neither route signs on the caller's behalf.
+func (a *api) deliverFromUI(w http.ResponseWriter, r *http.Request) {
+	if a.locked() {
+		http.Error(w, "hooks disabled", http.StatusForbidden)
+		return
+	}
+	source := r.PathValue("source")
+	if !plan.ValidID(source) || r.RequestURI != r.URL.Path {
+		http.Error(w, "invalid delivery path", http.StatusBadRequest)
+		return
+	}
+	a.deliverSigned(w, r, source)
+}
+
+func (a *api) deliverSigned(w http.ResponseWriter, r *http.Request, source string) {
 	types := r.Header.Values("Content-Type")
 	if len(types) != 1 || types[0] != hookContentType || len(r.Header.Values("Content-Encoding")) != 0 || len(r.Trailer) != 0 {
 		http.Error(w, "invalid hook content headers", http.StatusBadRequest)

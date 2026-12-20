@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
+	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
+	"time"
 
 	"tuktuk/internal/engine"
 	"tuktuk/internal/model"
@@ -28,6 +32,46 @@ func (a *api) models(w http.ResponseWriter, r *http.Request) {
 	}
 	accounts, err := model.List(r.Context(), a.root)
 	reply(w, accounts, err)
+}
+
+func (a *api) modelCustom(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Account string   `json:"account"`
+		Mode    string   `json:"mode"`
+		URL     string   `json:"url"`
+		Models  []string `json:"models"`
+		Key     string   `json:"key"`
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil || json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil || req.Key == "" || same(req.Key, a.secret) {
+		status := http.StatusBadRequest
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+	if a.locked() {
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
+	err = model.AddCustom(a.root, req.Account, req.URL, req.Models, req.Mode, func() (string, error) { return req.Key, nil })
+	status := http.StatusInternalServerError
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case errors.Is(err, model.ErrCustomInput):
+		status = http.StatusBadRequest
+	case errors.Is(err, model.ErrDisabled):
+		status = http.StatusForbidden
+	case errors.Is(err, model.ErrAccountExists), errors.Is(err, model.ErrConfig):
+		status = http.StatusConflict
+	case errors.Is(err, model.ErrCustomTooLarge):
+		status = http.StatusRequestEntityTooLarge
+	}
+	http.Error(w, http.StatusText(status), status)
 }
 
 func accountRequest(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -89,13 +133,82 @@ func (a *api) modelLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (a *api) chat(w http.ResponseWriter, r *http.Request) {
+	var c engine.ChatRequest
+	if !decode(w, r, 2*plan.MaxModelPromptBytes+1024, &c) {
+		return
+	}
+	v, err := a.commands(r).StartChat(policy.Operator, c)
+	reply(w, v, err)
+}
+
 func (a *api) runModel(w http.ResponseWriter, r *http.Request) {
 	var c engine.ModelRequest
 	if !decode(w, r, 2048, &c) {
 		return
 	}
-	v, err := a.engine.Model(policy.Operator, r.PathValue("id"), c)
+	if q := r.URL.Query(); q.Get("stream") == "1" && q.Get("summary") == "1" {
+		a.streamModel(w.(*auditResponse), r, c)
+		return
+	}
+	v, err := a.commands(r).Model(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
+}
+
+func (a *api) streamModel(w *auditResponse, r *http.Request, c engine.ModelRequest) {
+	type record struct {
+		Delta string       `json:"delta,omitzero"`
+		View  *engine.View `json:"view,omitempty"`
+		Error string       `json:"error,omitzero"`
+	}
+	rc := http.NewResponseController(w)
+	write := func(ctx context.Context, item record) bool {
+		if r.Context().Err() != nil || ctx.Err() != nil {
+			return false
+		}
+		data, err := json.Marshal(item)
+		if err != nil {
+			return false
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+			deadline = end
+		}
+		rc.SetWriteDeadline(deadline)
+		if !w.started {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.startStream()
+		}
+		if _, err := w.Write(append(data, '\n')); err != nil || rc.Flush() != nil {
+			return false
+		}
+		rc.SetWriteDeadline(time.Time{})
+		return true
+	}
+	// Losing the provisional subscriber never stops or repeats the model
+	// attempt. Its own deadline and the journal still govern the outcome.
+	delivering := true
+	v, err := a.commands(r).ModelStream(policy.Operator, r.PathValue("id"), c, func(ctx context.Context, delta string) {
+		if delivering {
+			delivering = write(ctx, record{Delta: delta})
+		}
+	})
+	if !w.started {
+		reply(w, v, err)
+		return
+	}
+	status := http.StatusOK
+	last := record{View: &v}
+	if err != nil {
+		status = http.StatusInternalServerError
+		last = record{Error: http.StatusText(status)}
+	}
+	if w.recordStatus(status) != nil {
+		last = record{Error: "audit unavailable; check action outcome before retrying"}
+	}
+	if delivering {
+		write(r.Context(), last)
+	}
 }
 
 func (a *api) workspaceDecision(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +216,7 @@ func (a *api) workspaceDecision(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, 2048, &c) {
 		return
 	}
-	v, err := a.engine.DecideWorkspace(policy.Operator, r.PathValue("id"), c)
+	v, err := a.commands(r).DecideWorkspace(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
 
@@ -113,6 +226,6 @@ func (a *api) agentReview(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, 16<<10, &c) {
 		return
 	}
-	v, err := a.engine.ReviewAgent(policy.Operator, r.PathValue("id"), c)
+	v, err := a.commands(r).ReviewAgent(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }

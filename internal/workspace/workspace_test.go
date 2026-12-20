@@ -1,12 +1,14 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -94,11 +96,11 @@ func TestWorkspaceCannotAccessHomeFiles(t *testing.T) {
 	}
 	g := Grant{ID: "stage", Files: []string{"secret.go"}, Tools: []string{readFile, editFile}}
 	input := `{"path":"secret.go","old":"same","new":"changed"}`
-	if result, _, err := Prepare(root, g, readFile, "secret.go"); result != "" || !errors.Is(err, errStageFile) {
+	if result, _, err := Prepare(t.Context(), root, g, readFile, "secret.go"); result != "" || !errors.Is(err, errStageFile) {
 		t.Fatalf("read fell back to the home file: %q, %v", result, err)
 	}
 	writeWorkspaceTest(t, base, "secret.go", "same", 0600)
-	_, p, err := Prepare(root, g, editFile, input)
+	_, p, err := Prepare(t.Context(), root, g, editFile, input)
 	if err != nil || p == nil {
 		t.Fatalf("staged file is unavailable: %+v, %v", p, err)
 	}
@@ -124,7 +126,7 @@ func TestWorkspaceRejectsSymlinkedStageRoots(t *testing.T) {
 			base, root := openWorkspaceTest(t)
 			writeWorkspaceTest(t, base, "a.go", "aliased", 0600)
 			g := Grant{ID: "stage", Files: []string{"a.go"}, Tools: []string{readFile}}
-			if result, _, err := Prepare(root, g, readFile, "a.go"); result != "aliased" || err != nil {
+			if result, _, err := Prepare(t.Context(), root, g, readFile, "a.go"); result != "aliased" || err != nil {
 				t.Fatalf("regular stage fixture is not accessible: %q, %v", result, err)
 			}
 			if err := root.Rename(link, link+"-real"); err != nil {
@@ -136,7 +138,7 @@ func TestWorkspaceRejectsSymlinkedStageRoots(t *testing.T) {
 			if data, err := root.ReadFile("workspaces/stage/a.go"); string(data) != "aliased" || err != nil {
 				t.Fatalf("stage alias does not resolve to the granted file: %q, %v", data, err)
 			}
-			if result, _, err := Prepare(root, g, readFile, "a.go"); result != "" || !errors.Is(err, errStage) {
+			if result, _, err := Prepare(t.Context(), root, g, readFile, "a.go"); result != "" || !errors.Is(err, errStage) {
 				t.Fatalf("workspace followed a root symlink: %q, %v", result, err)
 			}
 		})
@@ -175,16 +177,16 @@ func TestWorkspaceRejectsAliasesAndUnsafeFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := Grant{ID: "stage", Files: []string{"visible.go", "readonly.go"}, Tools: []string{readFile, search, editFile}}
-	if result, _, err := Prepare(root, g, search, "text"); err != nil || result != "visible.go:1: permitted text\n" {
+	if result, _, err := Prepare(t.Context(), root, g, search, "text"); err != nil || result != "visible.go:1: permitted text\n" {
 		t.Fatalf("search disclosed an ungranted file or missed the granted file: %q, %v", result, err)
 	}
-	if result, _, err := Prepare(root, g, readFile, "private/secret.go"); result != "" || !errors.Is(err, errNotGranted) {
+	if result, _, err := Prepare(t.Context(), root, g, readFile, "private/secret.go"); result != "" || !errors.Is(err, errNotGranted) {
 		t.Fatalf("ungranted direct read: %q, %v", result, err)
 	}
-	if result, _, err := Prepare(root, g, readFile, "readonly.go"); err != nil || result != "old" {
+	if result, _, err := Prepare(t.Context(), root, g, readFile, "readonly.go"); err != nil || result != "old" {
 		t.Fatalf("private read-only file was not readable: %q, %v", result, err)
 	}
-	if _, p, err := Prepare(root, g, editFile, `{"path":"readonly.go","old":"old","new":"new"}`); p != nil || !errors.Is(err, errStageFile) {
+	if _, p, err := Prepare(t.Context(), root, g, editFile, `{"path":"readonly.go","old":"old","new":"new"}`); p != nil || !errors.Is(err, errStageFile) {
 		t.Fatalf("read-only file could be edited: %+v, %v", p, err)
 	}
 	for _, tc := range []struct {
@@ -201,7 +203,7 @@ func TestWorkspaceRejectsAliasesAndUnsafeFiles(t *testing.T) {
 			if tool == search {
 				input = "secret"
 			}
-			if result, p, err := Prepare(root, g, tool, input); result != "" || p != nil || !errors.Is(err, tc.err) {
+			if result, p, err := Prepare(t.Context(), root, g, tool, input); result != "" || p != nil || !errors.Is(err, tc.err) {
 				t.Errorf("%s exposed unsafe %s: %q, %+v, %v", tool, tc.path, result, p, err)
 			}
 		}
@@ -215,19 +217,19 @@ func TestWorkspaceTextResults(t *testing.T) {
 	large := prefix + "猫" + strings.Repeat("y", maxFileBytes-len(prefix)-len("猫"))
 	writeWorkspaceTest(t, base, "large.go", large, 0600)
 	writeWorkspaceTest(t, base, "syntax.go", "package p\n//line shadow.go:75\nvar =\n", 0600)
-	if result, _, err := Prepare(root, g, readFile, "large.go"); result != prefix+truncated || err != nil {
+	if result, _, err := Prepare(t.Context(), root, g, readFile, "large.go"); result != prefix+truncated || err != nil {
 		t.Errorf("read did not truncate on a UTF-8 boundary: %d bytes, %v", len(result), err)
 	}
-	if result, _, err := Prepare(root, g, search, "p\n//line"); result != "syntax.go:1: package p\n" || err != nil {
+	if result, _, err := Prepare(t.Context(), root, g, search, "p\n//line"); result != "syntax.go:1: package p\n" || err != nil {
 		t.Errorf("literal multiline search did not find its starting line: %q, %v", result, err)
 	}
-	if result, _, err := Prepare(root, g, search, "猫"); len(result) > MaxResultBytes || !utf8.ValidString(result) || !strings.HasPrefix(result, "large.go:1: ") || err != nil {
+	if result, _, err := Prepare(t.Context(), root, g, search, "猫"); len(result) > MaxResultBytes || !utf8.ValidString(result) || !strings.HasPrefix(result, "large.go:1: ") || err != nil {
 		t.Errorf("search result violated output or location bounds: %d bytes, %v", len(result), err)
 	}
-	if result, _, err := Prepare(root, g, goDiagnostics, "syntax.go"); !strings.HasPrefix(result, "syntax.go:3:") || strings.Contains(result, "shadow.go:") || err != nil {
+	if result, _, err := Prepare(t.Context(), root, g, goDiagnostics, "syntax.go"); !strings.HasPrefix(result, "syntax.go:3:") || strings.Contains(result, "shadow.go:") || err != nil {
 		t.Errorf("diagnostics did not refer to the staged file: %q, %v", result, err)
 	}
-	if _, p, err := Prepare(root, g, editFile, `{"path":"large.go","old":"猫","new":"more"}`); p != nil || !errors.Is(err, errEditSize) {
+	if _, p, err := Prepare(t.Context(), root, g, editFile, `{"path":"large.go","old":"猫","new":"more"}`); p != nil || !errors.Is(err, errEditSize) {
 		t.Errorf("oversized replacement was proposed: %+v, %v", p, err)
 	}
 }
@@ -236,11 +238,11 @@ func TestWorkspaceEditRejectsOverlapTamperingAndStaleContent(t *testing.T) {
 	base, root := openWorkspaceTest(t)
 	g := Grant{ID: "stage", Files: []string{"a.go"}, Tools: []string{editFile}}
 	writeWorkspaceTest(t, base, "a.go", "aaa", 0600)
-	if _, p, err := Prepare(root, g, editFile, `{"path":"a.go","old":"aa","new":"x"}`); p != nil || !errors.Is(err, errMatch) {
+	if _, p, err := Prepare(t.Context(), root, g, editFile, `{"path":"a.go","old":"aa","new":"x"}`); p != nil || !errors.Is(err, errMatch) {
 		t.Fatalf("accepted overlapping replacements: %+v, %v", p, err)
 	}
 	input := `{"path":"a.go","old":"aaa","new":""}`
-	_, p, err := Prepare(root, g, editFile, input)
+	_, p, err := Prepare(t.Context(), root, g, editFile, input)
 	if err != nil || p == nil || !ValidProposal(editFile, input, *p) {
 		t.Fatalf("did not propose exact deletion: %+v, %v", p, err)
 	}
@@ -264,7 +266,7 @@ func TestWorkspaceCheckProposalBindsDetachedCheckerAndContent(t *testing.T) {
 	writeWorkspaceTest(t, base, path, "checked", 0600)
 	g := Grant{ID: "stage", Files: []string{path}, Tools: []string{runCheck},
 		Check: &Check{Path: "/bin/checker", Args: []string{"--one"}, SHA256: strings.Repeat("a", 64)}}
-	result, p, err := Prepare(root, g, runCheck, path)
+	result, p, err := Prepare(t.Context(), root, g, runCheck, path)
 	if result != "" || err != nil || p == nil || !ValidProposal(runCheck, path, *p) {
 		t.Fatalf("run_check did not produce a valid proposal: %q, %+v, %v", result, p, err)
 	}
@@ -296,7 +298,7 @@ func TestWorkspaceSerializesCompetingEdits(t *testing.T) {
 	ctx := t.Context()
 	for _, replacement := range []string{"first", "second"} {
 		input := `{"path":"sub/a.go","old":"old","new":"` + replacement + `"}`
-		_, p, err := Prepare(root, g, editFile, input)
+		_, p, err := Prepare(ctx, root, g, editFile, input)
 		if err != nil || p == nil {
 			close(ready)
 			t.Fatalf("missing competing proposal: %+v, %v", p, err)
@@ -323,5 +325,37 @@ func TestWorkspaceSerializesCompetingEdits(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(base, "sub")); err != nil || len(entries) != 1 || entries[0].Name() != "a.go" {
 		t.Fatalf("edit left staging files behind: %v, %v", entries, err)
+	}
+}
+
+func TestWorkspaceCancelledEditDoesNotWaitForAnotherEdit(t *testing.T) {
+	base, root := openWorkspaceTest(t)
+	writeWorkspaceTest(t, base, "a.go", "before", 0600)
+	g := Grant{ID: "stage", Files: []string{"a.go"}, Tools: []string{editFile}}
+	const input = `{"path":"a.go","old":"before","new":"after"}`
+	_, proposal, err := Prepare(t.Context(), root, g, editFile, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	editSlot <- struct{}{}
+	defer func() { <-editSlot }()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := Apply(ctx, root, g, editFile, input, *proposal)
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errCanceled) {
+			t.Fatalf("queued edit returned %v instead of cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled edit did not return until the other edit released its slot")
+	}
+	if data, err := root.ReadFile("workspaces/stage/a.go"); err != nil || string(data) != "before" {
+		t.Fatalf("cancelled edit changed the staged file: %q, %v", data, err)
 	}
 }

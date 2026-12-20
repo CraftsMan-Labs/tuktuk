@@ -16,8 +16,10 @@ import (
 	"tuktuk/internal/plan"
 )
 
-type agentReviewView struct {
-	Tasks []engine.Task `json:"tasks"`
+type taskView struct {
+	Tasks                  []engine.Task `json:"tasks"`
+	ModelAttemptsRemaining *int          `json:"modelAttemptsRemaining"`
+	OutputTokensRemaining  *int          `json:"outputTokensRemaining"`
 }
 
 func (c client) agentReview(args []string, input io.Reader, out io.Writer) error {
@@ -56,7 +58,7 @@ func (c client) agentReview(args []string, input io.Reader, out io.Writer) error
 	if err != nil {
 		return err
 	}
-	var view agentReviewView
+	var view taskView
 	if json.Unmarshal(data, &view) != nil {
 		return errors.New("invalid run response")
 	}
@@ -77,7 +79,7 @@ func (c client) agentReview(args []string, input io.Reader, out io.Writer) error
 		default:
 			continue
 		}
-		if err := confirmAgentReview(input, out, runID, task, decision, feedback); err != nil {
+		if err := confirmAgentReview(input, out, runID, task, decision, feedback, view.ModelAttemptsRemaining); err != nil {
 			return err
 		}
 		cmd := engine.AgentReview{TaskID: taskID, Seq: seq, CommandID: home.Token(16), Decision: decision, Feedback: feedback}
@@ -89,10 +91,13 @@ func (c client) agentReview(args []string, input io.Reader, out io.Writer) error
 	return errors.New("not the active agent review")
 }
 
-func confirmAgentReview(input io.Reader, out io.Writer, runID string, task engine.Task, decision, feedback string) error {
+func confirmAgentReview(input io.Reader, out io.Writer, runID string, task engine.Task, decision, feedback string, runRemaining *int) error {
 	m := task.Model
 	a := m.Agent
 	remaining := a.MaxTurns - a.Turn
+	if runRemaining != nil {
+		remaining = min(remaining, *runRemaining)
+	}
 	if decision == "revise" && remaining <= 0 {
 		return errors.New("no model turns remain for revision")
 	}
@@ -152,7 +157,7 @@ func (c client) submitAgentReview(out io.Writer, runID string, cmd engine.AgentR
 		if _, err := fmt.Fprintln(out, "Revision recorded. No model request was authorized."); err != nil {
 			return err
 		}
-		var view agentReviewView
+		var view taskView
 		if json.Unmarshal(data, &view) != nil {
 			return errors.New("invalid review response; check the current run before retrying")
 		}

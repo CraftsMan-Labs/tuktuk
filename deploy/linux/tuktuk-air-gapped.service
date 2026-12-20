@@ -1,7 +1,6 @@
 [Unit]
 Description=TukTuk (air-gapped)
-AssertArchitecture=|x86-64
-AssertArchitecture=|arm64
+AssertArchitecture=x86-64
 AssertControlGroupController=v2
 AssertControlGroupController=cpu memory pids
 AssertPathExists=/proc/sys/kernel/seccomp/actions_avail
@@ -11,6 +10,7 @@ Type=exec
 User=tuktuk
 Group=tuktuk
 Environment=TUKTUK_PROFILE=air-gapped TUKTUK_HOME=/var/lib/tuktuk-air-gapped
+Environment=GOMEMLIMIT=384MiB
 StateDirectory=tuktuk-air-gapped
 StateDirectoryMode=0700
 UMask=0077
@@ -51,7 +51,7 @@ SystemCallFilter=~connect send sendto sendmsg sendmmsg
 SystemCallErrorNumber=EPERM
 
 KillMode=control-group
-TimeoutStopSec=15s
+TimeoutStopSec=30s
 TasksMax=64
 CPUQuota=200%
 MemoryMax=512M

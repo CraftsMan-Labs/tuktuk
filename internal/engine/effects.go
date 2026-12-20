@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"time"
 
 	"tuktuk/internal/effect"
+	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
 )
@@ -23,9 +25,13 @@ func (c ResolveRequest) valid() bool {
 }
 
 func (e *Engine) Resolve(actor, id string, c ResolveRequest) (View, error) {
-	if !policy.Check(actor, "effect:resolve", id).Allowed {
+	if !operatorCommand(actor, policy.EffectResolve, id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !c.valid() {
 		return View{}, ErrInvalid
 	}
@@ -111,22 +117,22 @@ func (r *run) resolution(t *task, actor string, c ResolveRequest) (change, bool)
 }
 
 func (r *run) expectedEffect(t *task, s plan.Step, c change) (change, bool) {
-	if s.Type != "effect" || t.terminal != 0 {
+	if s.Type != "effect" || t.Terminal != 0 {
 		return change{}, false
 	}
 	switch c.Kind {
 	case "effect.intent":
-		if t.State != "pending" || r.blocked(t) {
+		if t.State != "pending" || t.Blocked() {
 			return change{}, false
 		}
 		if c.Effect == nil || c.Effect.CreatedAt.IsZero() || c.Effect.CreatedAt.Location() != time.UTC ||
-			!c.Effect.Target.Valid() || !policy.Check(policy.Operator, "effect:dispatch", s.Action).Allowed {
+			!c.Effect.Target.Valid() {
 			return change{}, false
 		}
 		if t.review != nil && c.Effect.Target != t.review.Target {
 			return change{}, false
 		}
-		i := effectIntent(r.ID, t.id, t.approvedStep(s), c.Effect.Target, c.Effect.CreatedAt)
+		i := effectIntent(r.ID, t.ID, t.approvedStep(s), c.Effect.Target, c.Effect.CreatedAt)
 		return t.effectStart(&i), true
 	case "effect.accepted", "effect.uncertain":
 		// The write may already have been claimed when a stop was committed.
@@ -134,8 +140,8 @@ func (r *run) expectedEffect(t *task, s plan.Step, c change) (change, bool) {
 			return t.effectResult(s, c.Kind == "effect.accepted"), true
 		}
 	case "effect.resolved":
-		request := ResolveRequest{TaskID: t.id, IntentSeq: c.IntentSeq, Resolution: c.Resolution, CommandID: c.CommandID}
-		if request.valid() && policy.Check(c.Actor, "effect:resolve", r.ID).Allowed {
+		request := ResolveRequest{TaskID: t.ID, IntentSeq: c.IntentSeq, Resolution: c.Resolution, CommandID: c.CommandID}
+		if request.valid() && policy.RecordedOperator(c.Actor, policy.EffectResolve) {
 			return r.resolution(t, c.Actor, request)
 		}
 	}
@@ -152,40 +158,9 @@ func (t *task) installEffect(seq int, c change) {
 	}
 }
 
-// Only the drain can claim an effect. A fresh intent and its claim share a
-// locked section, so cancellation either precedes the intent or preserves the
-// already claimed work until it can be reconciled.
-func (e *Engine) dispatchOne(r *run) bool {
+func (e *Engine) claimEffect(r *run) bool {
 	for _, t := range r.tasks {
-		switch t.Phase {
-		case "effect":
-			e.dispatchLocked(r, t, t.approvedStep(r.plan.Steps[t.StepID]))
-			return true
-		case "apply":
-			e.applyWorkspaceLocked(r, t, r.plan.Steps[t.StepID])
-			return true
-		case "infer":
-			s := r.plan.Steps[t.StepID]
-			if s.Type == "agent" {
-				e.dispatchAgentLocked(r, t, s)
-			} else {
-				e.dispatchModelLocked(r, t, s)
-			}
-			return true
-		case "agent":
-			if !r.blocked(t) {
-				e.commit(r, r.nextAgent(t, r.plan.Steps[t.StepID]))
-				return true
-			}
-		case "model":
-			if t.model.agent != nil && !r.blocked(t) && t.model.agent.promptTooLarge() {
-				e.commit(r, t.agentFailure(r.plan.Steps[t.StepID], "agent.failed", agentPromptLimit, false))
-				return true
-			}
-		}
-	}
-	for _, t := range r.tasks {
-		if t.State != "pending" || r.blocked(t) {
+		if t.State != "pending" || t.Blocked() {
 			continue
 		}
 		s := r.plan.Steps[t.StepID]
@@ -193,15 +168,31 @@ func (e *Engine) dispatchOne(r *run) bool {
 			continue
 		}
 		_, target, gate := e.currentGrant(s.Action)
-		if c, changed := r.reviewCheckpoint(t, s, target, gate); changed {
+		if c, changed := e.effectReviewCheckpoint(r, t, s, target, gate); changed {
 			e.commit(r, c)
 			return true
 		}
-		s = t.approvedStep(s)
-		i := effectIntent(r.ID, t.id, s, target, e.now())
-		if e.commit(r, t.effectStart(&i)) == nil {
-			e.dispatchLocked(r, t, s)
+		ctx, ok := e.taskWorkLocked(r, t)
+		if !ok {
+			return true
 		}
+		// A queued claim does not freeze the grant or its mandatory gate.
+		_, target, gate = e.currentGrant(s.Action)
+		if c, changed := e.effectReviewCheckpoint(r, t, s, target, gate); changed {
+			e.commit(r, c)
+		} else {
+			s = t.approvedStep(s)
+			if model.CheckEffect(e.root, s.Action, target.URL, s.Body) != nil {
+				// Never redact a write: the approved digest covers the exact body.
+				e.commit(r, t.effectDenied(nil))
+			} else if now := e.now(); !r.deadlineDue(now) {
+				i := effectIntent(r.ID, t.ID, s, target, now)
+				if e.commit(r, t.effectStart(&i)) == nil {
+					e.dispatchLocked(ctx, r, t, s)
+				}
+			}
+		}
+		e.finishTaskWorkLocked(r, t)
 		return true
 	}
 	return false
@@ -210,18 +201,38 @@ func (e *Engine) dispatchOne(r *run) bool {
 // Dispatch can block, but neither the run nor the engine is locked during I/O.
 // Cancel preserves the checkpoint and Resolve requires reconcile, so commands
 // cannot invalidate the claimed intent while this drain is outside the lock.
-func (e *Engine) dispatchLocked(r *run, t *task, s plan.Step) {
+func (e *Engine) dispatchLocked(ctx context.Context, r *run, t *task, s plan.Step) {
 	accepted := false
-	if !r.blocked(t) && policy.Check(policy.Operator, "effect:dispatch", s.Action).Allowed {
-		registry, target, gate := e.currentGrant(s.Action)
-		// The intent fsync may have raced a grant replacement. Both new and
-		// recovered claims need current authorization before any network I/O.
-		if target == t.effect.Target && t.matchesGrant(target, gate) {
-			i, recovery := *t.effect, t.recoverEffect
-			r.mu.Unlock()
-			accepted = registry.Dispatch(i, s.Body, recovery, e.now)
+	if registry, ok := e.authorizedEffect(r, t, s); ok {
+		i, recovery := *t.effect, t.recoverEffect
+		r.mu.Unlock()
+		accepted = registry.Dispatch(ctx, i, s.Body, recovery, e.now, func() bool {
+			// An authoritative absence is not permission to resend. The
+			// receiver's GET can race revocation or a cancellation.
 			r.mu.Lock()
-		}
+			defer r.mu.Unlock()
+			_, ok := e.authorizedEffect(r, t, s)
+			return ok
+		})
+		r.mu.Lock()
 	}
+	e.expireLocked(r)
 	e.commit(r, t.effectResult(s, accepted))
+}
+
+func (e *Engine) authorizedEffect(r *run, t *task, s plan.Step) (effect.Registry, bool) {
+	if r.fault != nil || t.Blocked() || e.deadlineDue(r) {
+		return nil, false
+	}
+	registry, target, gate := e.currentGrant(s.Action)
+	if target != t.effect.Target || !t.matchesGrant(target, gate) {
+		return nil, false
+	}
+	var controls policy.Requirements
+	if t.review != nil {
+		// The intent follows consent to the exact body inspected by this gate.
+		controls = policy.Approval | policy.Inspection
+	}
+	return registry, r.effectPolicy(t, s, t.effect.Target, target, gate).Permits(controls) &&
+		model.CheckEffect(e.root, s.Action, target.URL, s.Body) == nil
 }

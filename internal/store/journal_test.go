@@ -216,3 +216,50 @@ func TestAppendRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexedJournalReadsCommittedPrefix(t *testing.T) {
+	root, err := home.Open(t.TempDir() + "/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := home.Dir(root, "runs"); err != nil {
+		t.Fatal(err)
+	}
+	const id = "0123456789abcdef0123456789abcdef"
+	const path = "runs/" + id + "/events.jsonl"
+	var j Journal
+	first, err := j.Append(root, id, "run.created", struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := j
+	payload := jsontext.Value(`{"body":"` + strings.Repeat("v", 64<<10) + `"}`)
+	second, err := j.Append(root, id, "task.transition", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := root.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"seq":3`)
+	closeErr := f.Close()
+	if err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	if _, err := j.Append(root, id, "task.transition", struct{}{}); err == nil {
+		t.Fatal("indexed append wrote after a tail requiring recovery")
+	}
+	old, err := prefix.Read(root, id, 0, 1)
+	if err != nil || len(old) != 1 || old[0].Hash != first.Hash {
+		t.Fatal("append changed a captured prefix", err)
+	}
+	page, err := j.Read(root, id, 1, j.Len())
+	if err != nil || len(page) != 1 || page[0].Hash != second.Hash || !bytes.Equal(page[0].Payload, payload) {
+		t.Fatal("indexed read missed the last committed record", err)
+	}
+	if actual, err := root.ReadFile(path); err != nil || !bytes.HasSuffix(actual, []byte(`{"seq":3`)) {
+		t.Fatal("append or read modified the tail", err)
+	}
+}

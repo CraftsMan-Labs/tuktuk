@@ -4,21 +4,33 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"tuktuk/internal/plan"
+	"tuktuk/internal/workspace"
 )
 
 const (
 	maxResponseBytes = 1 << 20
 	maxEventBytes    = 256 << 10
 	maxOutputTokens  = 4096
+)
+
+var (
+	ErrTokenCap            = errors.New("model output token cap must be between 1 and 4096 when configured")
+	ErrTokenCapUnsupported = errors.New("model endpoint does not support a configured output token cap")
 )
 
 // A direct HTTP/1 exchange on a fresh connection has no redirects, proxy or
@@ -37,7 +49,7 @@ func newTransport() *http.Transport {
 	}
 }
 
-func (s service) exchange(ctx context.Context, method, endpoint, bearer string, body []byte, stream bool) (*http.Response, error) {
+func (s service) exchange(ctx context.Context, method, endpoint, mode, credential string, body []byte, accept string) (*http.Response, error) {
 	var input io.Reader
 	if body != nil {
 		input = bytes.NewReader(body)
@@ -47,17 +59,16 @@ func (s service) exchange(ctx context.Context, method, endpoint, bearer string, 
 		return nil, err
 	}
 	req.GetBody = nil
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
+	if mode == "anthropic" {
+		req.Header.Set("X-Api-Key", credential)
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+	} else if credential != "" {
+		req.Header.Set("Authorization", "Bearer "+credential)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if stream {
-		req.Header.Set("Accept", "text/event-stream")
-	} else {
-		req.Header.Set("Accept", "application/json")
-	}
+	req.Header.Set("Accept", accept)
 	return s.transport.RoundTrip(req)
 }
 
@@ -85,10 +96,19 @@ type catalogWire struct {
 }
 
 func (s service) catalog(ctx context.Context, g grant, bearer string) ([]string, map[string]string, error) {
+	// Custom endpoints need not implement discovery. Only the operator's
+	// explicit IDs are selectable; authentication happens on the approved POST.
+	if customMode(g.Mode) {
+		return g.Models, nil, nil
+	}
+	return s.readCatalog(ctx, g, bearer, g.allows)
+}
+
+func (s service) readCatalog(ctx context.Context, g grant, bearer string, allow func(string) bool) ([]string, map[string]string, error) {
 	if ctx.Err() != nil {
 		return nil, nil, ErrUnavailable
 	}
-	res, err := s.exchange(ctx, http.MethodGet, g.URL+"/models", bearer, nil, false)
+	res, err := s.exchange(ctx, http.MethodGet, g.URL+"/models", g.Mode, bearer, nil, "application/json")
 	if err != nil {
 		return nil, nil, ErrUnavailable
 	}
@@ -107,7 +127,7 @@ func (s service) catalog(ctx context.Context, g grant, bearer string) ([]string,
 	var labels map[string]string
 	seen := make(map[string]bool)
 	add := func(name string) bool {
-		if seen[name] || !g.allows(name) {
+		if seen[name] || !allow(name) {
 			return false
 		}
 		seen[name] = true
@@ -149,46 +169,212 @@ type turnInput struct {
 }
 
 type turnRequest struct {
-	Model           string       `json:"model"`
-	Input           [1]turnInput `json:"input"`
-	Store           bool         `json:"store"`
-	Stream          bool         `json:"stream"`
-	MaxOutputTokens int          `json:"max_output_tokens,omitzero"`
+	Model           string      `json:"model"`
+	Input           []turnInput `json:"input"`
+	Store           bool        `json:"store"`
+	Stream          bool        `json:"stream"`
+	MaxOutputTokens int         `json:"max_output_tokens,omitzero"`
 }
 
-func prepareTurn(g grant, name, prompt string) (turnRequest, error) {
-	r := turnRequest{Model: name, Input: [1]turnInput{{Role: "user", Content: prompt}}, Stream: g.Mode == "chatgpt"}
-	if !r.Stream {
-		r.MaxOutputTokens = maxOutputTokens
+// The text adapter uses one bound account and credential; it never falls
+// back to another provider or sends any uninspected request data.
+func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest) (TextOutput, error) {
+	account, name := input.Account, input.Model
+	ctx, cancel := context.WithTimeout(ctx, inferTimeout)
+	defer cancel()
+	c, err := load(root)
+	if err != nil {
+		return TextOutput{}, err
 	}
-	// Scan the final semantic values, not their JSON-escaped representations.
-	// Send exactly this one text turn, with no history, files or other inputs.
-	if g.Inspection.matches(r.Model) || g.Inspection.matches(r.Input[0].Content) {
-		return turnRequest{}, ErrSensitiveInput
+	g, err := c.allowed(account)
+	if err != nil {
+		return TextOutput{}, err
+	}
+	if !g.allows(name) {
+		return TextOutput{}, ErrNotAllowed
+	}
+	if input.RequireInspection && len(g.Inspection) == 0 {
+		return TextOutput{}, ErrInspectionRequired
+	}
+	if input.MaxOutputTokens != 0 && g.Mode == "chatgpt" {
+		return TextOutput{}, ErrTokenCapUnsupported
+	}
+	p := c.policy()
+	if a := input.Agent; a != nil {
+		if slices.ContainsFunc(a.Tools, workspace.IsTool) {
+			w, err := p.workspaceGrant(g, name, a.Tools)
+			if err != nil {
+				return TextOutput{}, err
+			}
+			if w.ID != a.Workspace {
+				return TextOutput{}, ErrBinding
+			}
+		} else if a.Workspace != "" {
+			return TextOutput{}, ErrBinding
+		}
+		if err := inspectAgent(g.Inspection, a); err != nil {
+			return TextOutput{}, err
+		}
+	}
+	turn, err := prepareTurn(g, input)
+	if err != nil {
+		return TextOutput{}, err
+	}
+	a, bearer, err := s.resolveBound(ctx, root, p, account, g, name, input.Binding)
+	if err != nil {
+		return TextOutput{}, err
+	}
+	if g.Mode == "chatgpt" {
+		token, identity, err := s.chatGPTToken(ctx, root, p, account, g)
+		if current := checkCurrent(root, p, account, g); current != nil {
+			return TextOutput{}, current
+		}
+		if err != nil {
+			return TextOutput{}, err
+		}
+		if identity != a.Identity || token != bearer {
+			return TextOutput{}, ErrBinding
+		}
+	}
+	var onDelta func(context.Context, string)
+	if input.Chat {
+		onDelta = input.OnDelta
+	}
+	text, err := s.respond(ctx, g, bearer, turn, input.MaxOutputTokens, func() error {
+		return checkCurrent(root, p, account, g)
+	}, onDelta)
+	return TextOutput{Text: text}, err
+}
+
+// Inspect raw values as well as the assembled prompt. JSON quoting can hide
+// delimiters or bypass anchored rules.
+func inspectAgent(inspection inspectionPolicy, a *AgentContext) error {
+	if inspection.matches(a.Goal) {
+		return ErrSensitiveInput
+	}
+	for _, o := range a.History {
+		if inspection.matches(o.Input) || inspection.matches(o.Result) ||
+			(o.Feedback != "" && inspection.matches(o.Feedback)) {
+			return ErrSensitiveInput
+		}
+		switch {
+		case o.Tool == "edit_file":
+			path, old, replacement, ok := workspace.EditFields(o.Input)
+			if !ok {
+				return errContractInput
+			}
+			if inspection.matches(path) || inspection.matches(old) || inspection.matches(replacement) {
+				return ErrSensitiveInput
+			}
+		case workspace.IsTool(o.Tool) && !workspace.ValidInput(o.Tool, o.Input):
+			return errContractInput
+		}
+	}
+	return nil
+}
+
+func prepareTurn(g grant, input TextRequest) (turnRequest, error) {
+	messages := []string{input.Prompt}
+	if input.Chat {
+		messages = plan.ChatMessages(input.Prompt)
+		if messages == nil {
+			return turnRequest{}, errContractInput
+		}
+	}
+	r := turnRequest{
+		Model: input.Model, Input: make([]turnInput, len(messages)),
+		Stream: g.Mode == "chatgpt" || input.Chat && input.OnDelta != nil,
+	}
+	for i, text := range messages {
+		input.Prompt = text
+		prompt, err := prepareMessage(g, input)
+		if err != nil {
+			return turnRequest{}, err
+		}
+		role := "user"
+		if i%2 != 0 {
+			role = "assistant"
+		}
+		r.Input[i] = turnInput{Role: role, Content: prompt}
+	}
+	if g.Mode != "chatgpt" {
+		r.MaxOutputTokens = input.MaxOutputTokens
+		if r.MaxOutputTokens == 0 {
+			r.MaxOutputTokens = maxOutputTokens
+		}
 	}
 	return r, nil
 }
 
-func (s service) respond(ctx context.Context, g grant, bearer string, r turnRequest) (string, error) {
-	body, err := json.Marshal(r)
+func prepareMessage(g grant, input TextRequest) (string, error) {
+	// Legacy inspection is a denial on the original values; redaction cannot
+	// weaken it. Check the final semantic prompt again if governance changes it.
+	if g.Inspection.matches(input.Model) || g.Inspection.matches(input.Prompt) {
+		return "", ErrSensitiveInput
+	}
+	return g.governance.prepare(input, g.Inspection)
+}
+
+// Endpoint is shared by the approval previews and the actual POST.
+func Endpoint(mode, base string) string {
+	switch mode {
+	case "anthropic":
+		return strings.TrimSuffix(base, "/v1") + "/v1/messages"
+	case "custom":
+		return base + "/chat/completions"
+	}
+	return base + "/responses"
+}
+
+func (s service) respond(ctx context.Context, g grant, bearer string, r turnRequest, configuredCap int, check func() error, onDelta func(context.Context, string)) (string, error) {
+	var payload any = r
+	if g.Mode == "custom" || g.Mode == "anthropic" {
+		payload = completionRequest{Model: r.Model, Messages: r.Input, Stream: r.Stream, MaxTokens: r.MaxOutputTokens}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil || ctx.Err() != nil {
 		return "", ErrUnavailable
 	}
-	res, err := s.exchange(ctx, http.MethodPost, g.URL+"/responses", bearer, body, r.Stream)
+	if err := check(); err != nil {
+		return "", err
+	}
+	accept := "application/json"
+	chatgpt := g.Mode == "chatgpt"
+	if chatgpt {
+		accept = "text/event-stream"
+	} else if r.Stream {
+		accept = "text/event-stream, application/json"
+	}
+	res, err := s.exchange(ctx, http.MethodPost, Endpoint(g.Mode, g.URL), g.Mode, bearer, body, accept)
 	if err != nil {
 		return "", ErrUncertain
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		if err := admissionError(res, r.Stream); err != nil {
+		if err := admissionError(res, chatgpt); err != nil {
 			return "", err
 		}
 		return "", ErrUncertain
 	}
 	if r.Stream {
-		return readStream(res.Body)
+		contentType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		if chatgpt || contentType == "text/event-stream" {
+			if g.Mode == "anthropic" {
+				return readAnthropicStream(ctx, res.Body, configuredCap, onDelta)
+			}
+			if g.Mode == "custom" {
+				return readCompletionStream(ctx, res.Body, configuredCap, onDelta)
+			}
+			return readStream(ctx, res.Body, configuredCap, onDelta)
+		}
 	}
-	return readResponse(res.Body)
+	if g.Mode == "anthropic" {
+		return readAnthropicMessage(res.Body, configuredCap)
+	}
+	if g.Mode == "custom" {
+		return readCompletion(res.Body, configuredCap)
+	}
+	return readResponse(res.Body, configuredCap)
 }
 
 type wireError struct {
@@ -234,15 +420,32 @@ func chatGPTFailure(code string) error {
 	return nil
 }
 
-func readResponse(body io.Reader) (string, error) {
+func checkOutputTokens(raw jsontext.Value, configuredCap int) error {
+	if configuredCap == 0 || raw == nil {
+		return nil
+	}
+	var usage struct {
+		OutputTokens *int `json:"output_tokens"`
+	}
+	if err := json.Unmarshal(raw, &usage); err != nil || usage.OutputTokens != nil && *usage.OutputTokens < 0 {
+		return ErrUncertain
+	}
+	if usage.OutputTokens != nil && *usage.OutputTokens > configuredCap {
+		return fmt.Errorf("%w: provider reported output above the configured token cap", ErrUncertain)
+	}
+	return nil
+}
+
+func readResponse(body io.Reader, configuredCap int) (string, error) {
 	var result struct {
-		Status string `json:"status"`
+		Status string         `json:"status"`
+		Usage  jsontext.Value `json:"usage"`
 		Output []struct {
 			Type    string `json:"type"`
 			Role    string `json:"role"`
 			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type string  `json:"type"`
+				Text *string `json:"text"`
 			} `json:"content"`
 		} `json:"output"`
 	}
@@ -250,6 +453,9 @@ func readResponse(body io.Reader) (string, error) {
 		return "", outputLimit()
 	} else if err != nil || result.Status != "completed" {
 		return "", ErrUncertain
+	}
+	if err := checkOutputTokens(result.Usage, configuredCap); err != nil {
+		return "", err
 	}
 	var text strings.Builder
 	for _, item := range result.Output {
@@ -260,21 +466,24 @@ func readResponse(body io.Reader) (string, error) {
 			if part.Type != "output_text" {
 				continue
 			}
-			if len(part.Text) > MaxOutputBytes-text.Len() {
+			if part.Text == nil {
+				return "", ErrUncertain
+			}
+			if len(*part.Text) > MaxOutputBytes-text.Len() {
 				return "", outputLimit()
 			}
-			text.WriteString(part.Text)
+			text.WriteString(*part.Text)
 		}
 	}
 	return completed(&text)
 }
 
-func readStream(body io.Reader) (string, error) {
+// A stream is complete only when the protocol handler sees a terminal event.
+func scanEvents(body io.Reader, handle func([]byte) (bool, error)) error {
 	limit := &io.LimitedReader{R: body, N: maxResponseBytes}
 	lines := bufio.NewScanner(limit)
 	lines.Buffer(nil, maxEventBytes)
 	var data bytes.Buffer
-	var text strings.Builder
 	first := true
 	for lines.Scan() {
 		line := lines.Bytes()
@@ -289,7 +498,7 @@ func readStream(body io.Reader) (string, error) {
 			}
 			value = bytes.TrimPrefix(value, []byte(" "))
 			if len(value)+1 > maxEventBytes-data.Len() {
-				return "", outputLimit()
+				return outputLimit()
 			}
 			data.Write(value)
 			data.WriteByte('\n')
@@ -298,46 +507,73 @@ func readStream(body io.Reader) (string, error) {
 		if data.Len() == 0 {
 			continue
 		}
+		done, err := handle(data.Bytes())
+		if done || err != nil {
+			return err
+		}
+		data.Reset()
+	}
+	if limit.N == 0 || errors.Is(lines.Err(), bufio.ErrTooLong) {
+		return outputLimit()
+	}
+	return ErrUncertain
+}
+
+func appendDelta(ctx context.Context, text *strings.Builder, delta string, onDelta func(context.Context, string)) error {
+	if len(delta) > MaxOutputBytes-text.Len() {
+		return outputLimit()
+	}
+	text.WriteString(delta)
+	if onDelta != nil && delta != "" && ctx.Err() == nil {
+		onDelta(ctx, delta)
+	}
+	return nil
+}
+
+func readStream(ctx context.Context, body io.Reader, configuredCap int, onDelta func(context.Context, string)) (string, error) {
+	var text strings.Builder
+	err := scanEvents(body, func(data []byte) (bool, error) {
 		var event struct {
 			Type     string    `json:"type"`
-			Delta    string    `json:"delta"`
+			Delta    *string   `json:"delta"`
 			Code     string    `json:"code"`
 			Error    wireError `json:"error"`
 			Response struct {
-				Status string    `json:"status"`
-				Error  wireError `json:"error"`
+				Status string         `json:"status"`
+				Error  wireError      `json:"error"`
+				Usage  jsontext.Value `json:"usage"`
 			} `json:"response"`
 		}
-		if json.Unmarshal(data.Bytes(), &event) != nil || event.Type == "" {
-			return "", ErrUncertain
+		if json.Unmarshal(data, &event) != nil || event.Type == "" {
+			return false, ErrUncertain
 		}
-		data.Reset()
 		switch event.Type {
 		case "response.output_text.delta":
-			if len(event.Delta) > MaxOutputBytes-text.Len() {
-				return "", outputLimit()
+			if event.Delta == nil {
+				return false, ErrUncertain
 			}
-			text.WriteString(event.Delta)
+			return false, appendDelta(ctx, &text, *event.Delta, onDelta)
 		case "response.completed":
 			if event.Response.Status != "" && event.Response.Status != "completed" {
-				return "", ErrUncertain
+				return false, ErrUncertain
 			}
-			return completed(&text)
+			return true, checkOutputTokens(event.Response.Usage, configuredCap)
 		case "response.incomplete":
-			return "", fmt.Errorf("%w: provider reported incomplete output", ErrUncertain)
+			return false, fmt.Errorf("%w: provider reported incomplete output", ErrUncertain)
 		case "response.failed", "error":
 			for _, code := range [...]string{event.Response.Error.Code, event.Error.Code, event.Code} {
 				if reason := chatGPTFailure(code); reason != nil {
-					return "", fmt.Errorf("%w: %w", ErrUncertain, reason)
+					return false, fmt.Errorf("%w: %w", ErrUncertain, reason)
 				}
 			}
-			return "", fmt.Errorf("%w: provider reported a stream failure", ErrUncertain)
+			return false, fmt.Errorf("%w: provider reported a stream failure", ErrUncertain)
 		}
+		return false, nil
+	})
+	if err != nil {
+		return "", err
 	}
-	if limit.N == 0 || errors.Is(lines.Err(), bufio.ErrTooLong) {
-		return "", outputLimit()
-	}
-	return "", ErrUncertain
+	return completed(&text)
 }
 
 func outputLimit() error { return fmt.Errorf("%w: %w", ErrUncertain, ErrOutputLimit) }

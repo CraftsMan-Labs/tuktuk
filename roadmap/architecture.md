@@ -2,7 +2,7 @@
 
 TukTuk is a server-first workflow engine. The [Linux foundation](../README.md) runs versioned JSON workflows with scalar branches, human approvals, single-use signals, absolute deadlines, parallel tasks, joins and cancellation. One Go executable serves both the CLI and an embedded TypeScript browser UI. It does not launch Pi.
 
-**Delivered:** a single local operator, authenticated loopback HTTP, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded agent loops](../README.md#run-a-bounded-agent), a run timeline, saved theme and inspector visibility, and portable, live-reloadable text cards. [Deployment controls](../README.md#restricted-deployment) include profile ceilings, text inspection rules and an audit chain. The Linux service templates constrain the server, not external receivers. Native vendor event connections, model-directed external effects and executable plugins remain planned.
+**Delivered:** a single local operator, a versioned loopback API, signed bridge events and callbacks, a synced event log, restart recovery, action-bound reviews, [bounded agent loops](../README.md#run-a-bounded-agent), a run timeline, saved layout and portable inspector cards. [Deployment controls](../README.md#restricted-deployment) include profile ceilings, destination-specific data policies and an audit chain. The Linux service templates constrain the server, not external receivers. Extensions can run separately granted text transforms, not native code. Vendor event connections and model-directed external effects remain planned.
 
 ## Future example: route a Salesforce case
 
@@ -31,6 +31,8 @@ Define a workflow as versioned data: input types, named steps, permitted actions
 
 Version 1 accepts up to 64 reachable steps in an acyclic graph. Each run pins its validated plan and input. The server appends and syncs each event before advancing or notifying readers. Restart reconstructs the next step from committed transitions, truncates only an unfinished final record and refuses a corrupt complete record. The SHA-256 chain detects accidental corruption. It cannot authenticate history or detect a writer who replaces the chain or removes its tail.
 
+The server validates every journal before resuming work. It retains live state, command receipts and a per-record index, then reads historical payloads from disk on demand. [Archiving](plns/STORAGE-LIFECYCLE.md) compresses older terminal journals but retains replay evidence. Indexes, plans, inputs and published outputs still consume memory. [Admission limits](../README.md#recovery-and-limits) do not evict data.
+
 - **Triggers:** A local operator or a [signed bridge](../README.md#receive-signed-events) can start a run. TukTuk validates the source’s event type and payload, then pins the route without its key. A callback can supply only the declared root signal on the original source’s run. Operator privileges never come from a payload. Schedules, polling and native vendor subscriptions remain planned.
 - **Control flow:** Support conditional branches, parallel steps with explicit joins, bounded loops and nested workflows. Pin the plan version per run. Record external inputs, model outputs, human decisions and any ordering that affects a branch. Given the same plan and recorded inputs, the scheduler must choose the same transitions. A fresh model call need not return the same answer.
 - **Recovery:** Validate every journal before dispatch. Checkpoint completed steps. The [loopback effect adapter](../README.md#send-a-local-effect) records intent before sending. For unfinished requests, retry only within the receiver’s deduplication window or after authoritative confirmation of absence. Otherwise stop for reconciliation. A recorded uncertain result requires an operator, not another restart.
@@ -51,7 +53,7 @@ Start with authenticated HTTP on loopback. Use JSON requests for commands and se
 
 Scope command IDs to the authenticated caller and delivery IDs to the source and trigger. Record acceptance before acknowledging it. An identical retry returns the existing run ID. Reject reuse of an ID with different input.
 
-Each durable event has a run ID and increasing sequence number, plus a session ID when applicable. A reconnecting client supplies the last sequence it applied. The server sends missed events and continues the live stream without a gap. Token previews are temporary; the completed message replaces them. Closing a client leaves work running. An explicit stop command cancels work.
+Each durable event has a run ID and increasing sequence number. The browser reads bounded pages and subscribes for changes from the last applied position. A notification tells it to read again, not to skip ahead. Clients that need each event can reconnect to the event stream with a sequence cursor. Closing a client leaves work running. An explicit stop command cancels work.
 
 ## Models, agents and memory
 
@@ -59,7 +61,7 @@ The `agent` step can call pure functions. A local model can also use [explicitly
 
 With `reviewFinal: true`, a draft waits for the operator before it becomes task output. The operator can [return a draft or workspace proposal](../README.md#return-an-agent-draft-for-revision) without executing the proposal. The engine records feedback against that task and review sequence, then waits for fresh model consent. The original binding and remaining budget survive restart. No other task receives the feedback.
 
-Select a model per step by capability and input/output schema. A decision model might accept a record and return a score; a language model might stream a draft. A new model family supplies an adapter and a contract. Reject incompatible connections before execution. Model output is data, not authorization to act.
+The built-in text contract sends validated requests through a Responses adapter. A test-only contract accepts a record and returns a score through the same dispatcher. Production plans still expose only text inference. A future model family needs its own input and output validation before plans can use it. Model output is data, not authorization to act.
 
 An agent combines a model, instructions, permitted tools, context sources and a budget. Run agents in isolated workspaces. Allow direct messages and explicit artifact transfers through the server, subject to sender and recipient permissions. A child cannot inherit more authority than its parent can delegate.
 
@@ -92,6 +94,8 @@ A classifier can miss sensitive data. A clean scan cannot lift a folder restrict
 
 Use Go for the server, CLI and workflow engine. Keep scheduling, policy, storage and adapters in separate packages. Use the standard library first: `net/http` for the API, `encoding/json` for plans and `go:embed` for local web assets. Ship the base application as one executable. Neither Node.js nor a plugin host is required to run a model-free workflow.
 
+The kernel decides ownership, joins and cleanup from committed task facts. The engine owns admission, budgets, journal writes and live dispatch. Policy distinguishes operator, source and task authority. Approval and inspection can be required together, but neither creates a grant. Recovery checks current authority before making a new external request, including a resend after the receiver reports that a write is absent.
+
 The Go application replaces the TypeScript/Pi prototype. TypeScript is now a build tool for the browser only. Verify cancellation, worker isolation and packaging separately on each future target OS. Apply the [dependency policy](feature-matrix.md#dependency-approval) to the toolchain, runtime, model artifacts and external executables too.
 
 Register built-in capabilities explicitly at startup. Load external extensions only from approved locations. Never execute a plugin just because it appears in a workspace.
@@ -100,11 +104,15 @@ Keep language servers, shell access and other high-privilege integrations option
 
 ## Live extensions and portable workspaces
 
-Today, the sole extension slot is `app.inspector`. It displays a title and plain text. The local operator enables a validated directory through the CLI. Each second the server checks the registry and authorized files, keeping the last valid card during a bad edit. Removing a grant removes the card. UI notifications are independent of the run journal. A `.tuk` archive carries the two card files and their checksums, not an authorization. The destination imports it inactive. Checksums do not prove who published it.
+The only extension slot today is `app.inspector`. Version 1 displays plain text and retains the last valid UI during a bad edit while its grant and manifest remain valid. Version 2 adds [bounded text transforms](plns/EXTENSION-ISOLATION.md). Changing either file invalidates the byte-pinned grant for that version. A `.tuk` archive carries the card files and checksums, not authorization. The destination imports it inactive. Checksums do not prove who published it.
+
+The additional slots, executable plugins and workspace features below are design options, not current permissions or commitments.
 
 Keep customizations outside the Go executable. Store versioned, human-readable definitions under `~/.tuktuk/` in `plugins/`, `agents/`, `workflows/`, `hooks/`, `themes/`, `layouts/` and `profiles/`. Each plugin has its own directory with a `manifest.json` declaring its identity, version, compatible host API, required capabilities, requested permissions and contributions. Save edits from the UI to the same files users can edit and version independently.
 
-### Web workspace
+### Terminal and web workspaces
+
+Both clients display `app.inspector` cards from the same authorized server snapshot. The terminal escapes control characters and displays cards in the run inspector and `/plugins`. The browser displays them in the inspector sidebar. Neither client interprets package text as executable code. Both use the same operator-only package management API; previewing an archive grants no permissions.
 
 Make the browser a full client for sessions, workflows, run history, agents, integrations, approvals, model settings and policy inspection. Let users arrange panels and save layouts per profile. Expose named slots such as `app.sidebar`, `workspace.main`, `app.inspector`, `session.toolbar`, `session.composer` and `app.statusbar`.
 
@@ -130,7 +138,9 @@ Before extraction, reject unsafe paths, links and oversized archives. Verify int
 
 ## Build order
 
-The engine, local clients, signed bridge protocol and operator-authorized model steps are in place. The [durable execution roadmap](durable-execution.md) covers recovery guarantees and deployment controls.
+The [durable execution roadmap](durable-execution.md) covers recovery guarantees. The [foundation plan](plns/FOUNDATION-15-20.md) links authorization, lifecycle, kernel and adapter boundaries, history and release qualification.
+The [next five boundaries](plns/FOUNDATION-21-25.md) cover outbound policy, resource limits, offline storage maintenance, isolated transforms and client compatibility.
+The [terminal console and qualification work](plns/FOUNDATION-26-28.md) closes the planned foundation. The [foundation freeze](decision.md#foundation-freeze-after-milestone-28) governs new work. Use workflows for business rules, inspector packages for display, and signed bridges or approved receivers for vendor integrations. Never give a package the operator credential to bypass a missing capability.
 
 | Stage | Deliverable | Proof before moving on |
 | --- | --- | --- |

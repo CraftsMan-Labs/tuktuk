@@ -1,6 +1,7 @@
 package siwc
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -108,7 +109,7 @@ func fixtureFor(t *testing.T) *fixture {
 
 func (f *fixture) start(account string, guard func() bool) url.Values {
 	f.Helper()
-	auth, err := f.begin(f.root, account, guard)
+	auth, err := f.begin(context.Background(), f.root, account, guard, nil)
 	if err != nil {
 		f.Fatal(err)
 	}

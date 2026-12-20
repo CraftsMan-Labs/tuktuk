@@ -7,15 +7,41 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
+	"strings"
 
 	"tuktuk/internal/engine"
 	"tuktuk/internal/home"
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
+	"tuktuk/internal/tui"
 	"tuktuk/internal/workspace"
 )
+
+func addModelAccount(root *os.Root, args []string) error {
+	mode := "custom"
+	if len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		switch args[0] {
+		case "--responses":
+			mode = "custom-responses"
+		case "--anthropic":
+			mode = "anthropic"
+		default:
+			return errors.New(usage)
+		}
+		args = args[1:]
+	}
+	if len(args) < 3 || strings.HasPrefix(args[0], "--") {
+		return errors.New(usage)
+	}
+	if err := model.AddCustom(root, args[0], args[1], args[2:], mode, tui.ReadAPIKey); err != nil {
+		return err
+	}
+	_, err := fmt.Printf("Added %s to models.json (connected). Open /model in TukTuk to select a model.\n", args[0])
+	return err
+}
 
 func (c client) models(args []string) error {
 	if len(args) == 0 {
@@ -60,9 +86,7 @@ func (c client) model(args []string, confirm io.Reader, preview io.Writer) error
 	if err != nil {
 		return err
 	}
-	var v struct {
-		Tasks []engine.Task `json:"tasks"`
-	}
+	var v taskView
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
 	}
@@ -78,6 +102,19 @@ func (c client) model(args []string, confirm io.Reader, preview io.Writer) error
 	}
 	if pending.Binding != "" && pending.Binding != binding {
 		return errors.New("retry requires the original model account binding")
+	}
+	if v.ModelAttemptsRemaining != nil {
+		if *v.ModelAttemptsRemaining == 0 {
+			return errors.New("no model attempts remain for this run")
+		}
+		if _, err := fmt.Fprintf(preview, "Remaining model attempts for this run: %d\n", *v.ModelAttemptsRemaining); err != nil {
+			return err
+		}
+	}
+	if v.OutputTokensRemaining != nil {
+		if _, err := fmt.Fprintf(preview, "Output tokens available to reserve across this run: %d\n", *v.OutputTokensRemaining); err != nil {
+			return err
+		}
 	}
 
 	data, err = c.call(http.MethodGet, "models", nil)
@@ -117,6 +154,10 @@ func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pendi
 		provider, billing = "Local inference", "Local endpoint (no OpenAI billing)"
 	case "api":
 		provider, billing = "OpenAI API key", "Separate OpenAI API billing"
+	case "anthropic":
+		provider, billing = "Anthropic-compatible Messages API", "Provider pricing applies"
+	case "custom", "custom-responses":
+		provider, billing = "Custom API key", "Provider pricing applies"
 	case "chatgpt":
 		provider, billing = "OpenAI (Sign in with ChatGPT)", "ChatGPT plan usage"
 	default:
@@ -127,7 +168,10 @@ func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pendi
 		name += " (" + strconv.Quote(label) + ")"
 	}
 	if _, err := fmt.Fprintf(output, "Run: %s\nTask: %s\nSequence: %d\nAccount: %q\nProvider: %s\nIdentity: %q\nDestination: %q\nModel: %s\nBilling: %s\nPrompt (quoted):\n%q\n",
-		runID, taskID, pending.Seq, account.Account, provider, account.Identity, account.URL+"/responses", name, billing, pending.Prompt); err != nil {
+		runID, taskID, pending.Seq, account.Account, provider, account.Identity, model.Endpoint(account.Mode, account.URL), name, billing, pending.Prompt); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(output, "The prompt is shown before any policy redaction."); err != nil {
 		return err
 	}
 	if pending.Warning != "" {

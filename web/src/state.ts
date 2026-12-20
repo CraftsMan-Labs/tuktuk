@@ -65,7 +65,7 @@ export interface ModelProposal {
 }
 export interface ModelAccount {
   account: string;
-  mode: "local" | "api" | "chatgpt";
+  mode: "local" | "api" | "chatgpt" | "custom" | "custom-responses" | "anthropic";
   identity: string;
   url: string;
   models: string[];
@@ -92,6 +92,7 @@ export interface Task extends Checkpoint {
   intentSeq?: number;
   model?: ModelProposal;
   output?: string;
+  outputKind?: "agent";
 }
 interface SignalReceipt {
   name: string;
@@ -114,7 +115,7 @@ type Transition = { version: 1; taskId: string; from: Checkpoint; to: Checkpoint
   | { kind: "signal.consumed"; receiptSeq: number }
   | { kind: "signal.timeout"; expiredAt: string }
   | { kind: "parallel.spawn" | "parallel.join"; children: string[]; join: Join; winnerId?: string }
-  | { kind: "task.completing"; actor?: string; commandId?: string; children?: string[]; join?: Join; winnerId?: string }
+  | { kind: "task.completing"; actor?: string; commandId?: string; expiredAt?: string; children?: string[]; join?: Join; winnerId?: string }
   | { kind: "task.cancelled"; actor?: string }
   | { kind: "review.requested" | "review.invalidated"; review: Review; gate: unknown }
   | { kind: "review.edited"; review: Review; actor: string; commandId: string; approvalSeq: number; body: unknown }
@@ -156,12 +157,21 @@ export type Entry =
   | JournalEntry<"run.completed" | "run.rejected", { stepId: string }>
   | JournalEntry<"run.failed", { stepId: string; error: string }>
   | JournalEntry<"task.transition", Transition>;
-export interface Run extends Summary {
-  events: [CreatedEntry, ...Entry[]];
+interface RunView extends Summary {
+  lastSeq: number;
   task: Task;
   tasks: Task[];
   approval?: Approval;
+  modelAttemptsRemaining?: number;
+  outputTokensRemaining?: number;
+  executionDeadline?: string;
 }
+interface RunPage extends RunView { events: Entry[] | null }
+export interface Run extends RunView {
+  createdEvent: CreatedEntry;
+  recent: Entry[];
+}
+export const timelineLimit = 64;
 
 export const pendingReview = (task: Task) => task.state==="waiting" && task.phase==="review" ? task.review : undefined;
 export const safeSequence = (seq: number) => Number.isSafeInteger(seq) && seq > 0;
@@ -220,8 +230,7 @@ export const state = {
   runRead: "loading" as RunRead, onRunRead: () => {},
   onList: () => {}, onRun: () => {}, onConnection: (_online: boolean) => {},
 };
-let stream: EventSource | undefined;
-let selection = 0;
+let selection: {abort: AbortController; stream?: EventSource; retry?: number} | undefined;
 let selectedId: string | undefined;
 let listVersion = 0;
 
@@ -242,13 +251,14 @@ function modelHTTPMessage(status: number, path: string) {
   }
 }
 
-export async function request<T>(path: string, body?: string, method = body === undefined ? "GET" : "POST"): Promise<T> {
+export async function request<T>(path: string, body?: string, method = body === undefined ? "GET" : "POST", signal?: AbortSignal): Promise<T> {
   const headers: Record<string,string> = {"Content-Type":"application/json"};
   if (path==="models" && method==="GET") headers["X-TukTuk-Discovery"] = "1";
-  const response = await fetch(`/api/${path}`, {method,body,headers});
+  const response = await fetch(`/api/${path}`, {method,body,headers,signal});
   if (!response.ok) {
-    const model = path==="models" || path.startsWith("models/") || (method==="POST" && path.endsWith("/model"));
-    const message = model ? modelHTTPMessage(response.status,path)
+    const endpoint = path.split("?")[0];
+    const model = endpoint==="models" || endpoint.startsWith("models/") || (method==="POST" && endpoint.endsWith("/model"));
+    const message = model ? modelHTTPMessage(response.status,endpoint)
       : response.status === 409 ? "This action is no longer available. Check the current run."
       : response.status === 400 || response.status === 413 ? "Check the workflow and JSON input (object, up to 64 KiB)."
       : `Request failed: ${response.status} ${response.statusText}`;
@@ -284,34 +294,131 @@ function setRunRead(read: RunRead) {
   state.onRunRead();
 }
 
+async function readPage(id: string, after: number, limit: number, signal?: AbortSignal) {
+  const {events, ...view} = await request<RunPage>(`runs/${id}?after=${after}&limit=${limit}`,undefined,"GET",signal);
+  return {events:events ?? [],view};
+}
+
+export async function readRunEvents(id: string, after: number, limit: number, signal?: AbortSignal) {
+  return (await readPage(id,after,limit,signal)).events;
+}
+
+async function loadRun(id: string, signal: AbortSignal): Promise<Run> {
+  const prior = state.current?.id===id ? state.current : undefined;
+  let createdEvent = prior?.createdEvent;
+  let recent = prior?.recent ?? [];
+  let after = prior?.lastSeq ?? 0;
+  if (!createdEvent) {
+    const first = await readPage(id,0,1,signal);
+    const entry = first.events[0];
+    if (entry?.type!=="run.created") throw Error("Run creation is unavailable.");
+    createdEvent = entry;
+    if (first.view.lastSeq===1) return {...first.view,createdEvent,recent:[entry]};
+    if (first.view.lastSeq<=timelineLimit) {
+      recent = [entry];
+      after = 1;
+    } else {
+      after = first.view.lastSeq-timelineLimit;
+    }
+  }
+  for (;;) {
+    const {events,view} = await readPage(id,after,timelineLimit,signal);
+    if (events.length) {
+      recent = events.length===timelineLimit ? events : [...recent.slice(Math.max(0,recent.length+events.length-timelineLimit)),...events];
+      after = events[events.length-1].seq;
+    }
+    if (after===view.lastSeq) return {...view,createdEvent,recent};
+    if (!events.length) throw Error("Run history is unavailable.");
+  }
+}
+
 export async function select(id: string) {
+  selection?.abort.abort();
+  selection?.stream?.close();
+  clearTimeout(selection?.retry);
   selectedId = id;
-  const version = ++selection;
-  setRunRead("loading");
-  let run: Run;
+  const watch: NonNullable<typeof selection> = {abort:new AbortController()};
+  selection = watch;
+
+  function retry(error?: unknown) {
+    if (watch!==selection) return;
+    state.onConnection(false);
+    if (error instanceof HTTPError && error.status<500) return;
+    watch.retry = window.setTimeout(() => void update().catch(retry), 2000);
+  }
+
+  async function update() {
+    if (watch!==selection) return;
+    setRunRead("loading");
+    let run: Run;
+    try {
+      run = await loadRun(id,watch.abort.signal);
+    } catch (error) {
+      if (watch!==selection) return;
+      setRunRead("unavailable");
+      throw error;
+    }
+    if (watch!==selection) return;
+    state.onConnection(true);
+    if (state.current?.id===id && state.current.lastSeq===run.lastSeq) {
+      setRunRead("ready");
+    } else {
+      state.current = run;
+      state.runRead = "ready";
+      const i = state.runs.findIndex(summary => summary.id===id);
+      if (i!==-1 && state.runs[i].status!==run.status) {
+        const {id,planId,status,created,connector} = run;
+        state.runs[i] = {id,planId,status,created,connector};
+      }
+      state.onRun();
+      state.onList();
+    }
+    if (run.status!=="pending" && run.status!=="running") return;
+    const stream = new EventSource(`/api/runs/${id}/events?notify=1&after=${run.lastSeq}`);
+    watch.stream = stream;
+    stream.onopen = () => { if (watch===selection && watch.stream===stream) state.onConnection(true); };
+    stream.onmessage = () => {
+      if (watch!==selection || watch.stream!==stream) return;
+      stream.close();
+      watch.stream = undefined;
+      void update().catch(retry);
+    };
+    stream.onerror = () => {
+      if (watch!==selection || watch.stream!==stream) return;
+      if (stream.readyState===EventSource.CLOSED) {
+        watch.stream = undefined;
+        retry();
+      } else {
+        state.onConnection(false);
+      }
+    };
+  }
+
   try {
-    run = await request<Run>(`runs/${id}`);
+    await update();
   } catch (error) {
-    if (version === selection) setRunRead("unavailable");
+    if (state.current?.id===id) retry(error);
     throw error;
   }
-  if (version !== selection) return;
-  stream?.close();
-  state.current = run;
-  state.runRead = "ready";
-  state.onRun();
-  state.onList();
-  if (run.status !== "pending" && run.status !== "running") return;
-  const events = new EventSource(`/api/runs/${id}/events?after=${run.events.at(-1)!.seq}`);
-  stream = events;
-  events.onmessage = () => {
-    if (version !== selection) return;
-    events.close();
-    // Read the committed view, including any events written during this callback.
-    Promise.all([select(id),refresh()]).catch(() => state.onConnection(false));
-  };
-  events.onerror = () => state.onConnection(false);
-  events.onopen = () => state.onConnection(true);
+}
+
+// Resolve ambiguous command replies from the committed suffix, even if other
+// tasks have advanced far enough to evict the command from the visible window.
+async function committedSince(id: string, after: number, match: (entry: Entry) => boolean) {
+  const run = state.current;
+  if (run?.id!==id || selectedId!==id || state.runRead!=="ready") return false;
+  if (run.recent.some(entry => entry.seq>after && match(entry))) return true;
+  const end = run.recent[0].seq-1;
+  const signal = selection?.abort.signal;
+  try {
+    while (after<end) {
+      const events = await readRunEvents(id,after,Math.min(timelineLimit,end-after),signal);
+      if (signal?.aborted || !events.length) return false;
+      if (events.some(match)) return true;
+      after += events.length;
+    }
+  } catch { /* No confirmation; preserve the command's original error. */ }
+  return false;
 }
 
 export class UnconfirmedStart extends Error {}
@@ -322,7 +429,7 @@ export async function start(planId: string, input: string, commandId: string) {
   // Preserve the original number tokens; JSON.stringify would round large IDs.
   const body = `{"planId":${JSON.stringify(planId)},"commandId":${JSON.stringify(commandId)},"input":${input}}`;
   try {
-    return (await request<Summary>("runs",body)).id;
+    return (await request<Summary>("runs?summary=1",body)).id;
   } catch (error) {
     if (error instanceof HTTPError) {
       switch (error.status) {
@@ -369,7 +476,7 @@ export async function reviewEffect(runId: string, taskId: string, review: Review
   }
   const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
   try {
-    await request(`runs/${runId}/review`,body);
+    await request(`runs/${runId}/review?summary=1`,body);
   } catch (error) {
     if (error instanceof HTTPError) {
       if (error.status===403) throw Error(decision==="edit" ? "This edit is not allowed." : "This review decision is not allowed.");
@@ -396,9 +503,9 @@ export async function authorizeModel(runId: string, taskId: string, model: Model
     throw Error("This model proposal is no longer current. Check the task.");
   }
   const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
-  let result: Run;
+  let result: RunView;
   try {
-    result = await request<Run>(`runs/${runId}/model`,JSON.stringify({taskId,seq,binding,commandId,maxTurns:model.agent?.maxTurns,workspace}));
+    result = await request<RunView>(`runs/${runId}/model?summary=1`,JSON.stringify({taskId,seq,binding,commandId,maxTurns:model.agent?.maxTurns,workspace}));
   } catch (error) {
     await reload().catch(() => state.onConnection(false));
     if (error instanceof HTTPError && [400,401,403,404,409,413].includes(error.status)) throw error;
@@ -420,11 +527,12 @@ export async function decideWorkspace(runId: string, taskId: string, model: Mode
     throw Error("This workspace proposal is no longer current. Check the task.");
   }
   const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
+  const after = state.current!.lastSeq;
   try {
-    await request<Run>(`runs/${runId}/workspace`,JSON.stringify({taskId,seq,commandId,decision}));
+    await request(`runs/${runId}/workspace?summary=1`,JSON.stringify({taskId,seq,commandId,decision}));
   } catch (error) {
     await reload().catch(() => state.onConnection(false));
-    if (state.current?.id===runId && state.current.events.some(entry => {
+    if (await committedSince(runId,after,entry => {
       if (entry.type!=="task.transition") return false;
       const p = entry.payload;
       return (p.kind==="agent.approved" || p.kind==="agent.rejected") && p.taskId===taskId
@@ -453,12 +561,16 @@ export async function reviewAgent(runId: string, taskId: string, model: ModelPro
   if (!safeSequence(seq) || !modelIsCurrent(runId,taskId,model,phase)) {
     throw Error("This agent review is no longer current. Check the task.");
   }
+  if (decision==="revise" && state.current!.modelAttemptsRemaining===0) {
+    throw Error("No model attempts remain for this run. Revision is unavailable.");
+  }
   const reload = () => selectedId===runId ? select(runId) : Promise.resolve();
+  const after = state.current!.lastSeq;
   try {
-    await request<Run>(`runs/${runId}/agent-review`,JSON.stringify({taskId,seq,commandId,decision,feedback}));
+    await request(`runs/${runId}/agent-review?summary=1`,JSON.stringify({taskId,seq,commandId,decision,feedback}));
   } catch (error) {
     await reload().catch(() => state.onConnection(false));
-    if (state.current?.id===runId && state.current.events.some(entry => {
+    if (await committedSince(runId,after,entry => {
       if (entry.type!=="task.transition") return false;
       const p = entry.payload;
       if (p.taskId!==taskId) return false;
@@ -495,7 +607,7 @@ export async function reviewAgent(runId: string, taskId: string, model: ModelPro
 
 async function command(run: Run, action: "decision" | "cancel" | "resolve", data: object) {
   const body = JSON.stringify({...data,commandId:crypto.randomUUID()});
-  await request(`runs/${run.id}/${action}`,body);
-  if (state.current === run) await select(run.id);
+  await request(`runs/${run.id}/${action}?summary=1`,body);
+  if (selectedId===run.id) await select(run.id);
   await refresh();
 }

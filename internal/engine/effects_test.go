@@ -45,7 +45,7 @@ func createEffectRun(t *testing.T, e *Engine, workflow string) *run {
 
 func recordedEffect(e *Engine, r *run, task *task) change {
 	grant := effect.Target{URL: "http://127.0.0.1:1/notify", Strategy: "manual"}
-	i := effectIntent(r.ID, task.id, r.plan.Steps[task.StepID], grant, e.now())
+	i := effectIntent(r.ID, task.ID, r.plan.Steps[task.StepID], grant, e.now())
 	return task.effectStart(&i)
 }
 
@@ -89,10 +89,10 @@ func TestEffectReplayRejectsForgedEvidence(t *testing.T) {
 			}
 			if tc.prefix > 1 {
 				commitEffectPrefix(t, e, r, task.effectResult(s, false))
-				c, _ = r.resolution(task, policy.Operator, ResolveRequest{task.id, task.intentSeq, "applied", "resolve"})
+				c, _ = r.resolution(task, policy.Operator, ResolveRequest{task.ID, task.intentSeq, "applied", "resolve"})
 			}
 			tc.alter(&c)
-			if _, err := store.Append(root, r.ID, r.events, "task.transition", c); err != nil {
+			if _, err := store.Append(root, r.ID, snapshotEvents(t, e, r.ID), "task.transition", c); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := Open(root); !errors.Is(err, ErrConflict) {
@@ -149,7 +149,7 @@ func TestEffectRecoveryRetainsReconciliationDuringStop(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			v, err = e.Resolve(policy.Operator, r.ID, ResolveRequest{task.id, task.intentSeq, "applied", "resolve"})
+			v, err = e.Resolve(policy.Operator, r.ID, ResolveRequest{task.ID, task.intentSeq, "applied", "resolve"})
 			if err != nil || v.Status != test.status || v.Tasks[1].State != "cancelled" || v.Tasks[1].Effect != nil || v.Tasks[1].IntentSeq != 0 {
 				t.Fatalf("cleanup did not follow resolution: %+v, %v", v.Tasks, err)
 			}
@@ -287,7 +287,7 @@ func TestEffectRecoveryAcrossDeploymentProfiles(t *testing.T) {
 	writeReviewGrant(t, root, target.URL, "")
 	r := createEffectRun(t, e, effectWorkflow)
 	task := r.tasks[0]
-	i := effectIntent(r.ID, task.id, r.plan.Steps[task.StepID], target, e.now())
+	i := effectIntent(r.ID, task.ID, r.plan.Steps[task.StepID], target, e.now())
 	commitEffectPrefix(t, e, r, task.effectStart(&i))
 
 	t.Setenv("TUKTUK_PROFILE", "airgapped")
@@ -302,7 +302,7 @@ func TestEffectRecoveryAcrossDeploymentProfiles(t *testing.T) {
 		}
 		v, _, err := e.Snapshot(r.ID, 0)
 		if err != nil || v.Status != "pending" || v.Task.Phase != "reconcile" ||
-			v.Task.Effect == nil || *v.Task.Effect != i || v.Task.IntentSeq != task.intentSeq || len(v.Events) != len(r.events)+1 {
+			v.Task.Effect == nil || *v.Task.Effect != i || v.Task.IntentSeq != task.intentSeq || len(v.Events) != r.history.Len()+1 {
 			t.Fatalf("recovery under %s did not preserve unmatched intent: %+v, %v", profile, v, err)
 		}
 	}
@@ -311,11 +311,46 @@ func TestEffectRecoveryAcrossDeploymentProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := e.Resolve(policy.Operator, r.ID, ResolveRequest{task.id, task.intentSeq, "applied", "resolve"})
+	v, err := e.Resolve(policy.Operator, r.ID, ResolveRequest{task.ID, task.intentSeq, "applied", "resolve"})
 	if err != nil || v.Status != "completed" || v.Task.Effect != nil {
 		t.Fatalf("operator could not reconcile without I/O: %+v, %v", v.Task, err)
 	}
 	if n := calls.Load(); n != 0 {
 		t.Fatalf("receiver saw %d forbidden requests", n)
+	}
+}
+
+func TestRecoveryRechecksGrantAfterVerification(t *testing.T) {
+	root, e := setup(t)
+	var checks, posts atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet {
+			checks.Add(1)
+			if err := root.Remove("effects.json"); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		posts.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	target := effect.Target{URL: receiver.URL + "/notify", Strategy: "verify"}
+	writeReviewGrant(t, root, target.URL, "")
+	r := createEffectRun(t, e, effectWorkflow)
+	task := r.tasks[0]
+	intent := effectIntent(r.ID, task.ID, r.plan.Steps[task.StepID], target, e.now())
+	commitEffectPrefix(t, e, r, task.effectStart(&intent))
+	for range 2 {
+		restarted, err := Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, _, err := restarted.Snapshot(r.ID, 0)
+		if err != nil || view.Task.Phase != "reconcile" || view.Task.IntentSeq != task.intentSeq ||
+			checks.Load() != 1 || posts.Load() != 0 {
+			t.Fatalf("revocation during verification: task=%+v, GET=%d POST=%d err=%v", view.Task, checks.Load(), posts.Load(), err)
+		}
 	}
 }

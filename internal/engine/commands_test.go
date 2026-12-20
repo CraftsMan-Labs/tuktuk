@@ -10,9 +10,6 @@ import (
 func TestBoundDecision(t *testing.T) {
 	root, e := setup(t)
 	c := Start{"route", []byte(`{"priority":"high"}`), "initial"}
-	if policy.Check(policy.Operator, "run:delete", "route").Allowed {
-		t.Fatal("unknown operation allowed")
-	}
 	if _, err := e.Start("", c); !errors.Is(err, policy.ErrDenied) {
 		t.Fatal(err)
 	}

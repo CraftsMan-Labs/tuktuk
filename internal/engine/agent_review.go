@@ -45,9 +45,13 @@ func (r *run) recordAgentReview(c change) {
 }
 
 func (e *Engine) ReviewAgent(actor, id string, c AgentReview) (View, error) {
-	if !policy.Check(actor, "agent:review", id).Allowed {
+	if !operatorCommand(actor, policy.AgentReview, id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !c.valid() {
 		return View{}, ErrInvalid
 	}
@@ -64,11 +68,14 @@ func (e *Engine) ReviewAgent(actor, id string, c AgentReview) (View, error) {
 		if prior != c {
 			return View{}, ErrConflict
 		}
-		return r.view(0), nil
+		return e.commandView(r, nil)
 	}
 	t := r.byID[c.TaskID]
 	if t == nil {
 		return View{}, ErrMissing
+	}
+	if !r.ownsStep(t, t.StepID) || (t.Phase == "workspace" && !operatorCommand(actor, policy.WorkspaceDecide, id)) {
+		return View{}, policy.ErrDenied
 	}
 	d, ok := r.agentReview(t, actor, c)
 	if !ok {
@@ -80,19 +87,19 @@ func (e *Engine) ReviewAgent(actor, id string, c AgentReview) (View, error) {
 	if c.Decision != "revise" {
 		e.drainLocked(r)
 	}
-	return r.view(0), r.fault
+	return e.commandView(r, r.fault)
 }
 
 // Replay derives the observation from the pending review, so a journal entry
 // cannot substitute another task's answer or report a returned edit as applied.
 func (r *run) agentReview(t *task, actor string, c AgentReview) (change, bool) {
-	if (t.Phase != "answer" && t.Phase != "workspace") || r.blocked(t) || t.model.seq != c.Seq || !c.valid() || !policy.Check(actor, "agent:review", r.ID).Allowed {
+	if (t.Phase != "answer" && t.Phase != "workspace") || t.Blocked() || t.model.seq != c.Seq || !c.valid() || !policy.RecordedOperator(actor, policy.AgentReview) {
 		return change{}, false
 	}
 	if _, used := r.agentReviews[command{actor, c.CommandID}]; used {
 		return change{}, false
 	}
-	if t.Phase == "workspace" && (c.Decision != "revise" || !policy.Check(actor, "workspace:decide", r.ID).Allowed) {
+	if t.Phase == "workspace" && (c.Decision != "revise" || !policy.RecordedOperator(actor, policy.WorkspaceDecide)) {
 		return change{}, false
 	}
 	s, a := r.plan.Steps[t.StepID], t.model.agent
@@ -114,7 +121,7 @@ func (r *run) agentReview(t *task, actor string, c AgentReview) (change, bool) {
 		o.Feedback = c.Feedback
 		d = t.change("agent.revised", Checkpoint{"waiting", s.ID, "model"})
 		d.Observation = &o
-		d.nextPrompt = agent.TurnPrompt(s.Prompt, s.Tools, append(a.history, o), a.attempts+1, s.MaxTurns)
+		d.nextPrompt = r.plan.AgentProtocol.TurnPrompt(s.Prompt, s.Tools, append(a.history, o), a.attempts+1, s.MaxTurns)
 		if len(d.nextPrompt) > agent.MaxPromptBytes {
 			return change{}, false
 		}

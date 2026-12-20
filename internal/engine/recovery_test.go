@@ -79,7 +79,7 @@ func TestCommittedButUnpublished(t *testing.T) {
 	}
 	r := e.lookup(v.ID)
 	decision := r.decision(r.tasks[0], policy.Operator, "yes", "approve")
-	if _, err := store.Append(root, r.ID, r.events, "task.transition", decision); err != nil {
+	if _, err := store.Append(root, r.ID, v.Events, "task.transition", decision); err != nil {
 		t.Fatal(err)
 	}
 	e, err = Open(root)
@@ -90,8 +90,7 @@ func TestCommittedButUnpublished(t *testing.T) {
 	if err != nil || tail.Status != "completed" || len(tail.Events) != 2 {
 		t.Fatal(tail, err)
 	}
-	r = e.lookup(v.ID)
-	if _, err := store.Append(root, r.ID, r.events, "task.transition", decision); err != nil {
+	if _, err := store.Append(root, v.ID, snapshotEvents(t, e, v.ID), "task.transition", decision); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(root); err == nil {
@@ -122,5 +121,9 @@ func TestAppendFaultStopsRun(t *testing.T) {
 	tail, _, err := e.Snapshot(v.ID, 3)
 	if err == nil || len(tail.Events) != 0 || tail.Status != "pending" {
 		t.Fatal(tail, err)
+	}
+	page, changed, err := e.Page(v.ID, 0, 2)
+	if err == nil || changed == nil || page.Status != "pending" || page.LastSeq != 3 || len(page.Events) != 2 || page.Events[1].Hash != v.Events[1].Hash {
+		t.Fatal("append fault hid or advanced the committed prefix", page.LastSeq, err)
 	}
 }

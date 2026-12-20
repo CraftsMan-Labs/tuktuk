@@ -104,7 +104,7 @@ func TestAgentRecoveryPrefixes(t *testing.T) {
 	if err != nil || finished.Status != "completed" || finished.Task.Output == nil || *finished.Task.Output != "five" || posts.Load() != 2 {
 		t.Fatalf("agent failed to complete in two attempts: %+v, %v", finished.Task, err)
 	}
-	if first, second := <-prompts, <-prompts; first != p.Prompt || second != agent.TurnPrompt(agentGoal, []string{"calculate"}, []agent.Observation{sumObservation}, 2, 2) {
+	if first, second := <-prompts, <-prompts; first != p.Prompt || second != agent.CurrentProtocol.TurnPrompt(agentGoal, []string{"calculate"}, []agent.Observation{sumObservation}, 2, 2) {
 		t.Fatalf("sent unexpected prompts: %q, %q", first, second)
 	}
 	conflict := command

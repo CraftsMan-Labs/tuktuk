@@ -29,13 +29,18 @@ const (
 )
 
 var (
-	localPath    = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)*/?$`)
+	basePath     = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)*/?$`)
+	hostLabel    = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 	bindingKeyMu sync.Mutex
 )
+
+// Serialize configuration writers within the process holding the home lock.
+var configWriteMu sync.Mutex
 
 type config struct {
 	Profile    string           `json:"profile"`
 	Accounts   map[string]grant `json:"accounts"`
+	Governance governanceConfig `json:"governance,omitzero"`
 	deployment deployment.Profile
 }
 
@@ -46,6 +51,7 @@ type grant struct {
 	Models     []string                   `json:"models"`
 	Inspection inspectionPolicy           `json:"pii_patterns,omitzero"`
 	Workspaces map[string]workspace.Grant `json:"workspaces,omitempty"`
+	governance modelGovernance
 }
 
 func load(root *os.Root) (*config, error) {
@@ -57,8 +63,15 @@ func load(root *os.Root) (*config, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return &config{Profile: "local", deployment: profile}, nil
 	}
+	if err != nil {
+		return nil, ErrConfig
+	}
+	return parseConfig(raw, profile)
+}
+
+func parseConfig(raw []byte, profile deployment.Profile) (*config, error) {
 	var c *config
-	if err != nil || json.Unmarshal(raw, &c, json.RejectUnknownMembers(true)) != nil || c == nil {
+	if json.Unmarshal(raw, &c, json.RejectUnknownMembers(true)) != nil || c == nil {
 		return nil, ErrConfig
 	}
 	c.deployment = profile
@@ -74,7 +87,12 @@ func load(root *os.Root) (*config, error) {
 		}
 		switch g.Mode {
 		case "local":
-			if g.Key != "" || !validLocalURL(g.URL) {
+			if g.Key != "" || !validBaseURL(g.URL, true) {
+				return nil, ErrConfig
+			}
+			g.URL = strings.TrimSuffix(g.URL, "/")
+		case "custom", "custom-responses", "anthropic":
+			if !validBearer(g.Key) || !validBaseURL(g.URL, false) {
 				return nil, ErrConfig
 			}
 			g.URL = strings.TrimSuffix(g.URL, "/")
@@ -101,25 +119,44 @@ func load(root *os.Root) (*config, error) {
 		}
 		c.Accounts[name] = g
 	}
+	if !c.installGovernance() {
+		return nil, ErrConfig
+	}
 	return c, nil
 }
 
-func validLocalURL(raw string) bool {
+// Plain HTTP is safe only for a literal loopback address. Never allow
+// credentials, query parameters, fragments or ambiguous paths in public URLs.
+func validBaseURL(raw string, localOnly bool) bool {
 	if len(raw) > 2048 {
 		return false
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || raw != u.Scheme+"://"+u.Host+u.Path ||
-		!localPath.MatchString(u.Path) || (len(u.Path) > 1 && path.Clean(u.Path) != strings.TrimSuffix(u.Path, "/")) {
+		!basePath.MatchString(u.Path) || (len(u.Path) > 1 && path.Clean(u.Path) != strings.TrimSuffix(u.Path, "/")) {
 		return false
 	}
-	ip, err := netip.ParseAddr(u.Hostname())
-	if err != nil || !ip.IsLoopback() || ip.Zone() != "" || (ip.Is6() && !strings.HasPrefix(u.Host, "[")) || strings.HasSuffix(u.Host, ":") {
+	if strings.HasSuffix(u.Host, ":") {
 		return false
 	}
 	if p := u.Port(); p != "" {
 		port, err := strconv.ParseUint(p, 10, 16)
-		return err == nil && port != 0
+		if err != nil || port == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	loopback := localOnly || u.Scheme == "http"
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == "" && (!loopback || ip.IsLoopback()) && ip.Is6() == strings.HasPrefix(u.Host, "[")
+	}
+	if loopback || len(host) > 253 || strings.HasPrefix(u.Host, "[") {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !hostLabel.MatchString(label) {
+			return false
+		}
 	}
 	return true
 }
@@ -188,7 +225,7 @@ func (g grant) allows(name string) bool {
 func (g grant) same(other grant) bool {
 	return g.Mode == other.Mode && g.URL == other.URL && g.Key == other.Key &&
 		slices.Equal(g.Models, other.Models) && g.Inspection.same(other.Inspection) &&
-		maps.EqualFunc(g.Workspaces, other.Workspaces, sameWorkspace)
+		maps.EqualFunc(g.Workspaces, other.Workspaces, sameWorkspace) && g.governance.same(other.governance)
 }
 
 func sameWorkspace(a, b workspace.Grant) bool {

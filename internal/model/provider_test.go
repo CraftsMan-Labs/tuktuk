@@ -149,7 +149,7 @@ func TestProviderTransportNeverFollowsRedirectsOrRetries(t *testing.T) {
 		t.Fatalf("list = %+v, %v", accounts, err)
 	}
 	for range 2 {
-		if _, err := Infer(ctx, root, "lab", "demo", "static", accounts[0].Binding); !errors.Is(err, ErrUncertain) {
+		if _, err := Infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: "static", Binding: accounts[0].Binding}); !errors.Is(err, ErrUncertain) {
 			t.Fatalf("unconfirmed request: %v", err)
 		}
 		drop.Store(true)
@@ -188,17 +188,17 @@ func TestResponseOutputBounds(t *testing.T) {
 	const textPrefix = `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"`
 	const textSuffix = `"}]}]}`
 	max := strings.Repeat("é", MaxOutputBytes/2)
-	if out, err := readResponse(strings.NewReader(textPrefix + max + textSuffix)); out != max || err != nil {
+	if out, err := readResponse(strings.NewReader(textPrefix + max + textSuffix), 0); out != max || err != nil {
 		t.Fatalf("exact byte limit: output length %d, %v", len(out), err)
 	}
 	for _, body := range []string{textPrefix + max + "!" + textSuffix, localTurn + strings.Repeat(" ", maxResponseBytes)} {
-		if out, err := readResponse(strings.NewReader(body)); out != "" || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrOutputLimit) {
+		if out, err := readResponse(strings.NewReader(body), 0); out != "" || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrOutputLimit) {
 			t.Fatalf("oversized response: output length %d, %v", len(out), err)
 		}
 	}
 	for _, status := range []string{"incomplete", "failed", ""} {
 		body := strings.Replace(localTurn, `"completed"`, `"`+status+`"`, 1)
-		if out, err := readResponse(strings.NewReader(body)); out != "" || !errors.Is(err, ErrUncertain) {
+		if out, err := readResponse(strings.NewReader(body), 0); out != "" || !errors.Is(err, ErrUncertain) {
 			t.Fatalf("nonterminal response %q: %q, %v", status, out, err)
 		}
 	}
@@ -207,15 +207,15 @@ func TestResponseOutputBounds(t *testing.T) {
 func TestStreamRequiresBoundedTerminalCompletion(t *testing.T) {
 	const delta = "\ufeff: keepalive\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"partial\"}\r\n\r\n"
 	const terminal = "data: {\"type\":\"response.completed\"}\n\n"
-	if out, err := readStream(strings.NewReader(delta + terminal)); out != "partial" || err != nil {
+	if out, err := readStream(t.Context(), strings.NewReader(delta+terminal), 0, nil); out != "partial" || err != nil {
 		t.Fatalf("valid stream: %q, %v", out, err)
 	}
 	for _, ending := range []string{"", strings.TrimSuffix(terminal, "\n"), "data: [DONE]\n\n", "data: {\"type\":\"response.incomplete\"}\n\n"} {
-		if out, err := readStream(strings.NewReader(delta + ending)); out != "" || !errors.Is(err, ErrUncertain) {
+		if out, err := readStream(t.Context(), strings.NewReader(delta+ending), 0, nil); out != "" || !errors.Is(err, ErrUncertain) {
 			t.Fatalf("nonterminal stream %q: %q, %v", ending, out, err)
 		}
 	}
-	if out, err := readStream(strings.NewReader(delta + "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture-private\"}}}\n\n")); out != "" || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrLimit) || strings.Contains(err.Error(), "fixture-private") {
+	if out, err := readStream(t.Context(), strings.NewReader(delta+"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture-private\"}}}\n\n"), 0, nil); out != "" || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrLimit) || strings.Contains(err.Error(), "fixture-private") {
 		t.Fatalf("stream usage limit: %q, %v", out, err)
 	}
 	oversize, err := json.Marshal(strings.Repeat("é", MaxOutputBytes/2+1))
@@ -227,8 +227,44 @@ func TestStreamRequiresBoundedTerminalCompletion(t *testing.T) {
 		"data: " + strings.Repeat("x", maxEventBytes) + "\n\n" + terminal,
 		strings.Repeat(":"+strings.Repeat("x", 4094)+"\n", maxResponseBytes/4096) + terminal,
 	} {
-		if out, err := readStream(strings.NewReader(body)); out != "" || !errors.Is(err, ErrOutputLimit) || !errors.Is(err, ErrUncertain) {
+		if out, err := readStream(t.Context(), strings.NewReader(body), 0, nil); out != "" || !errors.Is(err, ErrOutputLimit) || !errors.Is(err, ErrUncertain) {
 			t.Fatalf("oversized stream: output length %d, %v", len(out), err)
+		}
+	}
+}
+
+func TestProvisionalDeltasRespectStreamBudgets(t *testing.T) {
+	const prefix = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+	for _, tc := range []struct {
+		tail string
+		cap  int
+	}{
+		{tail: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" + strings.Repeat("x", MaxOutputBytes) + "\"}\n\n"},
+		{tail: "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":6}}}\n\n", cap: 5},
+	} {
+		var seen strings.Builder
+		text, err := readStream(t.Context(), strings.NewReader(prefix+tc.tail), tc.cap, func(_ context.Context, delta string) {
+			seen.WriteString(delta)
+		})
+		if text != "" || !errors.Is(err, ErrUncertain) || seen.String() != "partial" {
+			t.Fatalf("settled = %q, err = %v, provisional length = %d", text, err, seen.Len())
+		}
+	}
+}
+
+func TestMalformedTextPartCannotProducePartialSuccess(t *testing.T) {
+	for _, part := range []string{`{"type":"output_text"}`, `{"type":"output_text","text":null}`, `{"type":"output_text","text":[]}`} {
+		body := `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"},` + part + `]}]}`
+		if out, err := readResponse(strings.NewReader(body), 0); out != "" || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("malformed part %s: %q, %v", part, out, err)
+		}
+	}
+	for _, delta := range []string{"", `,"delta":null`, `,"delta":[]`} {
+		body := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n" +
+			"data: {\"type\":\"response.output_text.delta\"" + delta + "}\n\n" +
+			"data: {\"type\":\"response.completed\"}\n\n"
+		if out, err := readStream(t.Context(), strings.NewReader(body), 0, nil); out != "" || !errors.Is(err, ErrUncertain) {
+			t.Fatalf("malformed delta %q: %q, %v", delta, out, err)
 		}
 	}
 }
@@ -255,8 +291,8 @@ func TestCanceledCatalogDoesNotDispatch(t *testing.T) {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 	cancelCatalog = true
-	if out, err := s.infer(ctx, root, "lab", "demo", "static", list[0].Binding); out != "" || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUncertain) {
-		t.Fatalf("canceled before dispatch: %q, %v", out, err)
+	if out, err := s.infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: "static", Binding: list[0].Binding}); out.Text != "" || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUncertain) {
+		t.Fatalf("canceled before dispatch: %q, %v", out.Text, err)
 	}
 }
 
@@ -293,10 +329,92 @@ func TestChatGPTLimitDoesNotFallBackToAPIKey(t *testing.T) {
 	if err != nil || len(accounts) != 2 || accounts[1].Status != "ready" || accounts[1].Account != "plan" {
 		t.Fatalf("list = %+v, %v", accounts, err)
 	}
-	if _, err := s.infer(ctx, root, "plan", "demo", "static", accounts[1].Binding); !errors.Is(err, ErrLimit) || errors.Is(err, ErrUncertain) || strings.Contains(err.Error(), "fixture-session") {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "plan", Model: "demo", Prompt: "static", Binding: accounts[1].Binding}); !errors.Is(err, ErrLimit) || errors.Is(err, ErrUncertain) || strings.Contains(err.Error(), "fixture-session") {
 		t.Fatalf("usage denial: %v", err)
 	}
 	if posts != 1 || useAPI != 1 {
 		t.Fatalf("plan POSTs = %d; API activity beyond listing = %d", posts, useAPI-1)
+	}
+}
+
+func TestConfiguredOutputTokenCapOnProviderRequests(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
+	root := testRoot(t)
+	writeConfig(t, root, config{Profile: "connected", Accounts: map[string]grant{
+		"api": {Mode: "api", Key: "fixture", Models: []string{"demo"}},
+		"lab": {Mode: "local", URL: "http://127.0.0.1:1234/v1", Models: []string{"demo"}},
+	}})
+	calls := 0
+	var wire turnRequest
+	var response, to string
+	s := service{transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method == http.MethodGet {
+			return wireResponse(http.StatusOK, localCatalog)
+		}
+		to = r.URL.String()
+		if err := json.UnmarshalRead(r.Body, &wire); err != nil {
+			t.Fatal(err)
+		}
+		return wireResponse(http.StatusOK, response)
+	})}
+	accounts, err := s.list(t.Context(), root)
+	if err != nil || len(accounts) != 2 {
+		t.Fatalf("model list: %v, %v", accounts, err)
+	}
+	for _, tc := range []struct {
+		name, reported string
+		account        int
+		cap, wire      int
+		err            error
+	}{
+		{"zero keeps legacy default and ignores usage", `{"output_tokens":9999}`, 0, 0, 4096, nil},
+		{"exact lower cap without reported usage", "", 0, 1, 1, nil},
+		{"exact upper cap with matching usage", `{"output_tokens":4096}`, 1, 4096, 4096, nil},
+		{"explicit cap exceeded", `{"output_tokens":32,"detail":"private-fixture"}`, 1, 31, 31, ErrUncertain},
+		{"negative cap rejected before discovery", "", 1, -1, 0, ErrTokenCap},
+		{"excess cap rejected before discovery", "", 0, 4097, 0, ErrTokenCap},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls = 0
+			response = localTurn
+			if tc.reported != "" {
+				response = strings.TrimSuffix(localTurn, "}") + `,"usage":` + tc.reported + "}"
+			}
+			a := accounts[tc.account]
+			out, err := s.infer(t.Context(), root, TextRequest{Account: a.Account, Model: "demo", Binding: a.Binding, Prompt: "static", MaxOutputTokens: tc.cap})
+			if !errors.Is(err, tc.err) || (tc.err == nil) != (out.Text != "") || (err != nil && strings.Contains(err.Error(), "private-fixture")) {
+				t.Fatalf("limited output: %q, %v", out.Text, err)
+			}
+			if errors.Is(err, ErrTokenCap) {
+				if calls != 0 {
+					t.Fatalf("invalid cap performed %d provider requests", calls)
+				}
+			} else if wire.MaxOutputTokens != tc.wire || calls != 2 || to != a.URL+"/responses" {
+				t.Fatalf("provider received cap %d at %s with %d calls", wire.MaxOutputTokens, to, calls)
+			}
+		})
+	}
+}
+
+func TestChatGPTConfiguredOutputCapBlockedWithoutProviderIO(t *testing.T) {
+	t.Setenv("TUKTUK_PROFILE", "connected")
+	root := testRoot(t)
+	writeConfig(t, root, config{Profile: "connected", Accounts: map[string]grant{
+		"plan": {Mode: "chatgpt", Models: []string{"demo"}},
+	}})
+	s := service{
+		transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("unsupported cap caused network traffic")
+			return nil, nil
+		}),
+		token: func(context.Context, *os.Root, string, func() bool) (string, string, error) {
+			t.Fatal("unsupported cap caused a token lookup")
+			return "", "", nil
+		},
+	}
+	out, err := s.infer(t.Context(), root, TextRequest{Account: "plan", Model: "demo", Binding: strings.Repeat("a", 64), Prompt: "static", MaxOutputTokens: 1})
+	if out.Text != "" || !errors.Is(err, ErrTokenCapUnsupported) || errors.Is(err, ErrUncertain) {
+		t.Fatalf("unsupported cap: %q, %v", out.Text, err)
 	}
 }

@@ -209,7 +209,7 @@ func TestReviewReplayRejectsForgedEvidence(t *testing.T) {
 				if tc.name != "unreviewed-intent" {
 					s = task.approvedStep(s)
 				}
-				i := effectIntent(r.ID, task.id, s, target, e.now())
+				i := effectIntent(r.ID, task.ID, s, target, e.now())
 				forged = task.effectStart(&i)
 			}
 			switch tc.name {
@@ -222,7 +222,7 @@ func TestReviewReplayRejectsForgedEvidence(t *testing.T) {
 			case "intent-old-sequence":
 				forged.ApprovalSeq = requested.Review.ApprovalSeq
 			}
-			if _, err := store.Append(root, r.ID, r.events, "task.transition", forged); err != nil {
+			if _, err := store.Append(root, r.ID, snapshotEvents(t, e, r.ID), "task.transition", forged); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := Open(root); !errors.Is(err, ErrConflict) {
@@ -265,7 +265,7 @@ func TestReviewLegacyIntentWithNewGateRequiresReconciliation(t *testing.T) {
 	r := createEffectRun(t, e, effectWorkflow)
 	target := effect.Target{URL: receiver.URL + "/notify", Strategy: "verify"}
 	task := r.tasks[0]
-	i := effectIntent(r.ID, task.id, r.plan.Steps[task.StepID], target, e.now())
+	i := effectIntent(r.ID, task.ID, r.plan.Steps[task.StepID], target, e.now())
 	commitEffectPrefix(t, e, r, task.effectStart(&i))
 	writeReviewGrant(t, root, target.URL, reviewGate)
 	restarted, err := Open(root)

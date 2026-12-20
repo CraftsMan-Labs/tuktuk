@@ -1,21 +1,20 @@
-import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, sameModel, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, decideWorkspace, UnconfirmedWorkspace, reviewAgent, UnconfirmedAgentReview, type Approval, type Run, type Summary, type Entry, type Status, type Task, type Join, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount, type AgentPreview, type Observation, type Decision, type AgentReviewDecision, type AgentReviewPhase, type WorkspaceCheck, type WorkspaceGrant, type WorkspaceProposal } from "./state.js";
+import { state, request, select, refresh, start, UnconfirmedStart, decide, cancelTask, resolveEffect, reviewEffect, pendingReview, safeSequence, sameReview, sameModel, subscribeUI, authorizeModel, modelIsCurrent, UnconfirmedModel, decideWorkspace, UnconfirmedWorkspace, reviewAgent, UnconfirmedAgentReview, readRunEvents, type Approval, type Run, type Summary, type Status, type Task, type Resolution, type Review, type ReviewDecision, type ModelProposal, type ModelAccount, type AgentPreview, type Decision, type AgentReviewDecision, type AgentReviewPhase, type WorkspaceGrant } from "./state.js";
+import { adapterNames, agentObservation, agentPromptTitle, checkEvidence, el, evidenceField, joinLabels, labels,
+  literalCode, modelPrompt, modelText, recordedText, resolutionChoices, reviewEvidence, sectionHeading,
+  taskName, workspaceEvidence } from "./presentation.js";
+import { Timeline, type EventLink } from "./timeline.js";
+import { createChat } from "./chat.js";
+import { setupWorkspace } from "./workspace.js";
+import { modelEndpoint, setupProvider } from "./providers.js";
+import { openEnrollment } from "./enrollment.js";
+import { signalButton } from "./signals.js";
+import { setupDelivery } from "./delivery.js";
 
 const get = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
-  const node = document.createElement(tag);
-  node.textContent = text;
-  node.className = cls;
-  return node;
-}
-const labels: Record<Status, string> = {
-  running:"Running",pending:"Needs attention",completed:"Completed",failed:"Failed",rejected:"Rejected",cancelled:"Cancelled",
-};
-const joinLabels: Record<Join, string> = {allSettled:"All settled",failFast:"Fail fast",any:"Any outcome"};
 const badge = (status: Status, label = labels[status]) => el("span", label, `status ${status}`);
 const short = (run: Summary) => "#" + run.id.slice(0,8);
 const notice = (err: unknown) => { get("#notice").textContent = err instanceof Error ? err.message : "Connection failed."; };
 const terminal = (task: Task) => task.state==="completed" || task.state==="rejected" || task.state==="failed" || task.state==="cancelled";
-const taskName = (run: Run, id: string) => id===run.id ? "Root task" : id;
 const taskHeading = (id: string) => `task-heading-${id}`;
 type EffectTask = Task & Required<Pick<Task,"effect"|"intentSeq">>;
 const hasEffect = (task: Task): task is EffectTask => task.effect !== undefined && task.intentSeq !== undefined;
@@ -25,7 +24,6 @@ const modelHeading = (id: string) => `model-heading-${id}`;
 const workspaceHeading = (id: string) => `workspace-heading-${id}`;
 const answerHeading = (id: string) => `answer-heading-${id}`;
 const resolutionKey = (task: EffectTask, resolution: Resolution) => `resolve-${task.id}-${task.intentSeq}-${resolution}`;
-const resolutionChoices: Record<Resolution, string> = {applied:"applied",notApplied:"not applied"};
 
 function runBadge(run: Summary, current?: Run) {
   if (run.status==="pending" && current?.id===run.id) {
@@ -78,29 +76,34 @@ function dateTime(iso: string) {
   return time;
 }
 
-const adapterNames = {salesforce:"Salesforce",github:"GitHub",generic:"API"};
-
 class RunList extends HTMLElement {
   render() {
-    const {runs, current} = state;
+    const {current} = state;
+    const query = get<HTMLInputElement>("#run-search").value.trim().toLowerCase();
+    const runs = query ? state.runs.filter(run => run.planId.toLowerCase().includes(query)
+      || run.status.includes(query) || run.id.toLowerCase().includes(query)) : state.runs;
     const focused = document.activeElement;
     const key = focused instanceof HTMLElement && this.contains(focused) ? focused.dataset.focusKey : undefined;
     const compact = el("select");
     compact.dataset.focusKey = "select-run";
     compact.ariaLabel = "Select run";
-    compact.onchange = () => select(compact.value).catch(notice);
+    compact.onchange = () => { void openWorkflowRun(compact.value).catch(notice); };
     const list = el("div");
     const heading = el("h2", "Run history");
     heading.append(el("span", String(runs.length)));
     list.append(heading);
-    if (!runs.length) list.append(el("p","No runs yet."));
+    if (!runs.length) list.append(el("p",query ? "No matching runs." : "No runs yet."));
+    if (!runs.some(run => run.id===current?.id)) {
+      compact.add(new Option(runs.length ? "Select run" : "No runs", "", true, true));
+      compact.options[0].disabled = true;
+    }
     for (const run of runs) {
       const source = run.connector ? ` · ${run.connector.source}` : "";
       compact.add(new Option(`${short(run)} · ${run.planId}${source}`,run.id,false,run.id===current?.id));
       const button = el("button");
       button.dataset.focusKey = run.id;
       button.setAttribute("aria-current", String(run.id===current?.id));
-      button.onclick = () => select(run.id).catch(notice);
+      button.onclick = () => { void openWorkflowRun(run.id).catch(notice); };
       const title = el("b",run.planId);
       title.append(el("time",new Date(run.created).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})));
       const sub = el("span");
@@ -143,28 +146,6 @@ class ApprovalCard extends HTMLElement {
     }
     this.append(el("strong","Decision required"),el("p",approval.prompt),buttons);
   }
-}
-
-function evidenceField(list: HTMLDListElement, label: string, value: HTMLElement, wide = false) {
-  const row = el("div","",wide ? "effect-evidence-wide" : "");
-  const term = el("dd");
-  term.append(value);
-  row.append(el("dt",label),term);
-  list.append(row);
-}
-
-function reviewEvidence(review: Review) {
-  const evidence = el("dl","","effect-evidence");
-  evidenceField(evidence,"Action",el("code",review.action));
-  evidenceField(evidence,"Policy version",el("code",review.policyVersion));
-  evidenceField(evidence,"Delivery strategy",el("code",review.target.strategy));
-  if (review.target.strategy==="idempotent") {
-    evidenceField(evidence,"Deduplication window",el("code",`${review.target.ttlSeconds}s`));
-  }
-  evidenceField(evidence,"Destination",el("code",review.target.url),true);
-  evidenceField(evidence,"Request SHA-256",el("code",review.digest),true);
-  evidenceField(evidence,"Policy SHA-256",el("code",review.policyDigest),true);
-  return evidence;
 }
 
 const submittingReviews = new Set<string>();
@@ -296,19 +277,6 @@ function actionReviewCard(runId: string, taskId: string, review: Review, revisio
   return {panel,review,update,form};
 }
 
-function historicalReview(review: Review) {
-  const details = el("details","","review-history");
-  details.append(el("summary","Inspect exact proposal"));
-  details.ontoggle = () => {
-    if (!details.open || details.childElementCount > 1) return;
-    const body = el("pre",review.body,"review-body");
-    body.tabIndex = 0;
-    body.ariaLabel = "Exact request body";
-    details.append(reviewEvidence(review),body);
-  };
-  return details;
-}
-
 function effectCard(run: Run, task: EffectTask) {
   const {effect,intentSeq} = task;
   const needsResolution = task.phase==="reconcile";
@@ -350,6 +318,9 @@ function effectCard(run: Run, task: EffectTask) {
 const modelModes = {
   local: {provider:"Local inference", billing:"Local endpoint, no OpenAI billing"},
   api: {provider:"OpenAI API key", billing:"Separately billed OpenAI API usage"},
+  custom: {provider:"Custom API key · Chat Completions", billing:"Provider pricing applies"},
+  "custom-responses": {provider:"Custom API key · Responses", billing:"Provider pricing applies"},
+  anthropic: {provider:"Anthropic-compatible Messages API", billing:"Provider pricing applies"},
   chatgpt: {provider:"Sign in with ChatGPT", billing:"ChatGPT plan usage"},
 } satisfies Record<ModelAccount["mode"],{provider: string; billing: string}>;
 const modelStatuses: Record<ModelAccount["status"],string> = {
@@ -383,46 +354,6 @@ function workspaceGrant(account: ModelAccount | undefined, name: string) {
   return grants && Object.hasOwn(grants,name) ? grants[name] : undefined;
 }
 
-function literalCode(value: string) {
-  return el("code",hiddenPromptChar.test(value) ? quotedText(value) : value);
-}
-
-function modelText(text: string, label: string) {
-  const pre = el("pre",text,"model-text");
-  pre.tabIndex = 0;
-  pre.ariaLabel = label;
-  return pre;
-}
-
-const hiddenPromptChar = /(?![ \n\t])[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}]/u;
-const jsonPromptChar = new RegExp(`${/["\\\n\t]/.source}|${hiddenPromptChar.source}`,"gu");
-
-function quotedText(text: string) {
-  return `"${text.replace(jsonPromptChar,char => {
-    switch (char) {
-      case '"': return '\\"';
-      case "\\": return "\\\\";
-      case "\n": return "\\n";
-      case "\t": return "\\t";
-    }
-    let escaped = "";
-    for (let i = 0; i < char.length; i++) escaped += `\\u${char.charCodeAt(i).toString(16).padStart(4,"0")}`;
-    return escaped;
-  })}"`;
-}
-
-function modelPrompt(text: string, label = "Exact model prompt", sent = true) {
-  if (!hiddenPromptChar.test(text)) return modelText(text,label);
-  const view = el("div");
-  view.append(
-    el("p",sent
-      ? "Shown as a JSON string so hidden characters are visible as Unicode escapes. TukTuk sends the original text, not this representation."
-      : "Shown as a JSON string so hidden characters are visible as Unicode escapes.","model-prompt-note"),
-    modelText(quotedText(text),`${label} as a JSON string`),
-  );
-  return view;
-}
-
 function appendModelName(container: HTMLElement, account: ModelAccount, name: string) {
   const label = account.labels && Object.hasOwn(account.labels,name) ? account.labels[name] : undefined;
   if (label && label!==name) container.append(el("span",label));
@@ -441,7 +372,7 @@ function modelEvidence(account: ModelAccount, name?: string) {
   evidenceField(list,"Provider",el("strong",provider));
   evidenceField(list,"Billing",el("span",billing));
   evidenceField(list,"Identity",el("code",account.identity || "Not verified"));
-  evidenceField(list,"Destination",el("code",`${account.url.replace(/\/+$/,"")}/responses`),true);
+  evidenceField(list,"Destination",el("code",modelEndpoint(account.mode,account.url)),true);
   return list;
 }
 
@@ -465,13 +396,6 @@ function codeList(values: readonly string[], className: string) {
   return list;
 }
 
-function checkEvidence(list: HTMLDListElement, check: WorkspaceCheck) {
-  evidenceField(list,"Checker executable",literalCode(check.path),true);
-  const args = `[${(check.args ?? []).map(quotedText).join(", ")}]`;
-  evidenceField(list,"Fixed arguments (JSON array)",modelText(args,"Exact checker arguments as a JSON array"),true);
-  evidenceField(list,"Executable SHA-256",el("code",check.sha256),true);
-}
-
 function workspaceScope(grant: WorkspaceGrant) {
   const section = el("section","","workspace-grant");
   const scope = el("dl","","model-evidence");
@@ -480,35 +404,6 @@ function workspaceScope(grant: WorkspaceGrant) {
   evidenceField(scope,"Allowed workspace tools",codeList(grant.tools,"agent-tools"),true);
   if (grant.check) checkEvidence(scope,grant.check);
   section.append(el("h5","Current workspace grant · local model only"),scope);
-  return section;
-}
-
-function workspaceEvidence(workspace: string, proposal: WorkspaceProposal) {
-  const section = el("div","","workspace-evidence");
-  const evidence = el("dl","","model-evidence");
-  evidenceField(evidence,"Workspace ID",el("code",workspace));
-  evidenceField(evidence,"Relative file path",literalCode(proposal.path));
-  evidenceField(evidence,"File SHA-256",el("code",proposal.sha256),true);
-  if (proposal.check) checkEvidence(evidence,proposal.check);
-  section.append(evidence);
-  if (!proposal.check) {
-    const change = el("div","","workspace-replacement");
-    for (const [label,value,kind] of [
-      ["Exact old text",proposal.old ?? "","old"],
-      ["Exact replacement text",proposal.new ?? "","new"],
-    ] as const) {
-      const part = el("div","",`workspace-${kind}`);
-      part.append(el("h5",label));
-      if (kind==="new" && !value) {
-        part.append(el("p","Empty replacement — deletes the matched text.","model-guidance"));
-      } else {
-        part.append(modelPrompt(value,label,false));
-      }
-      change.append(part);
-    }
-    section.append(change,recordedText("Inspect replacement as escaped strings",() =>
-      modelText(`Old: ${quotedText(proposal.old ?? "")}\nNew: ${quotedText(proposal.new ?? "")}`,"Exact old and replacement strings")));
-  }
   return section;
 }
 
@@ -534,7 +429,7 @@ function feedbackProblem(text: string) {
   return "";
 }
 
-function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint: AgentReviewPhase | "apply"): ModelCard {
+function agentReviewCard(runId: string, task: Task, model: ModelProposal, checkpoint: AgentReviewPhase | "apply"): ModelCard {
   const answer = checkpoint==="answer";
   const awaiting = checkpoint!=="apply";
   const panel = el("section","",`task-model agent-review ${answer ? "answer-review" : "workspace-review"}`);
@@ -586,6 +481,7 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
       ? "Approve to run the pinned checker once with this reviewed file on stdin, only if both SHA-256 digests still match. The agent can then use its remaining authorized turns. Reject to stop the agent without running the check."
       : "Approve to apply this exact replacement once, only if the file still matches the reviewed SHA-256. The agent can then use its remaining authorized turns. Reject to stop the agent without changing the file.";
   const hasTurns = agent.turn < agent.maxTurns;
+  const canRevise = () => hasTurns && state.current?.modelAttemptsRemaining!==0;
   const status = el("p","","review-status");
   status.setAttribute("role","status");
   const error = el("p","",answer ? "agent-review-error" : "agent-review-error workspace-error");
@@ -624,9 +520,10 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
   editorActions.append(back,send);
   editor.append(label,guidance,validation,editorActions);
   panel.append(el("p",description,"model-guidance"));
-  if (!hasTurns) panel.append(el("p","No model turns remain. Revision is unavailable.","model-guidance"));
+  const revisionLimit = el("p","","model-guidance");
+  panel.append(revisionLimit);
   panel.append(status,error,editor,actions);
-  const key = modelKey(run.id,task.id);
+  const key = modelKey(runId,task.id);
   let invalidFeedback = feedbackProblem("");
   const attemptForReview = () => {
     const attempt = agentReviewAttempts.get(key);
@@ -638,7 +535,7 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
     const busy = agentReviewAttempts.get(key)?.status==="busy";
     const uncertain = attempt?.status==="uncertain" ? attempt : undefined;
     const recorded = attempt?.status==="recorded";
-    const blocked = !safeSequence(model.seq) || !modelIsCurrent(run.id,task.id,model,phase) || busy || recorded;
+    const blocked = !safeSequence(model.seq) || !modelIsCurrent(runId,task.id,model,phase) || busy || recorded;
     const locked = busy || !!uncertain || recorded;
     if (locked && attempt?.feedback!==undefined) {
       editor.hidden = false;
@@ -652,15 +549,19 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
     approve.hidden = reject.hidden = revise.hidden = !editor.hidden;
     approve.setAttribute("aria-disabled",String(blocked || (!!uncertain && uncertain.decision!==primary)));
     reject.setAttribute("aria-disabled",String(blocked || (!!uncertain && uncertain.decision!=="reject")));
-    revise.setAttribute("aria-disabled",String(blocked || !!uncertain || !hasTurns));
+    revise.setAttribute("aria-disabled",String(blocked || !!uncertain || !canRevise()));
     back.setAttribute("aria-disabled",String(locked));
-    send.setAttribute("aria-disabled",String(blocked || !hasTurns || !!invalidFeedback || (!!uncertain && uncertain.decision!=="revise")));
+    send.setAttribute("aria-disabled",String(blocked || !canRevise() || !!invalidFeedback || (!!uncertain && uncertain.decision!=="revise")));
     approve.textContent = uncertain?.decision===primary ? `Resend same ${answer ? "acceptance" : "approval"}` : approveLabel;
     reject.textContent = uncertain?.decision==="reject" ? "Resend same rejection" : rejectLabel;
     send.textContent = uncertain?.decision==="revise" ? "Resend same feedback" : "Return with feedback";
     reload.hidden = state.runRead!=="unavailable" && !uncertain && !recorded;
     reload.disabled = busy;
     actions.hidden = editor.hidden===false && reload.hidden;
+    const limit = !hasTurns ? "No model turns remain. Revision is unavailable."
+      : !canRevise() ? "No model attempts remain for this run. Revision is unavailable." : "";
+    revisionLimit.hidden = !limit;
+    if (revisionLimit.textContent!==limit) revisionLimit.textContent = limit;
     const message = busy ? `Submitting ${answer ? "answer review" : "workspace decision"}…`
       : state.runRead==="loading" ? `Checking the current ${answer ? "review" : "proposal"}…`
       : recorded ? "Decision accepted. Refresh to see the recorded outcome."
@@ -674,13 +575,13 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
 
   async function submit(decision: AgentReviewAttempt["decision"]) {
     const prior = attemptForReview();
-    if (!safeSequence(model.seq) || !modelIsCurrent(run.id,task.id,model,phase) ||
+    if (!safeSequence(model.seq) || !modelIsCurrent(runId,task.id,model,phase) ||
         agentReviewAttempts.get(key)?.status==="busy" || prior?.status==="recorded") return;
     const retry = prior?.status==="uncertain" ? prior : undefined;
     if (retry && retry.decision!==decision) return;
     if (decision==="revise" ? editor.hidden : !editor.hidden) return;
     const text = decision==="revise" ? retry?.feedback ?? feedback.value : undefined;
-    if (text!==undefined && (!hasTurns || feedbackProblem(text))) return;
+    if (text!==undefined && (!canRevise() || feedbackProblem(text))) return;
     const attempt: AgentReviewAttempt = {
       phase,seq:model.seq,decision,feedback:text,commandId:retry?.commandId ?? crypto.randomUUID(),status:"busy",
     };
@@ -688,15 +589,15 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
     update();
     try {
       const reloaded = decision==="approve" || (decision==="reject" && phase==="workspace")
-        ? await decideWorkspace(run.id,task.id,model,decision,attempt.commandId)
-        : await reviewAgent(run.id,task.id,model,phase,decision,attempt.commandId,attempt.feedback);
+        ? await decideWorkspace(runId,task.id,model,decision,attempt.commandId)
+        : await reviewAgent(runId,task.id,model,phase,decision,attempt.commandId,attempt.feedback);
       attempt.status = "recorded";
       if (!reloaded) attempt.error = "The console could not reload the run.";
     } catch (err) {
       attempt.status = retry || err instanceof UnconfirmedWorkspace || err instanceof UnconfirmedAgentReview ? "uncertain" : "refused";
       attempt.error = err instanceof Error ? err.message : "Could not submit the decision.";
     } finally {
-      if (state.current?.id===run.id && state.runRead==="ready" &&
+      if (state.current?.id===runId && state.runRead==="ready" &&
           !state.current.tasks.some(view => view.id===task.id && view.phase===phase && view.model?.seq===model.seq)) {
         agentReviewAttempts.delete(key);
         if (attempt.status==="refused") notice(Error(attempt.error));
@@ -728,27 +629,8 @@ function agentReviewCard(run: Run, task: Task, model: ModelProposal, checkpoint:
     update();
   };
   send.onclick = () => submit("revise");
-  reload.onclick = () => { void select(run.id).catch(notice); };
+  reload.onclick = () => { void select(runId).catch(notice); };
   return {panel,update,review:{model,phase}};
-}
-
-function agentObservation({tool,input,result,feedback}: Observation) {
-  if (feedback!==undefined) {
-    const evidence = el("dl","","agent-observation agent-revision");
-    if (tool==="answer") {
-      evidenceField(evidence,"Answer draft (not accepted)",modelPrompt(input,"Exact returned answer draft",false),true);
-    } else {
-      evidenceField(evidence,"Workspace tool (not applied)",literalCode(tool),true);
-      evidenceField(evidence,"Proposed tool input",modelPrompt(input,"Exact proposed tool input",false),true);
-    }
-    evidenceField(evidence,"Submitted feedback",modelPrompt(feedback,"Exact submitted feedback",false),true);
-    return evidence;
-  }
-  const evidence = el("dl","","agent-observation");
-  evidenceField(evidence,"Tool",el("code",tool),true);
-  evidenceField(evidence,"Input",modelPrompt(input,"Exact tool input",false),true);
-  evidenceField(evidence,"Result",modelPrompt(result,"Recorded tool result",false),true);
-  return evidence;
 }
 
 function agentHistory({history}: AgentPreview) {
@@ -764,8 +646,6 @@ function agentHistory({history}: AgentPreview) {
   section.append(el("h5",title),list);
   return section;
 }
-
-const agentPromptTitle = (turn: number) => `Exact prompt for turn ${turn}`;
 
 function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   const panel = el("section","","task-model");
@@ -792,6 +672,18 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   const history = agent && agentHistory(agent);
   if (history) panel.append(history);
   if (!awaiting) return {panel};
+  const input = run.createdEvent.payload.input;
+  if (run.planId === "chat" && task.id === run.id && input && typeof input === "object" &&
+      "chat" in input && typeof input.chat === "string" && /^[a-f0-9]{64}$/.test(input.chat)) {
+    panel.append(el("p","Conversation requests are authorized in Conversations. This execution is available here for inspection only.","model-guidance"));
+    return {panel};
+  }
+  if (run.modelAttemptsRemaining!==undefined) {
+    panel.append(el("p",`Remaining model attempts for this run: ${run.modelAttemptsRemaining}`,"model-guidance"));
+  }
+  if (run.outputTokensRemaining!==undefined) {
+    panel.append(el("p",`Output tokens available to reserve across this run: ${run.outputTokensRemaining}`,"model-guidance"));
+  }
   const preview = el("div","","model-preview");
   const status = el("p","","model-guidance");
   status.setAttribute("role","status");
@@ -814,7 +706,7 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   let visibleAccount: ModelAccount | undefined;
   let approvedAccount: ModelAccount | undefined;
   review.onclick = () => {
-    if (approvedAccount && !review.disabled) confirmModel(run,task,model,approvedAccount);
+    if (approvedAccount && !review.disabled) void confirmModel(run,task,model,approvedAccount).catch(notice);
   };
   actions.append(reload,load,review);
   panel.append(preview,status,actions);
@@ -871,236 +763,7 @@ function modelCard(run: Run, task: Task, model: ModelProposal): ModelCard {
   }};
 }
 
-function recordedText(label: string, render: () => HTMLElement) {
-  const details = el("details","","model-output-history");
-  details.append(el("summary",label));
-  details.ontoggle = () => {
-    if (details.open && details.childElementCount===1) details.append(render());
-  };
-  return details;
-}
-
-function describe(run: Run, entry: Entry): [title: string, detail: string | string[], prompt?: string] {
-  const {type,payload:p} = entry;
-  switch (type) {
-    case "run.created":
-      return p.connector
-        ? ["Webhook accepted", [`${adapterNames[p.connector.adapter]} / ${p.connector.source} · ${p.connector.event}`, `Delivery: ${p.commandId}`]]
-        : ["Run started", `Submitted by ${p.actor}`];
-    case "step.completed": return ["Branch evaluated", `${p.stepId} → ${p.next}`];
-    case "approval.requested": return ["Approval requested", p.stepId, p.prompt];
-    case "approval.decided": return [p.decision==="approve"?"Approved":"Rejected",`Decision by ${p.actor}`];
-    case "run.completed": return ["Run completed", `Reached ${p.stepId}`];
-    case "run.rejected": return ["Run rejected","Stopped at the review step."];
-    case "run.failed": return ["Run failed",p.error];
-    case "task.transition":
-      const subject = p.taskId===run.id ? "Run" : "Task";
-      const cleanup = p.to.state==="completing" && "Waiting for owned children before settling.";
-      switch (p.kind) {
-        case "branch": return ["Branch evaluated", `${p.from.stepId} → ${p.to.stepId}`];
-        case "approval.requested": return ["Approval requested",p.from.stepId,p.prompt];
-        case "approval.decided": {
-          const detail = [`Decision by ${p.actor}`];
-          if (cleanup) detail.push(cleanup);
-          return [p.decision==="approve"?"Approved":"Rejected",detail];
-        }
-        case "completed": return [`${subject} completed`, `Reached ${p.to.stepId}`];
-        case "rejected": return [`${subject} rejected`, `Stopped at ${p.to.stepId}`];
-        case "failed": {
-          const detail = [p.error ?? `Stopped at ${p.to.stepId}`];
-          if (cleanup) detail.push(cleanup);
-          return [`${subject} failed`,detail];
-        }
-        case "task.completing": {
-          const detail = ["Waiting for owned children to settle."];
-          if (p.outcome) detail.push(`Planned outcome: ${labels[p.outcome]}`);
-          if (p.actor) detail.push(`Requested by ${p.actor}`);
-          if (p.join && p.children) detail.push(`${joinLabels[p.join]} · ${p.children.join(", ")}`);
-          if (p.winnerId) detail.push(`Winner: ${p.winnerId}`);
-          return [p.outcome==="cancelled" && p.actor ? "Cancellation requested" : `${subject} completing`,detail];
-        }
-        case "task.cancelled":
-          return [`${subject} cancelled`, p.actor ? `Cancelled by ${p.actor} at ${p.to.stepId}` : `Stopped at ${p.to.stepId}`];
-        case "parallel.spawn":
-          return ["Parallel tasks spawned", [`${p.from.stepId} · Join: ${joinLabels[p.join]}`, `Tasks: ${p.children.join(", ")}`]];
-        case "parallel.join": {
-          const detail = [`${joinLabels[p.join]} · ${p.children.join(", ")}`];
-          if (p.winnerId) detail.push(`Winner: ${p.winnerId}`);
-          if (p.outcome) detail.push(`Outcome: ${labels[p.outcome]}`);
-          if (p.from.stepId!==p.to.stepId) detail.push(`${p.from.stepId} → ${p.to.stepId}`);
-          if (cleanup) detail.push(cleanup);
-          return ["Parallel join resolved",detail];
-        }
-        case "signal.received": {
-          const {name,key,version,digest,actor,commandId,receivedAt,event,parentId} = p.signal;
-          if (event) return ["Callback received", [
-            `${event} · ${actor}`, `Delivery: ${commandId} · Parent: ${parentId}`,
-            `Signal: ${name} · Key: ${key} · v${version}`, `Received at ${receivedAt}`, `Value digest: ${digest}`,
-          ]];
-          return ["Signal received", [
-            `Signal: ${name}`, `Key: ${key}`, `Received at ${receivedAt} from ${actor}`,
-            `Value digest: ${digest}`, `Command: ${commandId} · v${version}`,
-          ]];
-        }
-        case "signal.sleeping": {
-          const {name,key,until} = p.wait;
-          const detail = [`Signal: ${name}`, `Key: ${key}`];
-          if (until !== undefined) detail.push(`Deadline: ${until}`);
-          return ["Signal wait started", detail];
-        }
-        case "signal.consumed":
-          return ["Signal consumed", `Receipt #${p.receiptSeq} · ${p.from.stepId} → ${p.to.stepId}`];
-        case "signal.timeout":
-          return ["Signal timed out", [`Expired at ${p.expiredAt}`, `${p.from.stepId} → ${p.to.stepId}`]];
-        case "review.requested":
-          return ["Effect review requested", `${p.review.action} · Policy ${p.review.policyVersion}`];
-        case "review.invalidated":
-          return ["Effect review refreshed", `${p.review.action} · The previous review is no longer valid.`];
-        case "review.edited":
-          return ["Effect proposal edited", `${p.review.action} · Edited by ${p.actor} · Fresh approval required`];
-        case "review.decided": {
-          const seq = p.review.approvalSeq;
-          const decision = p.decision==="approve" ? "approved" : "rejected";
-          const detail = [`${p.review.action} · ${decision} by ${p.actor}`];
-          if (safeSequence(seq)) detail.push(`Proposal #${seq}`);
-          if (cleanup) detail.push(cleanup);
-          return [`Effect ${decision}`,detail];
-        }
-        case "effect.intent": {
-          const detail = [
-            `${p.effect.action} · ${p.effect.target.strategy} · Intent #${entry.seq}`,
-            `Receiver: ${p.effect.target.url} · Recorded at ${p.effect.createdAt}`,
-          ];
-          if (p.approvalSeq!==undefined && safeSequence(p.approvalSeq)) detail.push(`Authorized by effect review #${p.approvalSeq}`);
-          return ["Effect intent recorded",detail];
-        }
-        case "effect.accepted": {
-          const detail = [`${p.effect.action} · Intent #${p.intentSeq}`];
-          if (p.from.stepId!==p.to.stepId) detail.push(`${p.from.stepId} → ${p.to.stepId}`);
-          if (cleanup) detail.push(cleanup);
-          return ["Effect acceptance confirmed",detail];
-        }
-        case "effect.uncertain":
-          return ["Effect outcome uncertain",[
-            `${p.effect.action} · Intent #${p.intentSeq}`,
-            "Receiver acceptance could not be confirmed. Operator resolution required.",
-          ]];
-        case "effect.resolved": {
-          const detail = [
-            `${p.effect.action} · Intent #${p.intentSeq}`,
-            `Recorded by ${p.actor} · Command: ${p.commandId}`,
-          ];
-          if (p.from.stepId!==p.to.stepId) detail.push(`${p.from.stepId} → ${p.to.stepId}`);
-          if (cleanup) detail.push(cleanup);
-          return [`Effect marked ${resolutionChoices[p.resolution]}`,detail];
-        }
-        case "model.requested":
-          return ["Model authorization requested",p.from.stepId,p.prompt];
-        case "model.intent":
-          return ["Model intent recorded",`Authorized by ${p.actor} · Proposal #${p.model.seq}`];
-        case "model.completed":
-          return ["Model output recorded",`Intent #${p.intentSeq} · ${p.from.stepId} → ${p.to.stepId}`];
-        case "model.paused":
-          return ["Model request paused",p.error];
-        case "model.uncertain":
-          return ["Model outcome uncertain",[`Intent #${p.intentSeq}`,p.error]];
-        case "agent.requested":
-          return ["Agent authorization requested",p.from.stepId,p.prompt];
-        case "agent.intent": {
-          const detail = [`Turn ${p.turn} of ${p.model.maxTurns}`];
-          if (p.actor) detail.push(`Authorized by ${p.actor} · Proposal #${p.model.seq}`);
-          return ["Agent turn intent recorded",detail];
-        }
-        case "agent.proposed":
-          return [`Workspace ${p.proposal.check ? "check" : "edit"} proposed`, `Turn ${p.turn} · Workspace: ${p.workspace}`];
-        case "agent.approved":
-        case "agent.rejected": {
-          const approved = p.kind==="agent.approved";
-          const detail = [`${approved ? "Approved" : "Rejected"} by ${p.actor}`];
-          if (safeSequence(p.approvalSeq)) detail.push(`Proposal #${p.approvalSeq}`);
-          if (cleanup) detail.push(cleanup);
-          return [approved ? "Workspace operation approved" : "Workspace operation rejected",detail];
-        }
-        case "agent.observed": {
-          const {tool} = p.observation;
-          const title = tool==="edit_file" ? "Workspace edit applied"
-            : tool==="run_check" ? `Workspace ${p.observation.result==="check passed" ? "check passed" : "check failed"}`
-            : "Agent tool observation recorded";
-          const source = p.intentSeq ? ` · Intent #${p.intentSeq}` : "";
-          return [title,`Turn ${p.turn}${source}`];
-        }
-        case "agent.completed":
-          return ["Agent final answer recorded",`Turn ${p.turn} · Intent #${p.intentSeq} · ${p.from.stepId} → ${p.to.stepId}`];
-        case "agent.drafted":
-          return ["Agent answer draft ready for review",`Turn ${p.turn} · Intent #${p.intentSeq} · Not published`];
-        case "agent.accepted":
-        case "agent.declined":
-        case "agent.revised": {
-          const detail = [`Turn ${p.turn} · Decision by ${p.actor}`];
-          if (safeSequence(p.approvalSeq)) detail.push(`Review #${p.approvalSeq}`);
-          if (cleanup) detail.push(cleanup);
-          if (p.kind==="agent.accepted") {
-            detail.push(`${p.from.stepId} → ${p.to.stepId}`);
-            return ["Agent final answer accepted",detail];
-          }
-          if (p.kind==="agent.declined") return ["Agent answer draft rejected",detail];
-          detail.push("Another model request requires separate authorization.");
-          return [p.from.phase==="answer" ? "Answer draft returned without publishing" : "Workspace proposal returned without applying",detail];
-        }
-        case "agent.failed": {
-          const title = p.modelFailure==="workspace_unconfirmed" ? "Workspace outcome uncertain"
-            : p.modelFailure==="workspace_denied" ? "Workspace access stopped" : "Agent stopped";
-          return [title,[`Turn ${p.turn}`,p.error]];
-        }
-        case "agent.paused":
-          return ["Agent paused",[`Turn ${p.turn}`,p.error]];
-        case "agent.uncertain":
-          return ["Agent turn outcome uncertain",[`Turn ${p.turn}`,p.error]];
-      }
-  }
-}
-
-function eventTone(entry: Entry) {
-  switch (entry.type) {
-    case "approval.requested": return "pending";
-    case "approval.decided": return entry.payload.decision==="reject" ? "rejected" : "";
-    case "run.rejected": return "rejected";
-    case "run.failed": return "failed";
-    case "run.completed": return "completed";
-    case "task.transition": {
-      const p = entry.payload;
-      if (p.kind==="signal.timeout") return "pending";
-      if (p.kind==="signal.received") return "waiting";
-      if (p.kind==="approval.decided" && p.decision==="reject") return "rejected";
-      if (p.kind==="review.decided" && p.decision==="reject") return "rejected";
-      if (p.kind==="agent.rejected" || p.kind==="agent.declined") return "rejected";
-      if (p.kind==="agent.approved") return "waiting";
-      if (p.kind==="agent.accepted") return "completed";
-      if (p.kind==="agent.proposed" || p.kind==="agent.drafted" || p.kind==="agent.revised") return "pending";
-      if (p.kind==="failed") return "failed";
-      if (p.kind==="effect.resolved") return p.resolution==="applied" ? "completed" : "failed";
-      if (p.kind==="effect.accepted") return "completed";
-      if (p.kind==="agent.observed" && p.observation.tool==="run_check" && p.observation.result==="check failed") return "failed";
-      if (p.kind==="model.completed" || p.kind==="agent.completed" || p.kind==="agent.observed") return "completed";
-      if (p.kind==="agent.failed") return "failed";
-      if (p.kind==="model.requested" || p.kind==="model.paused" || p.kind==="model.uncertain"
-        || p.kind==="agent.requested" || p.kind==="agent.paused" || p.kind==="agent.uncertain") return "pending";
-      if (p.to.state==="waiting") return p.to.phase==="approval" || p.to.phase==="review" || p.to.phase==="reconcile" ? "pending" : "waiting";
-      return p.to.state==="pending" ? "" : p.to.state;
-    }
-    default: return "";
-  }
-}
-
-function sectionHeading(title: string, note: string, id: string) {
-  const heading = el("div","","section-heading");
-  const label = el("h2",title);
-  label.id = id;
-  heading.append(label,el("span",note));
-  return heading;
-}
-
-function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: ReadonlyMap<string,ModelCard>, agentOutputs: ReadonlySet<string>) {
+function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: ReadonlyMap<string,ModelCard>) {
   const tasks = new Map(run.tasks.map(task => [task.id,task]));
   const owned = new Map<string,Task[]>();
   for (const task of run.tasks) {
@@ -1163,7 +826,7 @@ function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: Reado
     if (model) card.append(model.panel);
     if (task.output!==undefined) {
       const output = el("section","","model-output");
-      const agentOutput = agentOutputs.has(task.id);
+      const agentOutput = task.outputKind==="agent";
       const label = el("h4",agentOutput ? "Agent final answer" : "Model output");
       label.id = `model-output-${task.id}`;
       output.setAttribute("aria-labelledby",label.id);
@@ -1178,6 +841,7 @@ function taskTree(run: Run, cards: ReadonlyMap<string,ReviewCard>, models: Reado
       cancel.dataset.focusKey = `cancel-${task.id}`;
       cancel.dataset.taskId = task.id;
       cancel.onclick = () => confirmCancellation(run,task);
+      if (run.planId !== "chat" || task.phase !== "model") actions.append(signalButton(run,task));
       actions.append(cancel);
       card.append(actions);
     }
@@ -1201,6 +865,7 @@ class RunDetail extends HTMLElement {
   #runId?: string;
   #cards = new Map<string,ReviewCard>();
   #models = new Map<string,ModelCard>();
+  #timeline?: Timeline;
 
   updateReviewControls() {
     for (const card of this.#cards.values()) card.update();
@@ -1215,6 +880,8 @@ class RunDetail extends HTMLElement {
       this.#runId = undefined;
       this.#cards.clear();
       this.#models.clear();
+      this.#timeline?.dispose();
+      this.#timeline = undefined;
       this.replaceChildren(el("small","WORKFLOWS"),el("h1","No runs yet"),el("p","Choose New run to submit a workflow and inspect its decisions here."));
       return;
     }
@@ -1225,10 +892,14 @@ class RunDetail extends HTMLElement {
     if (this.#runId!==run.id) {
       this.#cards.clear();
       this.#models.clear();
+      this.#timeline?.dispose();
+      this.#timeline = undefined;
     }
     this.#runId = run.id;
     const head = el("div","","heading");
-    head.append(el("h1",run.planId),runBadge(run,run));
+    const title = el("h1",run.planId);
+    title.tabIndex = -1;
+    head.append(title,runBadge(run,run));
     if (run.connector) {
       const {adapter,source,event} = run.connector;
       const line = el("div","","trigger");
@@ -1238,7 +909,7 @@ class RunDetail extends HTMLElement {
 
     const cards = new Map<string,ReviewCard>();
     const models = new Map<string,ModelCard>();
-    const open = new Map<number,{taskId: string; heading: string; label: string}>();
+    const open = new Map<number,EventLink>();
     for (const task of run.tasks) {
       const taskId = task.id;
       const key = modelKey(run.id,taskId);
@@ -1259,7 +930,7 @@ class RunDetail extends HTMLElement {
       if (task.model && (task.phase==="workspace" || task.phase==="apply" || task.phase==="answer")) {
         const previous = this.#models.get(taskId);
         const card = previous?.review?.phase===task.phase && sameModel(previous.review.model,task.model)
-          ? previous : agentReviewCard(run,task,task.model,task.phase);
+          ? previous : agentReviewCard(run.id,task,task.model,task.phase);
         card.update?.();
         models.set(taskId,card);
         if (task.phase!=="apply" && safeSequence(task.model.seq)) {
@@ -1294,72 +965,17 @@ class RunDetail extends HTMLElement {
     const execution = el("section","","execution");
     execution.setAttribute("aria-labelledby","task-hierarchy");
     const settled = run.tasks.reduce((count,task) => count+Number(terminal(task)),0);
-    const agentOutputs = new Set<string>();
     execution.append(sectionHeading("Task hierarchy",`${settled} / ${run.tasks.length} settled`,"task-hierarchy"));
 
-    const timeline = el("ol","","timeline");
-    timeline.setAttribute("role","list");
-    for (const entry of run.events) {
-      const [title,detail,prompt] = describe(run,entry);
-      const taskId = entry.type==="task.transition" ? entry.payload.taskId : run.id;
-      const row = el("li","",`event ${eventTone(entry)}`);
-      const seq = el("code",String(entry.seq).padStart(2,"0"),"event-seq");
-      seq.ariaLabel = `Event ${entry.seq}`;
-      const summary = el("div","","event-head");
-      summary.append(el("b",title),el("span",taskName(run,taskId),"event-task"));
-      row.append(seq,summary);
-      for (const line of typeof detail==="string" ? [detail] : detail) row.append(el("p",line));
-      const transition = entry.type==="task.transition" ? entry.payload : undefined;
-      const proposal = transition?.kind==="review.requested" || transition?.kind==="review.edited" || transition?.kind==="review.invalidated"
-        ? transition.review : undefined;
-      const modelEvent = transition?.kind==="model.requested" || transition?.kind==="model.paused" || transition?.kind==="model.uncertain"
-        || transition?.kind==="agent.requested" || transition?.kind==="agent.paused" || transition?.kind==="agent.uncertain";
-      const workspaceEvent = transition?.kind==="agent.proposed" ? transition : undefined;
-      const draftEvent = transition?.kind==="agent.drafted" ? transition : undefined;
-      const linkSeq = transition?.kind==="effect.uncertain" ? transition.intentSeq
-        : modelEvent || workspaceEvent || draftEvent || transition?.kind==="agent.revised" || proposal
-          || entry.type==="approval.requested" || transition?.kind==="approval.requested" ? entry.seq : undefined;
-      const active = linkSeq===undefined ? undefined : open.get(linkSeq);
-      if (active) {
-        const link = el("a",transition?.kind==="agent.revised" ? "Open agent continuation" : active.label,"event-link");
-        link.href = `#${active.heading}`;
-        link.dataset.focusKey = `review-link-${entry.seq}`;
-        link.dataset.taskId = active.taskId;
-        link.onclick = event => {
-          event.preventDefault();
-          document.getElementById(active.heading)?.focus();
-        };
-        row.append(link);
-      } else if (proposal) {
-        row.append(historicalReview(proposal));
-      } else if (workspaceEvent) {
-        row.append(recordedText("View exact workspace proposal",() => workspaceEvidence(workspaceEvent.workspace,workspaceEvent.proposal)));
-      } else if (draftEvent) {
-        row.append(recordedText("View exact draft",() => modelPrompt(draftEvent.output,"Exact answer draft",false)));
-      } else if (transition?.kind==="agent.accepted") {
-        agentOutputs.add(taskId);
-      } else if (transition?.kind==="model.completed") {
-        agentOutputs.delete(taskId);
-        row.append(recordedText("View recorded output",() => modelText(transition.output,"Recorded model output")));
-      } else if (transition?.kind==="agent.completed") {
-        agentOutputs.add(taskId);
-        row.append(recordedText("View final answer",() => modelPrompt(transition.output,"Agent final answer",false)));
-      } else if (transition?.kind==="agent.intent") {
-        const title = agentPromptTitle(transition.turn);
-        row.append(recordedText(title,() => modelPrompt(transition.prompt,title)));
-      } else if (transition?.kind==="agent.observed") {
-        row.append(agentObservation(transition.observation));
-      } else if (prompt !== undefined) {
-        row.append(transition?.kind==="model.requested" || transition?.kind==="agent.requested" ? modelPrompt(prompt) : el("p",prompt));
-      }
-      if (transition?.kind==="agent.revised") row.append(agentObservation(transition.observation));
-      timeline.append(row);
+    execution.append(taskTree(run,cards,models));
+    if (this.#timeline) {
+      this.children[1].replaceWith(head);
+      this.children[2].replaceWith(execution);
+      this.#timeline.update(run,open);
+    } else {
+      this.#timeline = new Timeline(run,open);
+      this.replaceChildren(el("small",`RUN  /  ${short(run)}`),head,execution,this.#timeline.element);
     }
-    execution.append(taskTree(run,cards,models,agentOutputs));
-    const journal = el("section","","journal");
-    journal.setAttribute("aria-labelledby","event-timeline");
-    journal.append(sectionHeading("Event timeline",`${run.events.length} committed`,"event-timeline"),timeline);
-    this.replaceChildren(el("small",`RUN  /  ${short(run)}`),head,execution,journal);
     if (focus?.focusKey && focus.taskId) {
       const next = focusByKey(this,focus.focusKey);
       if (next && !next.matches(":disabled")) {
@@ -1389,11 +1005,12 @@ class RunInspector extends HTMLElement {
     this.#runId = run?.id;
     this.replaceChildren();
     if (!run) return;
-    const data = run.events[0].payload;
+    const data = run.createdEvent.payload;
     const meta = el("dl");
     const field = (name: string, value: string) => meta.append(el("dt",name),el("dd",value));
     field("Run ID",run.id);
     field("Started",new Date(run.created).toLocaleString());
+    if (run.executionDeadline) field("Execution deadline",new Date(run.executionDeadline).toLocaleString());
     if (data.connector) {
       field("Source",data.connector.source);
       field("Event",data.connector.event);
@@ -1411,6 +1028,7 @@ customElements.define("run-detail",RunDetail);
 customElements.define("run-inspector",RunInspector);
 
 state.onList = () => get<RunList>("run-list").render();
+get("#run-search").oninput = state.onList;
 state.onRunRead = () => {
   const detail = get<RunDetail>("run-detail");
   detail.updateReviewControls();
@@ -1428,8 +1046,108 @@ state.onConnection = online => { get("#connection").textContent = online ? "Loca
 const accountDialog = get<HTMLDialogElement>("#model-accounts-dialog");
 const catalogRefresh = get<HTMLButtonElement>("#model-catalog-refresh");
 const modelLoginLink = get<HTMLAnchorElement>("#model-login-link");
+const chat = createChat({
+  catalog, refreshCatalog:refreshModelCatalog, modelEvidence,
+  showAccounts:() => accountDialog.showModal(), refreshRuns:refreshWorkspaceRuns,
+});
+const workspace = get("#workspace");
+const workflowsMode = get<HTMLButtonElement>("#workflows-mode");
+const chatMode = get<HTMLButtonElement>("#chat-mode");
+let runJump: {id: string; promise: Promise<void>; focus: boolean} | undefined;
+let taskToFocus: string | undefined;
+let runRefresh: Promise<void> | undefined;
+
+function showMode(conversations: boolean) {
+  workspace.dataset.mode = conversations ? "chat" : "workflows";
+  workflowsMode.setAttribute("aria-pressed",String(!conversations));
+  chatMode.setAttribute("aria-pressed",String(conversations));
+  get("#workflow-nav").hidden = get("run-detail").hidden = get("run-inspector").hidden = conversations;
+  get("#workspace > nav").ariaLabel = conversations ? "Conversations" : "Workflow runs";
+  chat.setActive(conversations);
+}
+
+function focusRun(id: string) {
+  if (workspace.dataset.mode !== "workflows" || state.current?.id !== id) return;
+  const task = taskToFocus;
+  taskToFocus = undefined;
+  let destination: HTMLElement | undefined;
+  if (task) {
+    for (const heading of [reviewHeading,workspaceHeading,answerHeading,effectHeading,modelHeading,taskHeading]) {
+      destination = document.getElementById(heading(task)) ?? undefined;
+      if (destination) break;
+    }
+  }
+  destination ??= get("run-detail h1");
+  destination?.focus({preventScroll:true});
+  destination?.scrollIntoView({block:"start"});
+}
+
+function openWorkflowRun(id: string, focus = false) {
+  if (runJump?.id === id) {
+    runJump.focus ||= focus;
+    return runJump.promise;
+  }
+  const ready = !runJump && state.current?.id === id && state.runRead === "ready";
+  if (ready && !focus) return Promise.resolve();
+  const promise = (ready ? Promise.resolve() : select(id)).then(() => {
+    if (runJump?.promise === promise && runJump.focus) focusRun(id);
+  }).finally(() => {
+    if (runJump?.promise === promise) runJump = undefined;
+  });
+  runJump = {id,promise,focus};
+  return promise;
+}
+
+function refreshWorkspaceRuns() {
+  if (runRefresh) return runRefresh;
+  const control = get("#refresh-runs");
+  control.setAttribute("aria-disabled","true");
+  runRefresh = refresh().then(async () => {
+    if (!state.current && !runJump && state.runs.length && workspace.dataset.mode === "workflows") {
+      await openWorkflowRun(state.runs[0].id);
+    }
+  }).catch(error => { state.onConnection(false); notice(error); }).finally(() => {
+    control.removeAttribute("aria-disabled");
+    runRefresh = undefined;
+  });
+  return runRefresh;
+}
+
+workflowsMode.onclick = () => { showMode(false); void refreshWorkspaceRuns(); };
+chatMode.onclick = () => showMode(true);
+get("#refresh-runs").onclick = () => { void refreshWorkspaceRuns(); };
+document.addEventListener("tuktuk:run", event => {
+  const id: unknown = (event as CustomEvent<string>).detail;
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) return;
+  taskToFocus = undefined;
+  showMode(false);
+  void openWorkflowRun(id,true).catch(notice);
+});
+document.addEventListener("tuktuk:task", event => {
+  const task: unknown = (event as CustomEvent<string>).detail;
+  if (typeof task !== "string") return;
+  taskToFocus = task;
+  if (!runJump && state.current) focusRun(state.current.id);
+});
 get("#model-accounts").onclick = () => accountDialog.showModal();
 get("#model-accounts-close").onclick = () => accountDialog.close();
+const addProvider = get<HTMLButtonElement>("#provider-add");
+const connectPlan = get<HTMLButtonElement>("#chatgpt-connect");
+setupProvider(addProvider, async account => {
+  await refreshModelCatalog();
+  catalog.message = `Saved ${account}. ${catalog.message}`;
+  renderModelCatalog();
+});
+connectPlan.onclick = () => {
+  clearModelLogin();
+  openEnrollment(account => {
+    const others = (catalog.accounts ?? []).filter(other => other.account!==account.account);
+    catalog.accounts = [account,...others];
+    catalog.message = `Connected ${account.account}. Refresh to check other accounts.`;
+    catalog.error = "";
+    renderModelCatalog();
+  });
+};
 catalogRefresh.onclick = () => { void refreshModelCatalog(); };
 accountDialog.onclose = () => {
   if (modelLoginLink.hasAttribute("href")) clearModelLogin();
@@ -1448,6 +1166,7 @@ function clearModelLogin() {
 }
 
 function renderModelCatalog() {
+  addProvider.disabled = connectPlan.disabled = catalog.busy;
   catalogRefresh.setAttribute("aria-disabled",String(catalog.busy));
   get("#model-catalog-status").textContent = catalog.message;
   get("#model-catalog-error").textContent = catalog.error;
@@ -1490,6 +1209,7 @@ function renderModelCatalog() {
   }
   get<RunDetail>("run-detail").updateModelControls();
   updateModelConfirmation();
+  chat.catalogChanged();
 }
 
 async function refreshModelCatalog() {
@@ -1571,9 +1291,15 @@ function updateModelConfirmation() {
   }
 }
 
-function confirmModel(run: Run, task: Task, model: ModelProposal, account: ModelAccount) {
+async function confirmModel(run: Run, task: Task, model: ModelProposal, account: ModelAccount) {
+  if (modelConfirm.open || !modelIsCurrent(run.id,task.id,model)) return;
+  let fromReview = false;
+  if (model.agent && model.binding) {
+    const entry = run.recent.find(entry => entry.seq===model.seq) ?? (await readRunEvents(run.id,model.seq-1,1))[0];
+    fromReview = entry?.type==="task.transition" && entry.payload.kind==="agent.revised";
+  }
+  if (modelConfirm.open || !catalog.accounts?.includes(account) || !modelIsCurrent(run.id,task.id,model)) return;
   const previous = modelAttempts.get(modelKey(run.id,task.id));
-  const fromReview = run.events.some(entry => entry.seq===model.seq && entry.type==="task.transition" && entry.payload.kind==="agent.revised");
   const retry = previous?.seq===model.seq || (!!model.binding && !fromReview);
   modelConfirmation = {runId:run.id,taskId:task.id,model,account};
   modelConfirmationFailed = false;
@@ -1583,7 +1309,7 @@ function confirmModel(run: Run, task: Task, model: ModelProposal, account: Model
   const evidence = get("#model-confirm-evidence");
   const warning = get("#model-confirm-warning");
   if (agent) {
-    const remaining = agent.maxTurns - agent.turn + 1;
+    const remaining = Math.min(agent.maxTurns-agent.turn+1,run.modelAttemptsRemaining ?? agent.maxTurns);
     const calls = `${remaining} model ${remaining===1 ? "call" : "calls"}`;
     title.textContent = retry || fromReview ? "Authorize agent continuation?" : "Authorize bounded agent?";
     const grant = agent.tools.some(tool => Object.hasOwn(workspaceTools,tool)) ? workspaceGrant(account,model.model) : undefined;
@@ -1594,7 +1320,7 @@ function confirmModel(run: Run, task: Task, model: ModelProposal, account: Model
     const finish = agent.reviewFinal
       ? " A final answer is held for review; the workflow continues only if you accept it."
       : " The agent stops when it gives a final answer, reaches its turn limit, is cancelled, or cannot continue.";
-    description.textContent = `Authorize up to ${calls} using only the account and model below. TukTuk starts with the exact prompt shown. The model can use only the listed tools; later prompts include recorded tool input and results.${disclosure}${grant ? " Workspace access is limited to the grant shown. An edit or check pauses the agent for a separate decision." : ""}${finish}`;
+    description.textContent = `Authorize up to ${calls} using only the account and model below. The prompt is shown before any policy redaction. The model can use only the listed tools; later prompts include recorded tool input and results.${disclosure}${grant ? " Workspace access is limited to the grant shown. An edit or check pauses the agent for a separate decision." : ""}${finish}`;
     const promptTitle = agentPromptTitle(agent.turn);
     evidence.replaceChildren(modelEvidence(account,model.model),agentScope(agent),...(grant ? [workspaceScope(grant)] : []),el("h3",promptTitle),modelPrompt(model.prompt,promptTitle));
     const history = hasFeedback && agentHistory(agent);
@@ -1605,7 +1331,7 @@ function confirmModel(run: Run, task: Task, model: ModelProposal, account: Model
     modelConfirmSubmit.textContent = `Authorize up to ${calls}`;
   } else {
     title.textContent = retry ? "Authorize another attempt?" : "Authorize model request?";
-    description.textContent = "Authorize one request to the destination below. Only the exact prompt shown is sent; no tools or workflow input are shared.";
+    description.textContent = "Authorize one request to the destination below. Policy may block or redact the prompt before sending. No tools or workflow input are shared.";
     evidence.replaceChildren(modelEvidence(account,model.model),el("h3","Exact prompt"),modelPrompt(model.prompt));
     warning.textContent = retry
       ? "The previous request may have run. Another attempt may bill you twice. TukTuk will only use the original account access."
@@ -1807,14 +1533,30 @@ const formError = get("#start [role=alert]");
 const submit = get<HTMLButtonElement>("#submit");
 const startInput = get<HTMLTextAreaElement>("#input");
 const cancelStart = get<HTMLButtonElement>("#cancel");
+const planSearch = get<HTMLInputElement>("#plan-search");
+const deliver = get<HTMLButtonElement>("#open-delivery");
+setupDelivery(deliver, id => {
+  dialog.close();
+  void openWorkflowRun(id,true).catch(notice);
+  void refreshWorkspaceRuns();
+});
+let planIDs: string[] = [];
+function filterPlans() {
+  const match = planSearch.value.trim().toLowerCase();
+  const ids = match ? planIDs.filter(id => id.toLowerCase().includes(match)) : planIDs;
+  plans.replaceChildren(...ids.map(id => new Option(id,id)));
+  submit.disabled = !ids.length;
+  formError.textContent = ids.length ? "" : planIDs.length ? "No matching workflows." : "Add a valid JSON plan to your workflows directory first.";
+}
+planSearch.oninput = filterPlans;
 let startAttempt: {planId: string; input: string; commandId: string} | undefined;
 let startUnconfirmed = false;
 get("#new-run").onclick = async () => {
   try {
-    const ids = await request<string[]>("plans");
-    plans.replaceChildren(...ids.map(id => new Option(id,id)));
-    submit.disabled = !ids.length;
-    formError.textContent = ids.length ? "" : "Add a valid JSON plan to your workflows directory first.";
+    planIDs = await request<string[]>("plans");
+    planSearch.value = "";
+    planSearch.hidden = planIDs.length < 2;
+    filterPlans();
     dialog.showModal();
   } catch(error) { notice(error); }
 };
@@ -1824,18 +1566,18 @@ dialog.oncancel = event => {
 };
 dialog.onclose = () => {
   startAttempt = undefined;
-  startUnconfirmed = plans.disabled = startInput.readOnly = false;
+  startUnconfirmed = plans.disabled = planSearch.disabled = deliver.disabled = startInput.readOnly = false;
   submit.textContent = "Start run";
 };
 get<HTMLFormElement>("#start").onsubmit = async event => {
   event.preventDefault();
   if (submit.disabled) return;
   const planId = plans.value;
-  const input = startInput.value;
+  const input = startInput.value.trim() ? startInput.value : "{}";
   if (startAttempt?.planId !== planId || startAttempt.input !== input) {
     startAttempt = {planId,input,commandId:crypto.randomUUID()};
   }
-  submit.disabled = cancelStart.disabled = plans.disabled = startInput.readOnly = true;
+  submit.disabled = cancelStart.disabled = plans.disabled = planSearch.disabled = deliver.disabled = startInput.readOnly = true;
   formError.textContent = "";
   let runId: string;
   try {
@@ -1849,11 +1591,11 @@ get<HTMLFormElement>("#start").onsubmit = async event => {
     return;
   } finally {
     submit.disabled = cancelStart.disabled = false;
-    plans.disabled = startInput.readOnly = startUnconfirmed;
+    plans.disabled = planSearch.disabled = deliver.disabled = startInput.readOnly = startUnconfirmed;
     submit.textContent = startUnconfirmed ? "Retry start" : "Start run";
   }
   dialog.close();
-  const updates = await Promise.allSettled([select(runId),refresh()]);
+  const updates = await Promise.allSettled([openWorkflowRun(runId,true),refresh()]);
   if (updates.some(update => update.status==="rejected")) {
     state.onConnection(false);
     notice(Error(`Run #${runId.slice(0,8)} started, but the console could not refresh. Check Run history when the connection returns.`));
@@ -1895,6 +1637,7 @@ async function setupUI() {
   };
   narrow.onchange = () => { mobileOpen = false; apply(); };
   apply();
+  setupWorkspace(layout,apply);
 }
 
 const login = document.querySelector<HTMLFormElement>("#login")!;
@@ -1913,12 +1656,16 @@ async function init() {
   try {
     await refresh();
     await setupUI();
-    get("#workspace").hidden = false;
-    if (state.runs.length) await select(state.runs[0].id);
+    const latest = state.runs[0];
+    const conversations = !latest || latest.planId === "chat";
+    showMode(conversations);
+    workspace.hidden = false;
+    if (latest && !conversations) void openWorkflowRun(latest.id).catch(notice);
     else state.onRun();
-    setInterval(() => refresh().then(() => {
-      if (!state.current && state.runs.length) return select(state.runs[0].id);
-    }).catch(() => state.onConnection(false)),4000);
+    window.addEventListener("focus",() => { void refreshWorkspaceRuns(); });
+    document.addEventListener("visibilitychange",() => {
+      if (!document.hidden) void refreshWorkspaceRuns();
+    });
   } catch {
     login.hidden = false;
     get("#code").focus();

@@ -23,6 +23,8 @@ trap 'exit 1' HUP INT TERM
 
 fail() { printf 'offline build: %s\n' "$*" >&2; exit 1; }
 
+[ "$(uname -s -m)" = 'Linux x86_64' ] || fail 'qualification requires Linux x86-64'
+
 pin_input() {
     name=$1
     pin=$2
@@ -41,12 +43,10 @@ pin_input typescript-linux-x64.tgz "$5"
 
 build() (
     tree=$work/$1
-    mkdir -p -- "$tree/src" "$tree/ts" "$tree/home" "$tree/tmp"
+    mkdir -p -- "$tree/src" "$tree/home" "$tree/tmp"
     tar --no-same-owner --no-same-permissions -xf "$work/source.tar" -C "$tree/src"
     tar --no-same-owner --no-same-permissions -xzf "$work/go.tar.gz" -C "$tree"
-    tar --no-same-owner --no-same-permissions -xzf "$work/typescript-linux-x64.tgz" -C "$tree/ts"
     go=$tree/go/bin/go
-    tsc=$tree/ts/package/lib/tsc
     cd "$tree/src"
 
     export HOME="$tree/home" TMPDIR="$tree/tmp" GOPATH="$tree/gopath"
@@ -56,13 +56,14 @@ build() (
     export CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1
     "$go" telemetry off
 
-    rm -rf -- internal/web/dist
-    "$tsc" -p web/tsconfig.json
-    cp -- web/index.html web/styles.css web/mark.svg internal/web/dist/
+    # Check the Go graph before using the qualification command or executing the compiler.
     modules=$("$go" list -mod=readonly -m all)
     [ "$modules" = tuktuk ] || fail 'unexpected Go modules in the build graph'
+    "$go" build -mod=readonly -o "$tree/qualify" ./release/qualify
+    "$tree/qualify" offline-web "$work/typescript-linux-x64.tgz"
     "$go" build -mod=readonly -trimpath -buildvcs=false -ldflags=-buildid= \
         -o "$tree/tuktuk" ./cmd/tuktuk
+    "$tree/qualify" artifact "$tree/tuktuk"
 )
 build first
 build second

@@ -2,8 +2,6 @@
 package store
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -13,13 +11,15 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
-	"strings"
 	"syscall"
 
 	"tuktuk/internal/home"
 )
 
-const maxRecord = 2 << 20
+const (
+	maxRecord = 2 << 20
+	zeroHash  = "0000000000000000000000000000000000000000000000000000000000000000"
+)
 
 var runID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
@@ -33,7 +33,7 @@ type Event struct {
 
 func previous(events []Event) string {
 	if len(events) == 0 {
-		return strings.Repeat("0", 64)
+		return zeroHash
 	}
 	return events[len(events)-1].Hash
 }
@@ -54,68 +54,86 @@ func Append(root *os.Root, id string, events []Event, kind string, payload any) 
 }
 
 func appendEvent(root *os.Root, id string, events []Event, kind string, payload any, write func(*os.File, []byte) (int, error), sync func(*os.File) error) (Event, error) {
+	e, _, err := appendReserved(nil, root, id, len(events)+1, previous(events), -1, kind, payload, write, sync)
+	return e, err
+}
+
+func appendReserved(q *Quota, root *os.Root, id string, seq int, prev string, offset int64, kind string, payload any, write func(*os.File, []byte) (int, error), sync func(*os.File) error) (Event, record, error) {
 	if !runID.MatchString(id) || kind == "" {
-		return Event{}, fs.ErrInvalid
+		return Event{}, record{}, fs.ErrInvalid
 	}
 	raw, err := json.Marshal(payload, json.Deterministic(true))
 	if err != nil {
-		return Event{}, err
+		return Event{}, record{}, err
 	}
-	e := Event{len(events) + 1, kind, raw, previous(events), ""}
+	e := Event{seq, kind, raw, prev, ""}
 	if e.Payload.Kind() != '{' {
-		return Event{}, fs.ErrInvalid
+		return Event{}, record{}, fs.ErrInvalid
 	}
 	e.Hash, err = e.hash()
 	if err != nil {
-		return Event{}, err
+		return Event{}, record{}, err
 	}
 	line, err := json.Marshal(e)
 	if err != nil {
-		return Event{}, err
+		return Event{}, record{}, err
 	}
 	if len(line) >= maxRecord {
-		return Event{}, errors.New("event too large")
-	}
-	dir := "runs/" + id
-	flags := os.O_WRONLY | os.O_APPEND | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	if len(events) == 0 {
-		if err := home.Check(root, "runs"); err != nil {
-			return Event{}, err
-		}
-		if err := root.Mkdir(dir, 0700); err != nil {
-			return Event{}, err
-		}
-		flags |= os.O_CREATE | os.O_EXCL
-	} else if err := home.Check(root, dir+"/events.jsonl"); err != nil {
-		return Event{}, err
-	}
-	f, err := root.OpenFile(dir+"/events.jsonl", flags, 0600)
-	if err != nil {
-		return Event{}, err
-	}
-	defer f.Close()
-	if err := regular(f); err != nil {
-		return Event{}, err
+		return Event{}, record{}, errors.New("event too large")
 	}
 	line = append(line, '\n')
+	// A failed write or sync can leave the entire line on disk. Keep its
+	// reservation until recovery can measure the committed prefix.
+	if err := q.Reserve(int64(len(line))); err != nil {
+		return Event{}, record{}, err
+	}
+	if err := writeRecord(root, id, seq == 1, offset, line, write, sync); err != nil {
+		return Event{}, record{}, err
+	}
+	return e, record{offset + int64(len(line)), sha256.Sum256(line)}, nil
+}
+
+func writeRecord(root *os.Root, id string, first bool, offset int64, line []byte, write func(*os.File, []byte) (int, error), sync func(*os.File) error) error {
+	dir := "runs/" + id
+	path := dir + "/events.jsonl"
+	flags := os.O_WRONLY | os.O_APPEND | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	if first {
+		if err := home.Check(root, "runs"); err != nil {
+			return err
+		}
+		if err := root.Mkdir(dir, 0700); err != nil {
+			return err
+		}
+		flags |= os.O_CREATE | os.O_EXCL
+	} else if err := home.Check(root, path); err != nil {
+		return err
+	}
+	f, err := root.OpenFile(path, flags, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := regular(f, offset); err != nil {
+		return err
+	}
 	n, err := write(f, line)
 	if err != nil {
-		return Event{}, err
+		return err
 	}
 	if n != len(line) {
-		return Event{}, io.ErrShortWrite
+		return io.ErrShortWrite
 	}
 	if err := sync(f); err != nil {
-		return Event{}, err
+		return err
 	}
-	if len(events) == 0 {
+	if first {
 		for _, path := range []string{dir, "runs", "."} {
 			if err := syncDir(root, path, sync); err != nil {
-				return Event{}, err
+				return err
 			}
 		}
 	}
-	return e, nil
+	return nil
 }
 
 func syncDir(root *os.Root, path string, sync func(*os.File) error) error {
@@ -127,7 +145,7 @@ func syncDir(root *os.Root, path string, sync func(*os.File) error) error {
 	return sync(d)
 }
 
-func regular(f *os.File) error {
+func regular(f *os.File, size int64) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -135,111 +153,22 @@ func regular(f *os.File) error {
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return errors.New("unsafe journal file")
 	}
+	if size >= 0 && info.Size() != size {
+		return errors.New("journal size differs from committed history")
+	}
 	return nil
 }
 
+// Load materializes journals for callers that need full copies. The engine
+// instead streams each record through Recover.
 func Load(root *os.Root) (map[string][]Event, error) {
-	if err := home.Dir(root, "runs"); err != nil {
-		return nil, err
-	}
-	entries, err := fs.ReadDir(root.FS(), "runs")
+	logs := make(map[string][]Event)
+	err := Recover(root, func(id string, _ *Journal, event Event) error {
+		logs[id] = append(logs[id], event)
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	logs := make(map[string][]Event, len(entries))
-	for _, entry := range entries {
-		id := entry.Name()
-		if !entry.IsDir() || !runID.MatchString(id) {
-			return nil, errors.New("unexpected entry in runs")
-		}
-		events, err := read(root, "runs/"+id+"/events.jsonl")
-		if err != nil {
-			return nil, fmt.Errorf("run %s: %w", id, err)
-		}
-		if len(events) > 0 {
-			if err := syncDir(root, "runs/"+id, (*os.File).Sync); err != nil {
-				return nil, fmt.Errorf("run %s: %w", id, err)
-			}
-			logs[id] = events
-		}
-	}
-	if len(logs) > 0 {
-		for _, path := range []string{"runs", "."} {
-			if err := syncDir(root, path, (*os.File).Sync); err != nil {
-				return nil, err
-			}
-		}
 	}
 	return logs, nil
-}
-
-func read(root *os.Root, path string) ([]Event, error) {
-	if err := home.Check(root, path); err != nil {
-		// A crash between mkdir and the first append can leave an empty directory.
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	f, err := root.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if err := regular(f); err != nil {
-		return nil, err
-	}
-	reader := bufio.NewReader(f)
-	var offset int64
-	var events []Event
-	for {
-		var line []byte
-		for {
-			fragment, err := reader.ReadSlice('\n')
-			if len(line)+len(fragment) > maxRecord {
-				return nil, errors.New("oversized journal record")
-			}
-			if err == nil && len(line) == 0 {
-				line = fragment
-			} else {
-				line = append(line, fragment...)
-			}
-			if err == bufio.ErrBufferFull {
-				continue
-			}
-			if err == io.EOF {
-				if len(line) > 0 {
-					if err := f.Truncate(offset); err != nil {
-						return nil, err
-					}
-				}
-				// A complete final record may have survived a failed sync.
-				// Make the recovered prefix durable before returning it.
-				if offset > 0 || len(line) > 0 {
-					if err := f.Sync(); err != nil {
-						return nil, err
-					}
-				}
-				return events, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			break
-		}
-		var e Event
-		if err := json.Unmarshal(line, &e, json.RejectUnknownMembers(true)); err != nil {
-			return nil, err
-		}
-		hash, err := e.hash()
-		if err != nil {
-			return nil, err
-		}
-		encoded, err := json.Marshal(e)
-		if err != nil || !bytes.Equal(encoded, line[:len(line)-1]) || e.Seq != len(events)+1 || e.Type == "" || e.Payload.Kind() != '{' || e.PrevHash != previous(events) || e.Hash != hash {
-			return nil, fmt.Errorf("invalid record %d", len(events)+1)
-		}
-		events = append(events, e)
-		offset += int64(len(line))
-	}
 }

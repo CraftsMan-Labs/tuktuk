@@ -5,10 +5,9 @@ import (
 	"time"
 
 	"tuktuk/internal/plan"
-	"tuktuk/internal/store"
 )
 
-const maxWorkers = 4
+const maxWorkers = maxActiveWork
 
 type claim struct {
 	task *task
@@ -22,7 +21,7 @@ func (e *Engine) advance(r *run) (View, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e.drainLocked(r)
-	return r.view(0), r.fault
+	return e.commandView(r, r.fault)
 }
 
 func (e *Engine) settle(r *run) error {
@@ -39,21 +38,24 @@ func (e *Engine) drainLocked(r *run) {
 		<-done
 		r.mu.Lock()
 	}
-	if r.fault != nil || r.tasks[0].terminal != 0 {
+	if r.fault != nil || r.tasks[0].Terminal != 0 {
 		return
 	}
 	r.draining = make(chan struct{})
-	for r.fault == nil {
+	for r.fault == nil && e.life.ctx.Err() == nil {
 		if r.legacyRejected {
 			// Only legacy rejection needs this separate record.
 			t := transition{StepID: r.tasks[0].StepID}
-			event, err := store.Append(e.root, r.ID, r.events, "run.rejected", t)
+			event, err := r.history.Append(e.root, r.ID, "run.rejected", t)
 			if err == nil {
 				err = r.apply(event, t)
 			}
 			r.notify(err)
 			r.mu.Unlock()
 			r.mu.Lock()
+			continue
+		}
+		if e.expireLocked(r) {
 			continue
 		}
 		if c, ok := e.ready(r); ok {
@@ -87,8 +89,15 @@ func (e *Engine) ready(r *run) (change, bool) {
 			return c, true
 		}
 	}
+	if r.modelBudgetExhausted() {
+		for _, t := range r.tasks {
+			if r.attemptsExhausted(t) {
+				return r.budgetFailure(t), true
+			}
+		}
+	}
 	for _, t := range r.tasks {
-		if (t.State != "pending" && t.State != "sleeping") || r.blocked(t) {
+		if (t.State != "pending" && t.State != "sleeping") || t.Blocked() {
 			continue
 		}
 		var expiredAt *time.Time
@@ -108,7 +117,7 @@ func (e *Engine) ready(r *run) (change, bool) {
 func (r *run) claimBranches(batch *[maxWorkers]claim) int {
 	n := 0
 	for _, t := range r.tasks {
-		if t.State != "pending" || r.blocked(t) {
+		if t.State != "pending" || t.Blocked() {
 			continue
 		}
 		s := r.plan.Steps[t.StepID]
@@ -126,10 +135,17 @@ func (r *run) claimBranches(batch *[maxWorkers]claim) int {
 
 func (e *Engine) computeBatch(r *run, batch []claim) {
 	compute := func(w claim) {
+		r.mu.Lock()
+		if _, ok := e.taskWorkLocked(r, w.task); !ok {
+			r.mu.Unlock()
+			return
+		}
+		r.mu.Unlock()
 		next, err := w.step.Next(r.input)
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.fault == nil && w.task.Checkpoint == w.from && !r.blocked(w.task) {
+		e.finishTaskWorkLocked(r, w.task)
+		if r.fault == nil && e.life.ctx.Err() == nil && w.task.Checkpoint == w.from && !w.task.Blocked() {
 			e.commit(r, w.task.branch(next, err))
 		}
 	}
@@ -143,4 +159,44 @@ func (e *Engine) computeBatch(r *run, batch []claim) {
 	}
 	compute(batch[0])
 	workers.Wait()
+}
+
+// Only the live drain dispatches adapter work. Resolve outstanding intents
+// before claiming new effects; replay validates the facts without invoking I/O.
+func (e *Engine) dispatchOne(r *run) bool {
+	for _, t := range r.tasks {
+		switch t.Phase {
+		case "effect":
+			s := t.approvedStep(r.plan.Steps[t.StepID])
+			if ctx, ok := e.taskWorkLocked(r, t); ok {
+				e.dispatchLocked(ctx, r, t, s)
+				e.finishTaskWorkLocked(r, t)
+			} else if t.Blocked() {
+				e.commit(r, t.effectResult(s, false))
+			}
+			return true
+		case "apply":
+			e.applyWorkspaceLocked(r, t, r.plan.Steps[t.StepID])
+			return true
+		case "infer":
+			s := r.plan.Steps[t.StepID]
+			if s.Type == "agent" {
+				e.dispatchAgentLocked(r, t, s)
+			} else {
+				e.dispatchModelLocked(r, t, s)
+			}
+			return true
+		case "agent":
+			if !t.Blocked() {
+				e.commit(r, r.nextAgent(t, r.plan.Steps[t.StepID]))
+				return true
+			}
+		case "model":
+			if t.model.agent != nil && !t.Blocked() && t.model.agent.promptTooLarge() {
+				e.commit(r, t.agentFailure(r.plan.Steps[t.StepID], "agent.failed", agentPromptLimit, false))
+				return true
+			}
+		}
+	}
+	return e.claimEffect(r)
 }

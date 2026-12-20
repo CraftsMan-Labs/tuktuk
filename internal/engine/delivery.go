@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"tuktuk/internal/connector"
+	"tuktuk/internal/deployment"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
 )
@@ -27,9 +28,23 @@ func (e *Engine) Deliver(route connector.Route, event connector.Event) (Delivery
 	if err := route.Validate(event); err != nil {
 		return Delivery{}, err
 	}
+	profile, err := deployment.Current()
+	if err != nil || (profile != deployment.Legacy && profile != deployment.Connected) {
+		return Delivery{}, connector.ErrDenied
+	}
+	if !e.beginWork() {
+		return Delivery{}, ErrStopping
+	}
+	defer e.endWork()
 	actor := connectorActorPrefix + route.Source
 	if event.ParentID != "" {
 		return e.deliverCallback(route, event, actor)
+	}
+	scope := policy.SourceScope{Route: route}
+	if !liveAuthorization(policy.AuthenticatedSource(scope), policy.RunStart, policy.StartTarget{
+		Source: route.Source, Adapter: route.Adapter, Plan: route.PlanID, Event: event.Event,
+	}).Permits(0) {
+		return Delivery{}, connector.ErrDenied
 	}
 	return e.deliverStart(route, event, actor)
 }
@@ -77,7 +92,15 @@ func (e *Engine) deliverCallback(route connector.Route, event connector.Event, a
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	result, advance, err := e.receive(r, r.tasks[0], s, hash)
+	scope := policy.SourceScope{Route: *r.Connector, Run: r.ID, Parent: r.startCommandID}
+	t := r.tasks[0]
+	if !liveAuthorization(policy.AuthenticatedSource(scope), policy.SignalDeliver, policy.SignalTarget{
+		TaskRef: policy.TaskRef{Run: r.ID, Task: t.ID, Step: t.StepID},
+		Source:  route.Source, Name: s.Name, Key: s.Key, Event: s.Event, Parent: s.ParentID,
+	}).Permits(0) {
+		return Delivery{}, connector.ErrDenied
+	}
+	result, advance, err := e.receive(r, t, s, hash)
 	if advance {
 		e.drainIntakeLocked(r)
 	}
@@ -103,6 +126,8 @@ func sameRoute(a, b connector.Route) bool {
 
 func restoreConnector(p *plan.Plan, c creation) (*connector.Route, error) {
 	if c.Connector == nil {
+		// Older local callers could record other actor names. Do not
+		// reinterpret those snapshots as source authority.
 		if strings.HasPrefix(c.Actor, connectorActorPrefix) {
 			return nil, errInvalidConnectorSnapshot
 		}
@@ -129,7 +154,7 @@ func restoreConnector(p *plan.Plan, c creation) (*connector.Route, error) {
 }
 
 func (r *run) receiptActorAllowed(t *task, s *signalData) bool {
-	if s.Actor == policy.Operator {
+	if policy.RecordedOperator(s.Actor, policy.SignalDeliver) {
 		return s.Event == "" && s.ParentID == ""
 	}
 	route := r.Connector

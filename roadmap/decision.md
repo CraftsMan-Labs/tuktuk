@@ -45,6 +45,18 @@ I’ll use declarative panels for common widgets, sandboxed browser frames for c
 
 For sharing, I chose a `.tuk` package: a ZIP archive with a versioned manifest and file digests. I can move a workspace to another machine without copying credentials or access grants. The destination verifies the package and decides what to authorize.
 
+## Foundation freeze after milestone 28
+
+I’m freezing the scope of the foundation at [milestone 28](plns/FOUNDATION-26-28.md). I’ll build new capabilities as workflows, inspector packages or external integrations first. A vendor’s API, a team’s review process or a personal UI preference does not belong in the kernel.
+
+I’ll still fix security, correctness, compatibility and measured performance regressions. Before adding a new core capability, I’ll document which existing contract falls short, why the gap affects more than one use case, and the smallest change that closes it. The change must preserve existing grants, replay and client compatibility or include an explicit migration and rollback plan. I’ll require regression tests and compare resource use against the [benchmark](../release/bench/README.md).
+
+### Conversational text
+
+The static text step can’t represent a previous assistant reply without mixing it into the user’s instructions. That affects both interactive chat and workflows that review a conversation. I’ll allow `chat: true` on a model step to interpret its pinned prompt as alternating user and assistant strings, ending with a user. No system roles, new tools or implicit workspace access. Each message passes the same inspection and redaction as a single prompt. The server can pin a two-step chat workflow without writing a prompt into the workflow library. Dispatch still requires the separate, bound model command.
+
+Existing plans and journals retain their meaning. Before rolling back to an older binary, stop the server and preserve the home. Use a verified pre-chat backup in a separate home: older readers reject the new step member. Don’t strip it from a journal or replay the request as plain text.
+
 ## Where I draw the security boundary
 
 I want as few external dependencies as practical, but I won’t write my own cryptography to reach zero. I’ll use the standard library first and apply the same [dependency review](feature-matrix.md#dependency-approval) to build tools, transitive packages and code copied into the repository.

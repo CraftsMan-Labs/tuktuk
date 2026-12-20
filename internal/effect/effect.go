@@ -141,7 +141,12 @@ var transport = &http.Transport{
 
 // Dispatch sends the pinned compact JSON bytes. False means acceptance was not
 // confirmed; it does not imply the receiver did not apply the effect.
-func (r Registry) Dispatch(i Intent, body []byte, recovery bool, now func() time.Time) bool {
+// A verify recovery may resend after a 404 only if reauthorize confirms the
+// grant is still current after the verification exchange.
+func (r Registry) Dispatch(ctx context.Context, i Intent, body []byte, recovery bool, now func() time.Time, reauthorize func() bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	profile, err := deployment.Current()
 	if err != nil || profile == deployment.AirGapped {
 		return false
@@ -176,14 +181,16 @@ func (r Registry) Dispatch(i Intent, body []byte, recovery bool, now func() time
 		}
 	}
 
-	ctx, cancel := context.WithDeadline(context.Background(), started.Add(timeout))
+	ctx, cancel := context.WithDeadline(ctx, started.Add(timeout))
 	defer cancel()
 	if recovery && target.Strategy == "verify" {
 		switch exchange(ctx, http.MethodGet, i, nil) {
 		case http.StatusOK, http.StatusNoContent:
 			return true
 		case http.StatusNotFound:
-			// Authoritative absence permits one POST, within the same time bound.
+			if ctx.Err() != nil || reauthorize == nil || !reauthorize() {
+				return false
+			}
 		default:
 			return false
 		}
@@ -197,6 +204,9 @@ func (r Registry) Dispatch(i Intent, body []byte, recovery bool, now func() time
 }
 
 func exchange(ctx context.Context, method string, i Intent, body []byte) int {
+	if ctx.Err() != nil {
+		return 0
+	}
 	var content io.Reader
 	if method == http.MethodPost {
 		content = bytes.NewReader(body)

@@ -99,6 +99,11 @@ EOF
         journalctl -q --no-pager -n 20 -u "$unit" >&2
         exit 1
     fi
+    if [ "$(systemctl show -p TimeoutStopUSec --value "$unit")" != 30s ] ||
+       [ "$(systemctl show -p KillMode --value "$unit")" != control-group ]; then
+        printf 'unexpected stop policy for %s\n' "$unit" >&2
+        exit 1
+    fi
     pid=$(systemctl show -p MainPID --value "$unit")
     read -r address <"/var/lib/$state/probe-address"
     nsenter --target "$pid" --net -- runuser -u tuktuk -- "$fixture/probe" client "$address"

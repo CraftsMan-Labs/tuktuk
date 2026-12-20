@@ -20,6 +20,7 @@ const (
 	agentInvalidReply modelFailure = "agent_invalid_reply"
 	agentToolDenied   modelFailure = "agent_tool_denied"
 	agentPromptLimit  modelFailure = "agent_prompt_limit"
+	runBudget         modelFailure = "run_budget_exhausted"
 )
 
 type agentState struct {
@@ -130,16 +131,11 @@ func (t *task) agentFailure(s plan.Step, kind string, reason modelFailure, block
 	return c
 }
 
-func (r *run) agentCanInfer(t *task, s plan.Step) bool {
-	actor := t.model.actor
-	return policy.Check(actor, "model:infer", r.ID).Allowed && policy.Check(actor, "model:infer", s.Account).Allowed
-}
-
-func (r *run) nextAgentFailure(t *task, s plan.Step) modelFailure {
+func (t *task) nextAgentFailure() modelFailure {
 	switch {
 	case t.model.agent.promptTooLarge():
 		return agentPromptLimit
-	case !r.agentCanInfer(t, s):
+	case !policy.RecordedOperator(t.model.actor, policy.ModelInfer):
 		return modelUnauthorized
 	default:
 		return ""
@@ -147,7 +143,7 @@ func (r *run) nextAgentFailure(t *task, s plan.Step) modelFailure {
 }
 
 func (r *run) nextAgent(t *task, s plan.Step) change {
-	if failure := r.nextAgentFailure(t, s); failure != "" {
+	if failure := t.nextAgentFailure(); failure != "" {
 		return t.agentFailure(s, "agent.failed", failure, false)
 	}
 	if t.model.recovered {
@@ -171,7 +167,7 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 	if s.Type != "agent" || t.model == nil || t.model.agent == nil {
 		return change{}, false
 	}
-	blocked := r.blocked(t)
+	blocked := t.Blocked()
 	switch t.Phase {
 	case "workspace", "apply":
 		return r.expectedWorkspace(t, s, c)
@@ -192,7 +188,7 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 		if blocked {
 			break
 		}
-		if failure := r.nextAgentFailure(t, s); failure != "" {
+		if failure := t.nextAgentFailure(); failure != "" {
 			return t.agentFailure(s, "agent.failed", failure, false), true
 		}
 		if c.Kind == "agent.intent" {
@@ -240,6 +236,10 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 		case "agent.failed":
 			if !blocked {
 				switch c.ModelReason {
+				case runBudget:
+					if !finalTurn && r.modelBudgetExhausted() {
+						return r.agentLimit(t, s), true
+					}
 				case agentBudget:
 					if finalTurn {
 						return t.agentFailure(s, c.Kind, c.ModelReason, false), true
@@ -253,7 +253,7 @@ func (r *run) expectedAgent(t *task, s plan.Step, c change) (change, bool) {
 						return t.agentFailure(s, c.Kind, c.ModelReason, false), true
 					}
 				case agentInvalidReply, modelBindingChanged, modelUnauthorized, modelUsageLimit,
-					modelNotGranted, modelUnavailable, modelDisabled, modelInspection:
+					modelNotGranted, modelUnavailable, modelDisabled, modelInspection, modelTokenCap:
 					return t.agentFailure(s, c.Kind, c.ModelReason, false), true
 				}
 			}
@@ -307,7 +307,7 @@ func (r *run) installAgent(t *task, seq int, c change) {
 		}
 		if c.Kind != "agent.paused" && (t.Phase == "model" || t.Phase == "agent") {
 			if s := r.plan.Steps[t.StepID]; a.attempts < s.MaxTurns {
-				a.prompt = agent.TurnPrompt(s.Prompt, s.Tools, a.history, a.attempts+1, s.MaxTurns)
+				a.prompt = r.plan.AgentProtocol.TurnPrompt(s.Prompt, s.Tools, a.history, a.attempts+1, s.MaxTurns)
 			}
 		}
 	case "agent.completed":
@@ -318,29 +318,37 @@ func (r *run) installAgent(t *task, seq int, c change) {
 	}
 }
 
+func (r *run) agentLimit(t *task, s plan.Step) change {
+	c := t.agentFailure(s, "agent.failed", runBudget, false)
+	c.Error = r.modelBudgetError()
+	return c
+}
+
 func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 	m := t.model
 	finish := func(kind string, reason modelFailure) {
-		e.commit(r, t.agentFailure(s, kind, reason, r.blocked(t)))
+		e.commit(r, t.agentFailure(s, kind, reason, t.Blocked()))
 	}
 	switch {
 	case m.recovered:
 		// An intent alone does not prove whether a POST reached the provider.
 		finish("agent.uncertain", modelUnconfirmed)
 		return
-	case r.blocked(t):
+	case t.Blocked():
 		finish("agent.paused", modelStopped)
 		return
-	case !r.agentCanInfer(t, s):
-		finish("agent.failed", modelUnauthorized)
+	case !e.modelDispatchPolicy(r, t, s).Allowed:
+		finish("agent.failed", modelScopeFailure())
 		return
 	}
 	text, err := e.inferModelLocked(r, t, s, m.agent.prompt)
 	switch {
+	case err == ErrStopping:
+		return
 	case errors.Is(err, model.ErrUncertain):
 		finish("agent.uncertain", modelFailureReason(err))
 		return
-	case r.blocked(t):
+	case t.Blocked():
 		finish("agent.paused", modelStopped)
 		return
 	case err != nil:
@@ -360,6 +368,8 @@ func (e *Engine) dispatchAgentLocked(r *run, t *task, s plan.Step) {
 		finish("agent.failed", agentToolDenied)
 	case err != nil:
 		finish("agent.failed", agentInvalidReply)
+	case observation != nil && r.modelBudgetExhausted():
+		e.commit(r, r.agentLimit(t, s))
 	case observation != nil && workspace.IsTool(observation.Tool):
 		e.prepareWorkspaceLocked(r, t, s, *observation)
 	case observation != nil:

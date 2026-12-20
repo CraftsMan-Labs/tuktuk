@@ -67,17 +67,25 @@ func TestReload(t *testing.T) {
 			t.Fatal("lost last good version")
 		}
 	}
-	put(t, m, "plugins/notes/manifest.json", strings.Replace(meta, "ui:inspector", "files:read", 1))
-	put(t, m, "plugins/notes/ui.json", panel)
-	m.Reload()
 	archive, err := m.Export("notes")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, err := unpack(archive)
-	if err != nil || s.widget.Text != "<b>new</b>" {
+	if err != nil || !strings.Contains(string(s.ui), "<b>new</b>") {
 		t.Fatal("exported unvalidated files", err)
 	}
+	put(t, m, "plugins/notes/manifest.json", strings.Replace(meta, "ui:inspector", "files:read", 1))
+	put(t, m, "plugins/notes/ui.json", panel)
+	m.Reload()
+	if got, _ := m.Snapshot(); len(got) != 0 {
+		t.Fatal("retained a card whose manifest no longer had matching permissions")
+	}
+	if _, err = m.Export("notes"); err == nil {
+		t.Fatal("exported card after manifest mismatch")
+	}
+	put(t, m, "plugins/notes/manifest.json", meta)
+	m.Reload()
 	put(t, m, registryPath, `{"version":1,"plugins":[]}`)
 	m.Reload()
 	if got, _ := m.Snapshot(); len(got) != 0 {
@@ -85,6 +93,32 @@ func TestReload(t *testing.T) {
 	}
 	if _, err = m.Export("notes"); err == nil {
 		t.Fatal("exported revoked plugin")
+	}
+}
+
+func TestInspectorContractRejectsUnsupportedContributions(t *testing.T) {
+	for _, tc := range []struct{ name, manifest, card string }{
+		{"version", strings.Replace(meta, `"version":1`, `"version":2`, 1), panel},
+		{"scope", strings.Replace(meta, `"ui:inspector"`, `"ui:inspector","files:read"`, 1), panel},
+		{"slot", meta, strings.Replace(panel, `"app.inspector"`, `"session.toolbar"`, 1)},
+		{"action", meta, strings.TrimSuffix(panel, "}") + `,"action":"run"}`},
+		{"null text", meta, strings.Replace(panel, `"original"`, `null`, 1)},
+		{"non-string text", meta, strings.Replace(panel, `"original"`, `["original"]`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := manager(t)
+			if err := home.Dir(m.root, "imports/notes"); err != nil {
+				t.Fatal(err)
+			}
+			put(t, m, "imports/notes/manifest.json", tc.manifest)
+			put(t, m, "imports/notes/ui.json", tc.card)
+			if err := m.Enable("notes"); err == nil {
+				t.Fatal("enabled an invalid contribution")
+			}
+			if _, err := m.Export("notes"); err == nil {
+				t.Fatal("invalid contribution became active")
+			}
+		})
 	}
 }
 
@@ -122,12 +156,11 @@ func TestPackage(t *testing.T) {
 	if err = m.root.Symlink("other", "plugins/notes/ui.json"); err != nil {
 		t.Fatal(err)
 	}
-	m, err = Open(dst.root)
-	if err != nil {
+	if err = m.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := m.Snapshot(); len(got) != 0 {
-		t.Fatal("symlink followed")
+		t.Fatal("retained display after a symlink replaced the card")
 	}
 }
 

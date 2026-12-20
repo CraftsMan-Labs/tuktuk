@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"unicode/utf8"
 )
 
@@ -46,7 +45,7 @@ var (
 	errEditSize   = errors.New("workspace edit would exceed the file size limit")
 	errCanceled   = errors.New("workspace action was canceled")
 	errCheck      = errors.New("workspace check failed")
-	editMu        sync.Mutex
+	editSlot      = make(chan struct{}, 1)
 )
 
 // ErrStale means the approved file digest or checker no longer matches.
@@ -204,7 +203,10 @@ func ValidProposal(tool, input string, p Proposal) bool {
 }
 
 // Prepare reads from workspaces/<grant ID> beneath the opened TukTuk home.
-func Prepare(root *os.Root, g Grant, tool, input string) (result string, p *Proposal, err error) {
+func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (result string, p *Proposal, err error) {
+	if ctx.Err() != nil {
+		return "", nil, errCanceled
+	}
 	if !g.Valid() || !IsTool(tool) || !slices.Contains(g.Tools, tool) {
 		return "", nil, errNotGranted
 	}
@@ -228,10 +230,10 @@ func Prepare(root *os.Root, g Grant, tool, input string) (result string, p *Prop
 	}
 	defer s.root.Close()
 	if tool == search {
-		result, err := searchFiles(s, g.Files, []byte(input))
+		result, err := searchFiles(ctx, s, g.Files, []byte(input))
 		return result, nil, err
 	}
-	data, err := s.read(path, tool == editFile)
+	data, err := s.read(ctx, path, tool == editFile)
 	if err != nil {
 		return "", nil, err
 	}
@@ -268,8 +270,12 @@ func Apply(ctx context.Context, root *os.Root, g Grant, tool, input string, p Pr
 		return "", ErrStale
 	}
 	if tool == editFile {
-		editMu.Lock()
-		defer editMu.Unlock()
+		select {
+		case editSlot <- struct{}{}:
+			defer func() { <-editSlot }()
+		case <-ctx.Done():
+			return "", errCanceled
+		}
 	}
 	if ctx.Err() != nil {
 		return "", errCanceled
@@ -284,7 +290,7 @@ func Apply(ctx context.Context, root *os.Root, g Grant, tool, input string, p Pr
 		return "", err
 	}
 	defer f.close()
-	data, err := f.read(tool == editFile)
+	data, err := f.read(ctx, tool == editFile)
 	if err != nil {
 		return "", err
 	}
@@ -340,10 +346,10 @@ func appendResult(out *strings.Builder, s string) bool {
 	return len(prefix) == len(s) && out.Len() < MaxResultBytes
 }
 
-func searchFiles(s stage, paths []string, needle []byte) (string, error) {
+func searchFiles(ctx context.Context, s stage, paths []string, needle []byte) (string, error) {
 	var out strings.Builder
 	for _, path := range paths {
-		data, err := s.read(path, false)
+		data, err := s.read(ctx, path, false)
 		if err != nil {
 			return "", err
 		}

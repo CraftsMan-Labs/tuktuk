@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"tuktuk/internal/home"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
+	"tuktuk/internal/store"
 	"tuktuk/internal/web"
 )
 
@@ -35,7 +37,12 @@ type api struct {
 	log          *audit.Log
 }
 
-func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.Handler, *engine.Engine, error) {
+type serviceHandler struct {
+	http.Handler
+	watchDone <-chan struct{}
+}
+
+func newHandler(ctx context.Context, root *os.Root, host, secret string) (*serviceHandler, *engine.Engine, error) {
 	profile, err := deployment.Current()
 	if err != nil {
 		return nil, nil, err
@@ -53,37 +60,24 @@ func newHandler(ctx context.Context, root *os.Root, host, secret string) (http.H
 			return nil, nil, err
 		}
 	}
-	e, err := engine.Open(root)
+	e, err := engine.OpenContext(ctx, root)
 	if err != nil {
 		return nil, nil, err
 	}
 	a.engine = e
 	mux := http.NewServeMux()
 	mux.Handle("GET /", web.Handler())
-	mux.HandleFunc("POST /api/login", a.login)
-	mux.HandleFunc("GET /api/plans", a.plans)
-	mux.HandleFunc("GET /api/models", a.audited("model.list", a.models))
-	mux.HandleFunc("POST /api/models/login", a.audited("model.login", a.modelLogin))
-	mux.HandleFunc("POST /api/models/logout", a.audited("model.logout", a.modelLogout))
-	mux.HandleFunc("GET /api/runs", func(w http.ResponseWriter, r *http.Request) { reply(w, e.List(), nil) })
-	mux.HandleFunc("POST /api/runs", a.audited("run.start", a.start))
-	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		v, _, err := e.Snapshot(r.PathValue("id"), 0)
-		reply(w, v, err)
-	})
-	mux.HandleFunc("POST /api/runs/{id}/decision", a.audited("run.decision", a.decide))
-	mux.HandleFunc("POST /api/runs/{id}/review", a.audited("run.review", a.review))
-	mux.HandleFunc("POST /api/runs/{id}/model", a.audited("run.model", a.runModel))
-	mux.HandleFunc("POST /api/runs/{id}/workspace", a.audited("run.workspace", a.workspaceDecision))
-	mux.HandleFunc("POST /api/runs/{id}/agent-review", a.audited("run.agent.review", a.agentReview))
-	mux.HandleFunc("POST /api/runs/{id}/resolve", a.audited("run.resolve", a.resolve))
-	mux.HandleFunc("POST /api/runs/{id}/cancel", a.audited("run.cancel", a.cancel))
-	mux.HandleFunc("POST /api/runs/{id}/signals", a.audited("run.signal", a.requireBearer(a.signal)))
-	mux.HandleFunc("GET /api/runs/{id}/events", a.events)
-	if err := a.ui(ctx, mux); err != nil {
+	mux.HandleFunc("GET "+apiRoot, discoverAPI)
+	a.operatorRoutes(mux, apiRoot)
+	v1 := http.NewServeMux()
+	a.operatorRoutes(v1, apiV1)
+	watchDone, err := a.ui(ctx, mux)
+	if err != nil {
+		e.Stop()
+		e.Wait()
 		return nil, nil, err
 	}
-	return a.secure(mux), e, nil
+	return &serviceHandler{Handler: a.secure(mux, v1), watchDone: watchDone}, e, nil
 }
 
 func same(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
@@ -102,7 +96,7 @@ func (a *api) requireBearer(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (a *api) secure(next http.Handler) http.Handler {
+func (a *api) secure(legacy, v1 http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -113,9 +107,11 @@ func (a *api) secure(next http.Handler) http.Handler {
 			http.Error(w, "invalid host or origin", http.StatusForbidden)
 			return
 		}
+		p := r.URL.Path
+		clean := path.Clean(p)
 		// Hook requests never enter the operator router, including paths
 		// ServeMux would redirect into the hook namespace.
-		if isHookPath(r.URL.Path) || isHookPath(path.Clean(r.URL.Path)) {
+		if isHookPath(p) || isHookPath(clean) {
 			if a.locked() {
 				http.Error(w, "hooks disabled", http.StatusForbidden)
 				return
@@ -129,18 +125,34 @@ func (a *api) secure(next http.Handler) http.Handler {
 			return
 		}
 		bearer := a.hasBearer(r)
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/login" && !bearer {
-			cookie, err := r.Cookie("tuktuk")
-			if err != nil {
-				http.Error(w, "login required", 401)
+		next := legacy
+		login := p == apiRoot+"/login" || p == apiV1+"/login"
+		if isAPIPath(p) || isAPIPath(clean) {
+			versioned := strings.HasPrefix(p, apiRoot+"/v") || strings.HasPrefix(p, apiRoot+"/V")
+			if !canonicalAPIPath(r, clean, p != apiRoot && !versioned) {
+				http.Error(w, "invalid API path", http.StatusBadRequest)
 				return
 			}
-			if _, ok := a.sessions.Load(cookie.Value); !ok {
-				http.Error(w, "login required", 401)
+			switch {
+			case p == apiV1 || strings.HasPrefix(p, apiV1+"/"):
+				next = v1
+			case versioned:
+				http.NotFound(w, r)
 				return
+			}
+			if p != apiRoot && !login && !bearer {
+				cookie, err := r.Cookie("tuktuk")
+				if err != nil {
+					http.Error(w, "login required", http.StatusUnauthorized)
+					return
+				}
+				if _, ok := a.sessions.Load(cookie.Value); !ok {
+					http.Error(w, "login required", http.StatusUnauthorized)
+					return
+				}
 			}
 		}
-		if r.Method != "GET" && r.Method != "HEAD" && (!bearer || r.URL.Path == "/api/login") && len(origins) != 1 {
+		if r.Method != "GET" && r.Method != "HEAD" && (!bearer || login) && len(origins) != 1 {
 			http.Error(w, "origin required", 403)
 			return
 		}
@@ -175,6 +187,9 @@ func decode(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
 }
 
 func reply(w http.ResponseWriter, v any, err error) {
+	// A command can run longer than a socket write. Bound slow readers only
+	// once its response is ready, so they cannot hold shutdown indefinitely.
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err != nil {
 		status := 500
 		switch {
@@ -188,6 +203,10 @@ func reply(w http.ResponseWriter, v any, err error) {
 			status = 409
 		case errors.Is(err, policy.ErrDenied), errors.Is(err, connector.ErrDenied):
 			status = 403
+		case errors.Is(err, store.ErrCapacity):
+			status = http.StatusInsufficientStorage
+		case errors.Is(err, engine.ErrStopping):
+			status = http.StatusServiceUnavailable
 		}
 		http.Error(w, http.StatusText(status), status)
 		return
@@ -234,12 +253,19 @@ func (a *api) plans(w http.ResponseWriter, r *http.Request) {
 	reply(w, ids, nil)
 }
 
+func (a *api) commands(r *http.Request) *engine.Engine {
+	if r.URL.Query().Get("summary") == "1" {
+		return a.engine.WithoutCommandHistory()
+	}
+	return a.engine
+}
+
 func (a *api) start(w http.ResponseWriter, r *http.Request) {
 	var c engine.Start
 	if !decode(w, r, plan.MaxInput+2048, &c) {
 		return
 	}
-	v, err := a.engine.Start(policy.Operator, c)
+	v, err := a.commands(r).Start(policy.Operator, c)
 	reply(w, v, err)
 }
 func (a *api) decide(w http.ResponseWriter, r *http.Request) {
@@ -247,7 +273,7 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, 2048, &c) {
 		return
 	}
-	v, err := a.engine.Decide(policy.Operator, r.PathValue("id"), c)
+	v, err := a.commands(r).Decide(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
 
@@ -256,7 +282,7 @@ func (a *api) review(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, plan.MaxInput+2048, &c) {
 		return
 	}
-	v, err := a.engine.Review(policy.Operator, r.PathValue("id"), c)
+	v, err := a.commands(r).Review(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
 
@@ -265,7 +291,7 @@ func (a *api) resolve(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, 2048, &c) {
 		return
 	}
-	v, err := a.engine.Resolve(policy.Operator, r.PathValue("id"), c)
+	v, err := a.commands(r).Resolve(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
 
@@ -274,7 +300,7 @@ func (a *api) cancel(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, 2048, &c) {
 		return
 	}
-	v, err := a.engine.Cancel(policy.Operator, r.PathValue("id"), c)
+	v, err := a.commands(r).Cancel(policy.Operator, r.PathValue("id"), c)
 	reply(w, v, err)
 }
 
@@ -283,16 +309,56 @@ func (a *api) signal(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, plan.MaxInput+2048, &c) {
 		return
 	}
-	result, run, err := a.engine.Signal(policy.Operator, r.PathValue("id"), c)
+	result, run, err := a.commands(r).Signal(policy.Operator, r.PathValue("id"), c)
 	reply(w, struct {
 		Result engine.SignalResult `json:"result"`
 		Run    engine.View         `json:"run"`
 	}{result, run}, err)
 }
 
+const maxEventPage = 128
+
+func (a *api) snapshot(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		reply(w, nil, engine.ErrInvalid)
+		return
+	}
+	id := r.PathValue("id")
+	if !q.Has("after") && !q.Has("limit") {
+		v, _, err := a.engine.Snapshot(id, 0)
+		reply(w, v, err)
+		return
+	}
+	after, limit := 0, maxEventPage
+	for _, param := range [...]struct {
+		key string
+		dst *int
+	}{{"after", &after}, {"limit", &limit}} {
+		if values, ok := q[param.key]; ok {
+			if len(values) != 1 {
+				reply(w, nil, engine.ErrInvalid)
+				return
+			}
+			*param.dst, err = strconv.Atoi(values[0])
+			if err != nil {
+				reply(w, nil, engine.ErrInvalid)
+				return
+			}
+		}
+	}
+	v, _, err := a.engine.Page(id, after, limit)
+	reply(w, v, err)
+}
+
 func (a *api) events(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["after"]) > 1 {
+		reply(w, nil, engine.ErrInvalid)
+		return
+	}
 	after := 0
-	for _, raw := range []string{r.URL.Query().Get("after"), r.Header.Get("Last-Event-ID")} {
+	for _, raw := range []string{q.Get("after"), r.Header.Get("Last-Event-ID")} {
 		if raw == "" {
 			continue
 		}
@@ -304,15 +370,35 @@ func (a *api) events(w http.ResponseWriter, r *http.Request) {
 		after = max(after, n)
 	}
 	id := r.PathValue("id")
-	view, changed, err := a.engine.Snapshot(id, after)
+	notify := q.Get("notify") == "1"
+	limit := 64
+	if notify {
+		limit = 1
+	}
+	view, changed, err := a.engine.Page(id, after, limit)
 	if err != nil {
 		reply(w, nil, err)
+		return
+	}
+	if notify && view.LastSeq == after && view.Status != "pending" && view.Status != "running" {
+		w.WriteHeader(http.StatusNoContent) // Instruct EventSource not to reconnect.
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	rc := http.NewResponseController(w)
 	for {
+		if r.Context().Err() != nil || (err != nil && view.LastSeq == 0) {
+			return
+		}
 		rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if notify && view.LastSeq > after {
+			// No SSE ID: a reconnect must not supersede the cursor in the URL
+			// until the browser has actually read and applied those events.
+			if _, err := io.WriteString(w, "data: {}\n\n"); err == nil {
+				rc.Flush()
+			}
+			return
+		}
 		for _, event := range view.Events {
 			b, err := json.Marshal(event)
 			if err != nil {
@@ -326,17 +412,19 @@ func (a *api) events(w http.ResponseWriter, r *http.Request) {
 		if err := rc.Flush(); err != nil {
 			return
 		}
-		rc.SetWriteDeadline(time.Time{})
-		// A run can fault after committing more events. Drain the snapshot's
-		// committed suffix before closing the live stream.
-		if err != nil || (view.Status != "pending" && view.Status != "running") {
-			return
+		// Drain committed pages before waiting or closing, even if the run
+		// has since reached a terminal state or faulted on an append.
+		if after == view.LastSeq {
+			if err != nil || (view.Status != "pending" && view.Status != "running") {
+				return
+			}
+			rc.SetWriteDeadline(time.Time{})
+			select {
+			case <-changed:
+			case <-r.Context().Done():
+				return
+			}
 		}
-		select {
-		case <-changed:
-		case <-r.Context().Done():
-			return
-		}
-		view, changed, err = a.engine.Snapshot(id, after)
+		view, changed, err = a.engine.Page(id, after, limit)
 	}
 }

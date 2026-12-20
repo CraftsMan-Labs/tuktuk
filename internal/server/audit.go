@@ -11,8 +11,9 @@ func (a *api) locked() bool {
 	return a.profile == deployment.Restricted || a.profile == deployment.AirGapped
 }
 
-// Only wrap non-streaming actions. Record the result before exposing it;
-// loss of the result does not imply that a mutation can safely be retried.
+// Record the result before exposing it; loss of the result does not imply
+// that a mutation can safely be retried. Streams distinguish provisional
+// HTTP success from the audited result of the command.
 func (a *api) audited(action string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := home.Token(16)
@@ -37,18 +38,29 @@ type auditResponse struct {
 	failed  bool
 }
 
+func (w *auditResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *auditResponse) WriteHeader(status int) {
 	if w.started {
 		return
 	}
 	w.started = true
-	if err := w.api.log.RecordAction(string(w.api.profile), w.action, status, w.id); err != nil {
+	if err := w.recordStatus(status); err != nil {
 		w.failed = true
 		w.Header().Del("Content-Type")
 		http.Error(w.ResponseWriter, "audit unavailable; check action outcome before retrying", http.StatusServiceUnavailable)
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *auditResponse) startStream() {
+	w.started = true
+	w.ResponseWriter.WriteHeader(http.StatusOK)
+}
+
+func (w *auditResponse) recordStatus(status int) error {
+	return w.api.log.RecordAction(string(w.api.profile), w.action, status, w.id)
 }
 
 func (w *auditResponse) Write(p []byte) (int, error) {

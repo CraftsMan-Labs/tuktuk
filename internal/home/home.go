@@ -132,6 +132,15 @@ func ReadPrivateConfig(root *os.Root, name string) ([]byte, error) {
 }
 
 func Atomic(root *os.Root, path string, data []byte) error {
+	return publish(root, path, data, true)
+}
+
+// Create publishes a complete private file only if the destination is absent.
+func Create(root *os.Root, path string, data []byte) error {
+	return publish(root, path, data, false)
+}
+
+func publish(root *os.Root, path string, data []byte, replace bool) error {
 	if err := Check(root, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -156,7 +165,13 @@ func Atomic(root *os.Root, path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = dir.Rename(tmp, filepath.Base(path)); err != nil {
+	if replace {
+		err = dir.Rename(tmp, filepath.Base(path))
+	} else if err = dir.Link(tmp, filepath.Base(path)); err == nil {
+		// ReadPrivateConfig rejects files with more than one link.
+		err = dir.Remove(tmp)
+	}
+	if err != nil {
 		return err
 	}
 	d, err := dir.Open(".")

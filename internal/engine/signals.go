@@ -65,13 +65,13 @@ func (r *run) target(t *task, s *signalData, hash string) (plan.Step, SignalResu
 	for step, old := range r.receipts {
 		if old.command == (command{s.Actor, s.CommandID}) {
 			pinned := r.plan.Steps[step]
-			if old.taskID == t.id && pinned.Signal == s.Name && pinned.Key == s.Key && old.digest == hash {
+			if old.taskID == t.ID && pinned.Signal == s.Name && pinned.Key == s.Key && old.digest == hash {
 				return pinned, "duplicate", nil
 			}
 			return plan.Step{}, "", ErrConflict
 		}
 	}
-	if r.legacyRejected || r.blocked(t) || (t.State != "pending" && t.State != "waiting" && t.State != "sleeping") {
+	if r.legacyRejected || t.Blocked() || (t.State != "pending" && t.State != "waiting" && t.State != "sleeping") {
 		return plan.Step{}, "", ErrConflict
 	}
 	target, ok := r.plan.SignalFrom(t.StepID, s.Name, s.Key)
@@ -82,9 +82,13 @@ func (r *run) target(t *task, s *signalData, hash string) (plan.Step, SignalResu
 }
 
 func (e *Engine) Signal(actor, id string, c SignalRequest) (SignalResult, View, error) {
-	if !policy.Check(actor, "signal:deliver", id).Allowed {
+	if !operatorCommand(actor, policy.SignalDeliver, id) {
 		return "", View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return "", View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !plan.ValidID(c.TaskID) || (c.TaskID != id && !strings.HasPrefix(c.TaskID, "c-")) {
 		return "", View{}, ErrInvalid
 	}
@@ -103,9 +107,15 @@ func (e *Engine) Signal(actor, id string, c SignalRequest) (SignalResult, View, 
 		r.mu.Unlock()
 		return "", View{}, ErrConflict
 	}
+	if !r.ownsStep(t, t.StepID) || !liveAuthorization(policy.AuthenticatedOperator(actor), policy.SignalDeliver, policy.SignalTarget{
+		TaskRef: policy.TaskRef{Run: r.ID, Task: c.TaskID, Step: t.StepID}, Name: c.Signal, Key: c.Key,
+	}).Permits(0) {
+		r.mu.Unlock()
+		return "", View{}, policy.ErrDenied
+	}
 	result, advance, err := e.receive(r, t, s, hash)
 	if !advance {
-		v := r.view(0)
+		v, err := e.commandView(r, err)
 		r.mu.Unlock()
 		return result, v, err
 	}
@@ -131,6 +141,10 @@ func (e *Engine) receive(r *run, task *task, s *signalData, hash string) (Signal
 		return result, false, err
 	}
 	s.ReceivedAt = e.now().UTC()
+	if r.deadlineDue(s.ReceivedAt) {
+		e.reschedule()
+		return "", false, ErrConflict
+	}
 	active := task.StepID == target.ID
 	if expired(target, s.ReceivedAt) {
 		if active {
@@ -143,13 +157,9 @@ func (e *Engine) receive(r *run, task *task, s *signalData, hash string) (Signal
 	}
 	t := task.change("signal.received", task.Checkpoint)
 	t.Signal = s
-	public, err := projection(t, hash)
-	if err != nil {
-		return "", false, err
-	}
-	event, err := store.Append(e.root, r.ID, r.events, "task.transition", t)
+	event, err := r.history.Append(e.root, r.ID, "task.transition", t)
 	if err == nil {
-		r.installReceipt(event, task.id, target.ID, s, hash, public)
+		r.installReceipt(event, task.ID, target.ID, s, hash)
 	}
 	r.notify(err)
 	if err != nil {
@@ -166,15 +176,12 @@ func projection(t change, hash string) (jsontext.Value, error) {
 	return json.Marshal(t)
 }
 
-func (r *run) installReceipt(event store.Event, taskID, step string, s *signalData, hash string, public jsontext.Value) {
+func (r *run) installReceipt(event store.Event, taskID, step string, s *signalData, hash string) {
 	if r.receipts == nil {
 		r.receipts = make(map[string]receipt)
 	}
 	r.receipts[step] = receipt{event.Seq, command{s.Actor, s.CommandID}, taskID, hash}
-	// Preserve the committed chain identifiers for the next append, but never
-	// expose the private journal payload to snapshots or SSE subscribers.
-	event.Payload = public
-	r.events = append(r.events, event)
+	r.recordReceiptProjection(event.Seq, hash)
 	r.modern = true
 }
 
@@ -193,14 +200,10 @@ func (r *run) replayReceipt(event store.Event, task *task, t change) error {
 		return err
 	}
 	target, result, err := r.target(task, s, hash)
-	if err != nil || result != "delivered" || expired(target, s.ReceivedAt) {
+	if err != nil || result != "delivered" || expired(target, s.ReceivedAt) || r.deadlineDue(s.ReceivedAt) {
 		return ErrConflict
 	}
-	public, err := projection(t, hash)
-	if err != nil {
-		return err
-	}
-	r.installReceipt(event, task.id, target.ID, s, hash, public)
+	r.installReceipt(event, task.ID, target.ID, s, hash)
 	return nil
 }
 

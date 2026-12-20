@@ -73,17 +73,21 @@ func (c ReviewRequest) valid() bool {
 	}
 }
 
-func reviewOperation(decision string) string {
+func reviewOperation(decision string) policy.Operation {
 	if decision == "edit" {
-		return "effect:edit"
+		return policy.EffectEdit
 	}
-	return "effect:review"
+	return policy.EffectReview
 }
 
 func (e *Engine) Review(actor, id string, c ReviewRequest) (View, error) {
-	if !policy.Check(actor, reviewOperation(c.Decision), id).Allowed {
+	if !operatorCommand(actor, reviewOperation(c.Decision), id) {
 		return View{}, policy.ErrDenied
 	}
+	if !e.beginWork() {
+		return View{}, ErrStopping
+	}
+	defer e.endWork()
 	if !c.valid() {
 		return View{}, ErrInvalid
 	}
@@ -97,13 +101,13 @@ func (e *Engine) Review(actor, id string, c ReviewRequest) (View, error) {
 		return View{}, r.fault
 	}
 	t := r.byID[c.TaskID]
-	if t == nil || t.Phase != "review" || r.blocked(t) || t.StepID != c.StepID ||
+	if t == nil || t.Phase != "review" || t.Blocked() || t.StepID != c.StepID ||
 		t.review.ApprovalSeq != c.ApprovalSeq || t.review.Digest != c.Digest || t.review.PolicyDigest != c.PolicyDigest {
 		return View{}, ErrConflict
 	}
 	s := r.plan.Steps[t.StepID]
 	_, target, gate := e.currentGrant(s.Action)
-	if refresh, changed := r.reviewCheckpoint(t, s, target, gate); changed {
+	if refresh, changed := e.effectReviewCheckpoint(r, t, s, target, gate); changed {
 		if err := e.commit(r, refresh); err != nil {
 			return View{}, err
 		}
@@ -113,7 +117,7 @@ func (e *Engine) Review(actor, id string, c ReviewRequest) (View, error) {
 		if r.fault != nil {
 			return View{}, r.fault
 		}
-		return r.view(0), ErrConflict
+		return e.commandView(r, ErrConflict)
 	}
 	out, err := r.reviewCommand(t, s, actor, c.CommandID, c.Decision, c.Body)
 	if err != nil {
@@ -125,7 +129,7 @@ func (e *Engine) Review(actor, id string, c ReviewRequest) (View, error) {
 	if out.Kind == "review.decided" {
 		e.drainLocked(r)
 	}
-	return r.view(0), r.fault
+	return e.commandView(r, r.fault)
 }
 
 func (e *Engine) currentGrant(action string) (effect.Registry, effect.Target, effect.Gate) {
@@ -135,6 +139,24 @@ func (e *Engine) currentGrant(action string) (effect.Registry, effect.Target, ef
 		return nil, effect.Target{}, effect.Gate{}
 	}
 	return registry, registry[action], gates[action]
+}
+
+func (r *run) effectPolicy(t *task, s plan.Step, requested, current effect.Target, gate effect.Gate) policy.Decision {
+	scope := r.taskScope(t)
+	scope.Destination = current.URL
+	scope.EffectReviewRequired = gate.Version != "" || t.review != nil
+	ref := scope.TaskRef
+	ref.Step = s.ID
+	return liveAuthorization(policy.ActingTask(scope), policy.EffectDispatch, policy.EffectTarget{
+		TaskRef: ref, Action: s.Action, Destination: requested.URL,
+	})
+}
+
+func (e *Engine) effectReviewCheckpoint(r *run, t *task, s plan.Step, target effect.Target, gate effect.Gate) (change, bool) {
+	if !r.effectPolicy(t, s, target, target, gate).Allowed {
+		return t.effectDenied(nil), true
+	}
+	return r.reviewCheckpoint(t, s, target, gate)
 }
 
 func (t *task) matchesGrant(target effect.Target, gate effect.Gate) bool {
@@ -159,11 +181,11 @@ func (t *task) reviewBody(s plan.Step, gate effect.Gate) jsontext.Value {
 }
 
 func (r *run) proposal(t *task, s plan.Step, target effect.Target, gate effect.Gate, body jsontext.Value) *Review {
-	seq := len(r.events) + 1
+	seq := r.history.Len() + 1
 	// IDs and validated target fields contain no NULs. The body is last and
 	// hashed verbatim, binding identical proposals to distinct runs and reviews.
 	h := sha256.New()
-	h.Write(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%d\x00", r.ID, t.id, t.StepID, seq,
+	h.Write(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%d\x00", r.ID, t.ID, t.StepID, seq,
 		s.Action, target.URL, target.Strategy, target.TTLSeconds))
 	h.Write(body)
 	return &Review{
@@ -175,8 +197,7 @@ func (r *run) proposal(t *task, s plan.Step, target effect.Target, gate effect.G
 // Choose the next checkpoint before intent or when rechecking a pending
 // review. An approved review remains in this state until intent is durable.
 func (r *run) reviewCheckpoint(t *task, s plan.Step, target effect.Target, gate effect.Gate) (change, bool) {
-	if target.URL == "" || !policy.Check(policy.Operator, "effect:dispatch", s.Action).Allowed ||
-		(t.review != nil && gate.Version == "") {
+	if target.URL == "" || (t.review != nil && gate.Version == "") {
 		return t.effectDenied(nil), true
 	}
 	if t.matchesGrant(target, gate) {
@@ -197,11 +218,11 @@ func (r *run) reviewCheckpoint(t *task, s plan.Step, target effect.Target, gate 
 
 func (e *Engine) refreshReviews(r *run, registry effect.Registry, gates map[string]effect.Gate) error {
 	for _, t := range r.tasks {
-		if t.review == nil || t.effect != nil || r.blocked(t) {
+		if t.review == nil || t.effect != nil || t.Blocked() {
 			continue
 		}
 		s := r.plan.Steps[t.StepID]
-		if c, changed := r.reviewCheckpoint(t, s, registry[s.Action], gates[s.Action]); changed {
+		if c, changed := e.effectReviewCheckpoint(r, t, s, registry[s.Action], gates[s.Action]); changed {
 			if err := e.commit(r, c); err != nil {
 				return err
 			}
@@ -262,7 +283,7 @@ func (r *run) expectedReview(t *task, s plan.Step, c change) (change, bool) {
 		} else if decision != "approve" && decision != "reject" {
 			return change{}, false
 		}
-		if t.Phase != "review" || !plan.ValidID(c.CommandID) || !policy.Check(c.Actor, reviewOperation(decision), r.ID).Allowed {
+		if t.Phase != "review" || !plan.ValidID(c.CommandID) || !policy.RecordedOperator(c.Actor, reviewOperation(decision)) {
 			return change{}, false
 		}
 		out, err := r.reviewCommand(t, s, c.Actor, c.CommandID, decision, c.Body)

@@ -8,6 +8,7 @@ import (
 
 	"tuktuk/internal/agent"
 	"tuktuk/internal/effect"
+	"tuktuk/internal/kernel"
 	"tuktuk/internal/plan"
 	"tuktuk/internal/policy"
 	"tuktuk/internal/store"
@@ -22,37 +23,35 @@ type Checkpoint struct {
 type Task struct {
 	ID string `json:"id"`
 	Checkpoint
-	Until     string         `json:"until,omitempty"`
-	ParentID  string         `json:"parentId,omitempty"`
-	Review    *Review        `json:"review,omitempty"`
-	Approval  *Approval      `json:"approval,omitempty"`
-	Children  []string       `json:"children,omitempty"`
-	Join      string         `json:"join,omitempty"`
-	WinnerID  string         `json:"winnerId,omitempty"`
-	Effect    *effect.Intent `json:"effect,omitempty"`
-	IntentSeq int            `json:"intentSeq,omitzero"`
-	Model     *ModelPreview  `json:"model,omitempty"`
-	Output    *string        `json:"output,omitempty"`
+	Until      string         `json:"until,omitempty"`
+	ParentID   string         `json:"parentId,omitempty"`
+	Review     *Review        `json:"review,omitempty"`
+	Approval   *Approval      `json:"approval,omitempty"`
+	Children   []string       `json:"children,omitempty"`
+	Join       string         `json:"join,omitempty"`
+	WinnerID   string         `json:"winnerId,omitempty"`
+	Effect     *effect.Intent `json:"effect,omitempty"`
+	IntentSeq  int            `json:"intentSeq,omitzero"`
+	Model      *ModelPreview  `json:"model,omitempty"`
+	Output     *string        `json:"output,omitempty"`
+	OutputKind string         `json:"outputKind,omitempty"`
 }
 
 type task struct {
-	id string
+	kernel.Node
 	Checkpoint
-	parent        *task
-	owned         []*task
-	approval      int
-	children      []string
-	join          string
-	winner        string
-	terminal      int
-	outcome       string
-	stopping      bool
-	effect        *effect.Intent
-	intentSeq     int
-	recoverEffect bool
-	review        *reviewState
-	model         *modelState
-	output        *string
+	approval       int
+	children       []string
+	join           string
+	winner         string
+	effect         *effect.Intent
+	intentSeq      int
+	recoverEffect  bool
+	review         *reviewState
+	attemptOrdinal int // run-wide order, fixed when the inference intent commits
+	model          *modelState
+	output         *string
+	outputKind     string
 }
 type Approval struct {
 	StepID      string `json:"stepId"`
@@ -98,7 +97,7 @@ type change struct {
 func executable(step string) Checkpoint { return Checkpoint{"pending", step, "execute"} }
 
 func (t *task) change(kind string, to Checkpoint) change {
-	return change{Version: 1, TaskID: t.id, Kind: kind, From: t.Checkpoint, To: to}
+	return change{Version: 1, TaskID: t.ID, Kind: kind, From: t.Checkpoint, To: to}
 }
 
 func (r *run) decision(t *task, actor, id, decision string) change {
@@ -144,11 +143,11 @@ func (r *run) execute(t *task, expiredAt *time.Time) (change, bool) {
 		return c, true
 	case "agent":
 		c := t.change("agent.requested", Checkpoint{"waiting", s.ID, "model"})
-		c.Prompt = agent.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)
+		c.Prompt = r.plan.AgentProtocol.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)
 		return c, true
 	case "end":
 		kind := "completed"
-		if t.hasLiveChildren() {
+		if t.HasLiveChildren() {
 			kind = "task.completing"
 		}
 		return t.finish(kind, "completed"), true
@@ -191,8 +190,22 @@ func (r *run) replay(event store.Event) error {
 
 func (r *run) expected(t *task, c change) (change, bool) {
 	s := r.plan.Steps[t.StepID]
+	if c.Kind == "task.completing" && c.ExpiredAt != nil {
+		if t != r.tasks[0] || c.ExpiredAt.Location() != time.UTC || !r.deadlineDue(*c.ExpiredAt) {
+			return change{}, false
+		}
+		return t.expiration(*c.ExpiredAt), true
+	}
 	if c.Kind == "task.completing" && (c.Actor != "" || c.CommandID != "") {
 		return r.cancelIntent(t, c.Actor, c.CommandID)
+	}
+	// Unbudgeted journals can predate the service limit. Count those intents
+	// without rejecting history; the current ceiling still applies on resume.
+	if r.overExplicitBudget(c.Kind) {
+		return change{}, false
+	}
+	if c.Kind == "failed" && r.attemptsExhausted(t) {
+		return r.budgetFailure(t), true
 	}
 	switch c.Kind {
 	case "effect.intent", "effect.accepted", "effect.uncertain", "effect.resolved":
@@ -208,7 +221,7 @@ func (r *run) expected(t *task, c change) (change, bool) {
 	if expected, ok := r.control(t); ok {
 		return expected, true
 	}
-	if r.blocked(t) || t.terminal != 0 {
+	if t.Blocked() || t.Terminal != 0 {
 		return change{}, false
 	}
 	switch c.Kind {
@@ -217,7 +230,7 @@ func (r *run) expected(t *task, c change) (change, bool) {
 	}
 	switch {
 	case t.approval != 0:
-		if !policy.Check(c.Actor, "approval:decide", r.ID).Allowed || !plan.ValidID(c.CommandID) || (c.Decision != "approve" && c.Decision != "reject") {
+		if !policy.RecordedOperator(c.Actor, policy.ApprovalDecide) || !plan.ValidID(c.CommandID) || (c.Decision != "approve" && c.Decision != "reject") {
 			return change{}, false
 		}
 		return r.decision(t, c.Actor, c.CommandID, c.Decision), true
@@ -243,6 +256,18 @@ func (r *run) expected(t *task, c change) (change, bool) {
 
 func (r *run) install(event store.Event, c change) {
 	t := r.byID[c.TaskID]
+	if t.Phase == "join" && c.To.Phase != "join" {
+		t.EndJoin()
+	}
+	switch c.Kind {
+	case "model.intent", "agent.intent":
+		r.modelAttempts++
+		t.attemptOrdinal = r.modelAttempts
+	case "agent.completed", "agent.accepted":
+		t.outputKind = "agent"
+	case "model.completed":
+		t.outputKind = ""
+	}
 	t.Checkpoint = c.To
 	t.approval = 0
 	t.installEffect(event.Seq, c)
@@ -259,20 +284,22 @@ func (r *run) install(event store.Event, c change) {
 	}
 	if c.Kind == "parallel.spawn" {
 		t.children, t.join, t.winner = c.Children, c.Join, ""
+		t.BeginJoin(c.Join, len(c.Children))
 		for i, entry := range r.plan.Steps[t.StepID].Children {
-			child := &task{id: c.Children[i], Checkpoint: executable(entry), parent: t}
-			t.owned = append(t.owned, child)
+			child := &task{Node: kernel.Node{ID: c.Children[i]}, Checkpoint: executable(entry)}
+			t.Attach(&child.Node)
 			r.tasks = append(r.tasks, child)
-			r.byID[child.id] = child
+			r.byID[child.ID] = child
 		}
 	}
 	if c.WinnerID != "" {
 		t.winner = c.WinnerID
 	}
 	if c.To.State == "completing" || c.Kind == "task.completing" {
-		t.outcome = c.Outcome
-		t.stopping = t.stopping || (c.Kind == "task.completing" && (c.Actor != "" || c.WinnerID != ""))
-		t.stopping = t.stopping || c.Kind == "agent.rejected" || c.Kind == "agent.declined" || c.Outcome == "failed" && (c.Kind == "agent.failed" || c.Kind == "agent.uncertain")
+		stop := c.Kind == "task.completing" && (c.Actor != "" || c.WinnerID != "" || c.ExpiredAt != nil) ||
+			c.Kind == "agent.rejected" || c.Kind == "agent.declined" ||
+			c.Outcome == "failed" && (c.Kind == "agent.failed" || c.Kind == "agent.uncertain")
+		t.Complete(c.Outcome, stop)
 	}
 	if c.Kind == "task.completing" && c.Actor != "" {
 		if r.cancellations == nil {
@@ -281,25 +308,24 @@ func (r *run) install(event store.Event, c change) {
 		r.cancellations[command{c.Actor, c.CommandID}] = struct{}{}
 	}
 	if c.To.Phase == "done" {
-		t.terminal = event.Seq
-		t.stopping = false
+		t.Settle(event.Seq, t.State)
 	}
-	if active := r.activeModel; active != nil && active.model.cancel != nil && r.blocked(active) {
-		active.model.cancel()
-		active.model.cancel = nil
+	for active, cancel := range r.activeWork {
+		if active.Blocked() {
+			cancel()
+		}
 	}
 	r.modern = true
-	r.events = append(r.events, event)
 	r.updateStatus()
 }
 
 func (r *run) updateStatus() {
-	if root := r.tasks[0]; root.terminal != 0 {
+	if root := r.tasks[0]; root.Terminal != 0 {
 		r.Status = root.State
 		return
 	}
 	for _, t := range r.tasks {
-		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model" || t.Phase == "workspace" || t.Phase == "answer") && !r.blocked(t)) {
+		if t.Phase == "reconcile" || ((t.approval != 0 || t.Phase == "review" || t.Phase == "model" || t.Phase == "workspace" || t.Phase == "answer") && !t.Blocked()) {
 			r.Status = "pending"
 			return
 		}
@@ -317,7 +343,16 @@ func (e *Engine) commit(r *run, c change) error {
 	if r.fault != nil {
 		return r.fault
 	}
-	event, err := store.Append(e.root, r.ID, r.events, "task.transition", c)
+	// Never admit fresh consent late, even while a different task owns the
+	// drain. Reconciliation and stop remain available after the deadline.
+	if c.Actor != "" && c.Kind != "effect.resolved" && c.Kind != "task.completing" && e.deadlineDue(r) {
+		e.reschedule()
+		return ErrConflict
+	}
+	if r.overBudget(c.Kind) {
+		return ErrConflict
+	}
+	event, err := r.history.Append(e.root, r.ID, "task.transition", c)
 	if err == nil {
 		r.install(event, c)
 		if c.From.State == "sleeping" || c.To.State == "sleeping" || c.To.State == "completing" {

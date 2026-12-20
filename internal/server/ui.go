@@ -19,20 +19,25 @@ const layoutPath = "layouts/default.json"
 type layout struct {
 	Theme         string `json:"theme"`
 	InspectorOpen *bool  `json:"inspectorOpen"`
+	Accent        string `json:"accent,omitempty"`
+	Density       string `json:"density,omitempty"`
 }
 
 func (l layout) valid() bool {
-	return (l.Theme == "light" || l.Theme == "dark") && l.InspectorOpen != nil
+	return (l.Theme == "light" || l.Theme == "dark") && l.InspectorOpen != nil &&
+		(l.Accent == "" || l.Accent == "forest" || l.Accent == "ocean") &&
+		(l.Density == "" || l.Density == "regular" || l.Density == "compact")
 }
 
-func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
+func (a *api) ui(ctx context.Context, mux *http.ServeMux) (<-chan struct{}, error) {
 	if err := home.Dir(a.root, "layouts"); err != nil {
-		return err
+		return nil, err
 	}
+	mux.HandleFunc("POST /api/ui/deliver/{source}", a.deliverFromUI)
 	mux.HandleFunc("GET /api/ui/layout", func(w http.ResponseWriter, r *http.Request) {
 		data, err := home.Read(a.root, layoutPath, 1024)
 		if errors.Is(err, fs.ErrNotExist) {
-			reply(w, layout{"light", new(true)}, nil)
+			reply(w, layout{Theme: "light", InspectorOpen: new(true)}, nil)
 			return
 		}
 		var l layout
@@ -69,13 +74,15 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 		})
 		mux.HandleFunc("GET /api/plugins/", denied)
 		mux.HandleFunc("POST /api/plugins/", denied)
-		return nil
+		return nil, nil
 	}
 	m, err := extensions.Open(a.root)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -109,13 +116,7 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 			}
 		}
 	})
-	mux.HandleFunc("POST /api/plugins/{id}/enable", a.audited("plugin.enable", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
-		if err := m.Enable(r.PathValue("id")); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		reply(w, "enabled", nil)
-	})))
+	a.pluginRoutes(mux, m)
 	mux.HandleFunc("GET /api/plugins/{id}/export", a.audited("plugin.export", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
 		data, err := m.Export(r.PathValue("id"))
 		if err != nil {
@@ -126,9 +127,8 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 		w.Write(data)
 	})))
 	mux.HandleFunc("POST /api/plugins/import", a.audited("plugin.import", a.requireBearer(func(w http.ResponseWriter, r *http.Request) {
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, extensions.MaxArchive))
-		if err != nil {
-			http.Error(w, "archive too large", 413)
+		data, ok := readBody(w, r, extensions.MaxArchive)
+		if !ok {
 			return
 		}
 		id, err := m.Import(data)
@@ -138,5 +138,5 @@ func (a *api) ui(ctx context.Context, mux *http.ServeMux) error {
 		}
 		reply(w, fmt.Sprintf("imported %s (inactive)", id), nil)
 	})))
-	return nil
+	return done, nil
 }

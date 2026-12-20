@@ -30,8 +30,8 @@ func (m *Manager) Export(id string) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("no validated enabled plugin with that ID")
 	}
-	files := map[string][]byte{"manifest.json": s.manifest, "ui.json": s.ui}
-	d := descriptor{1, id, map[string]string{}}
+	files := map[string][]byte{"manifest.json": s.pkg.manifest, "ui.json": s.pkg.ui}
+	d := descriptor{s.pkg.version, id, map[string]string{}}
 	for name, data := range files {
 		d.Files[name] = checksum(data)
 	}
@@ -57,16 +57,16 @@ func (m *Manager) Export(id string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func unpack(data []byte) (snapshot, error) {
+func unpack(data []byte) (packageData, error) {
 	if len(data) > MaxArchive {
-		return snapshot{}, errors.New("archive too large")
+		return packageData{}, errors.New("archive too large")
 	}
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return snapshot{}, err
+		return packageData{}, err
 	}
 	if len(z.File) != 3 {
-		return snapshot{}, errors.New("expected exactly three package files")
+		return packageData{}, errors.New("expected exactly three package files")
 	}
 	files := map[string][]byte{}
 	// The three per-file limits together are stricter than the 1 MiB package limit.
@@ -74,42 +74,44 @@ func unpack(data []byte) (snapshot, error) {
 		switch entry.Name {
 		case "manifest.json", "ui.json", "package.json":
 		default:
-			return snapshot{}, errors.New("unexpected package path")
+			return packageData{}, errors.New("unexpected package path")
 		}
 		if _, seen := files[entry.Name]; seen || !entry.Mode().IsRegular() || entry.UncompressedSize64 > fileLimit {
-			return snapshot{}, errors.New("duplicate, unsafe or oversized package entry")
+			return packageData{}, errors.New("duplicate, unsafe or oversized package entry")
 		}
 		f, err := entry.Open()
 		if err != nil {
-			return snapshot{}, err
+			return packageData{}, err
 		}
 		b, err := io.ReadAll(io.LimitReader(f, fileLimit+1))
 		f.Close()
 		if err != nil || len(b) > fileLimit {
-			return snapshot{}, errors.New("invalid package entry")
+			return packageData{}, errors.New("invalid package entry")
 		}
 		files[entry.Name] = b
 	}
 	var d descriptor
-	if json.Unmarshal(files["package.json"], &d, json.RejectUnknownMembers(true)) != nil || d.Version != 1 || !plan.ValidID(d.ID) || len(d.Files) != 2 {
-		return snapshot{}, errors.New("invalid package descriptor")
+	if json.Unmarshal(files["package.json"], &d, json.RejectUnknownMembers(true)) != nil ||
+		(d.Version != inspectorVersion && d.Version != transformVersion) || !plan.ValidID(d.ID) || len(d.Files) != 2 {
+		return packageData{}, errors.New("invalid package descriptor")
 	}
 	for _, name := range []string{"manifest.json", "ui.json"} {
 		if d.Files[name] != checksum(files[name]) {
-			return snapshot{}, errors.New("package digest mismatch")
+			return packageData{}, errors.New("package digest mismatch")
 		}
 	}
-	return validate(d.ID, files["manifest.json"], files["ui.json"])
+	p := packageData{id: d.ID, version: d.Version, manifest: files["manifest.json"], ui: files["ui.json"]}
+	return p, p.validate()
 }
 
 func (m *Manager) Import(data []byte) (string, error) {
-	s, err := unpack(data)
+	p, err := unpack(data)
 	if err != nil {
 		return "", err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id := s.widget.ID
+	id := p.id
 	dst := "imports/" + id
 	if err = m.vacant(dst); err != nil {
 		return "", err
@@ -117,18 +119,25 @@ func (m *Manager) Import(data []byte) (string, error) {
 	if err = m.vacant("plugins/" + id); err != nil {
 		return "", err
 	}
-	tmp := "imports/.stage-" + home.Token(16)
-	if err = m.root.Mkdir(tmp, 0700); err != nil {
-		return "", err
-	}
-	defer m.root.RemoveAll(tmp)
-	for name, b := range map[string][]byte{"manifest.json": s.manifest, "ui.json": s.ui} {
-		if err = home.Atomic(m.root, tmp+"/"+name, b); err != nil {
-			return "", err
-		}
-	}
-	if err = m.root.Rename(tmp, dst); err != nil {
+	if err := m.place(p, dst, false); err != nil {
 		return "", err
 	}
 	return id, nil
+}
+
+func (m *Manager) place(p packageData, dst string, replace bool) error {
+	tmp := "imports/.stage-" + home.Token(16)
+	if err := m.root.Mkdir(tmp, 0700); err != nil {
+		return err
+	}
+	defer m.root.RemoveAll(tmp)
+	for name, b := range map[string][]byte{"manifest.json": p.manifest, "ui.json": p.ui} {
+		if err := home.Atomic(m.root, tmp+"/"+name, b); err != nil {
+			return err
+		}
+	}
+	if replace {
+		return m.retire(dst, tmp)
+	}
+	return m.root.Rename(tmp, dst)
 }

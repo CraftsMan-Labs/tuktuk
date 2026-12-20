@@ -80,6 +80,12 @@ func TestLocalAPI(t *testing.T) {
 	call(403, "plugins/notes/enable", "{}", origin, false)
 	call(403, "plugins/notes/export", "", "", false)
 	call(403, "plugins/import", "{}", origin, false)
+	call(403, "plugins/cards", "", "", false)
+	call(403, "plugins/notes/preview", "", "", false)
+	call(403, "plugins/preview", "archive", origin, false)
+	for _, action := range []string{"disable", "remove", "update"} {
+		call(403, "plugins/notes/"+action, "{}", origin, false)
+	}
 	badHost := httptest.NewRequest("GET", "http://example.org/api/plans", nil)
 	badHost.AddCookie(cookie)
 	w = httptest.NewRecorder()
@@ -101,6 +107,12 @@ func TestLocalAPI(t *testing.T) {
 		v.Task.ID != v.ID || v.Task.State != "waiting" || v.Task.StepID != "gate" || v.Task.Phase != "approval" ||
 		v.Approval == nil || *v.Approval != (engine.Approval{StepID: "gate", ApprovalSeq: 2, Prompt: "Proceed?"}) {
 		t.Fatal(created, err)
+	}
+	var summary engine.View
+	compact := call(200, "runs?summary=1", start, origin, false)
+	if err := json.Unmarshal(compact.Body.Bytes(), &summary); err != nil || summary.ID != v.ID ||
+		summary.LastSeq != 2 || len(summary.Events) != 0 || summary.Approval == nil || *summary.Approval != *v.Approval {
+		t.Fatal("compact retry lost the pending review or included the history", compact.Body, err)
 	}
 	secret = home.Token(32)
 	handler, _, err = newHandler(t.Context(), root, host, secret)

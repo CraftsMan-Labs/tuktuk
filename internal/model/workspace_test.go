@@ -74,8 +74,10 @@ func TestWorkspaceReviewAndRevocationBeforeDiscovery(t *testing.T) {
 	}
 	infer := func(id string, history []agent.Observation) (string, error) {
 		const goal = "Find the definition."
-		prompt := agent.TurnPrompt(goal, tools, history, len(history)+1, 3)
-		return InferAgent(ctx, root, "lab", "demo", prompt, binding, goal, history, tools, id)
+		prompt := agent.CurrentProtocol.TurnPrompt(goal, tools, history, len(history)+1, 3)
+		out, err := Infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: prompt, Binding: binding,
+			Agent: &AgentContext{Goal: goal, History: history, Tools: tools, Workspace: id}})
+		return out.Text, err
 	}
 	for _, id := range []string{"", "not-reviewed"} {
 		if _, err := infer(id, nil); !errors.Is(err, ErrBinding) {
@@ -131,8 +133,10 @@ func TestAgentRejectsWorkspaceHistoryWithoutToolApproval(t *testing.T) {
 	} {
 		const goal = "Find the definition."
 		history := []agent.Observation{{Tool: "edit_file", Input: `{"path":"main.go","old":"before","new":"after"}`, Result: "applied"}}
-		prompt := agent.TurnPrompt(goal, tc.tools, history, 2, 3)
-		if _, err := s.inferTurn(t.Context(), root, tc.account, "demo", prompt, strings.Repeat("a", 64), goal, history, tc.tools, tc.id); !errors.Is(err, ErrNotAllowed) {
+		prompt := agent.CurrentProtocol.TurnPrompt(goal, tc.tools, history, 2, 3)
+		req := TextRequest{Account: tc.account, Model: "demo", Prompt: prompt, Binding: strings.Repeat("a", 64),
+			Agent: &AgentContext{Goal: goal, History: history, Tools: tc.tools, Workspace: tc.id}}
+		if _, err := s.infer(t.Context(), root, req); !errors.Is(err, ErrNotAllowed) {
 			t.Fatalf("unapproved history for %s with tools %v: %v", tc.account, tc.tools, err)
 		}
 	}
@@ -177,14 +181,16 @@ func TestWorkspaceBindingIsCanonicalAndRechecked(t *testing.T) {
 		slices.Reverse(w.Check.Args)
 		writeConfig(t, root, c)
 	}
-	if _, err := s.inferTurn(ctx, root, "lab", "demo", "review workspace", original, "review workspace", nil, []string{"read_file"}, w.ID); !errors.Is(err, ErrBinding) {
+	req := TextRequest{Account: "lab", Model: "demo", Prompt: "review workspace", Binding: original,
+		Agent: &AgentContext{Goal: "review workspace", Tools: []string{"read_file"}, Workspace: w.ID}}
+	if _, err := s.infer(ctx, root, req); !errors.Is(err, ErrBinding) {
 		t.Fatalf("workspace changed during discovery: %v", err)
 	}
 	changeOnGet = nil
 	if got := binding(); got == original {
 		t.Fatal("checker argument order was not bound to approval")
 	}
-	if _, err := s.inferTurn(ctx, root, "lab", "demo", "review workspace", original, "review workspace", nil, []string{"read_file"}, w.ID); !errors.Is(err, ErrBinding) {
+	if _, err := s.infer(ctx, root, req); !errors.Is(err, ErrBinding) {
 		t.Fatalf("workspace changed since review: %v", err)
 	}
 }
@@ -240,7 +246,9 @@ func TestWorkspaceCheckRequiresExplicitConnectedDeployment(t *testing.T) {
 			if !errors.Is(err, ErrDisabled) {
 				t.Fatalf("checker was not denied: %v", err)
 			}
-			if _, err := InferAgent(ctx, root, "lab", "demo", "review", binding, "review", nil, tools, w.ID); !errors.Is(err, ErrDisabled) {
+			req := TextRequest{Account: "lab", Model: "demo", Prompt: "review", Binding: binding,
+				Agent: &AgentContext{Goal: "review", Tools: tools, Workspace: w.ID}}
+			if _, err := Infer(ctx, root, req); !errors.Is(err, ErrDisabled) {
 				t.Fatalf("checker plan was not denied on first turn: %v", err)
 			}
 			if gets.Load() != before {
@@ -277,9 +285,11 @@ func TestAgentInspectsDecodedEditObservation(t *testing.T) {
 				history[0].Result = "not applied"
 				history[0].Feedback = "Return the proposal for changes."
 			}
-			prompt := agent.TurnPrompt(goal, tools, history, 2, 3)
-			if out, err := InferAgent(t.Context(), root, "lab", "demo", prompt, strings.Repeat("a", 64), goal, history, tools, w.ID); out != "" || !errors.Is(err, ErrSensitiveInput) || strings.Contains(err.Error(), "private") {
-				t.Fatalf("decoded edit payload was not privately blocked (revised=%t): %q, %v", revised, out, err)
+			prompt := agent.CurrentProtocol.TurnPrompt(goal, tools, history, 2, 3)
+			req := TextRequest{Account: "lab", Model: "demo", Prompt: prompt, Binding: strings.Repeat("a", 64),
+				Agent: &AgentContext{Goal: goal, History: history, Tools: tools, Workspace: w.ID}}
+			if out, err := Infer(t.Context(), root, req); out.Text != "" || !errors.Is(err, ErrSensitiveInput) || strings.Contains(err.Error(), "private") {
+				t.Fatalf("decoded edit payload was not privately blocked (revised=%t): %q, %v", revised, out.Text, err)
 			}
 		}
 	}

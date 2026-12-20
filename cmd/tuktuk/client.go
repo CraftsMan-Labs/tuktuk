@@ -20,9 +20,10 @@ import (
 	"tuktuk/internal/home"
 	"tuktuk/internal/model"
 	"tuktuk/internal/plan"
+	"tuktuk/internal/tui"
 )
 
-const usage = `usage: tuktuk serve | web | run <plan-id> <input.json> | decide <run-id> <approval-seq> approve|reject | version
+const usage = `usage: tuktuk serve | tui | web | run <plan-id> <input.json> | decide <run-id> <approval-seq> approve|reject | version
        tuktuk signal <run-id> <signal> <key> <value-json-file> [task-id]
        tuktuk deliver <source> <event.json>
        tuktuk inspect-review <run-id> <task-id>
@@ -30,10 +31,13 @@ const usage = `usage: tuktuk serve | web | run <plan-id> <input.json> | decide <
        tuktuk resolve <run-id> <task-id> <intent-seq> <applied|notApplied>
        tuktuk cancel <run-id> [task-id]
        tuktuk models [login|logout <account>]
+       tuktuk models add [--responses|--anthropic] <account> <base-url> <model-id>...  (API key on stdin, server stopped)
        tuktuk model <run-id> <task-id> <seq> <binding>
        tuktuk workspace <run-id> <task-id> <seq> approve|reject
        tuktuk agent-review <run-id> <task-id> <seq> accept|reject|revise [feedback-file]
-       tuktuk export plugin <id> <file.tuk> | import <file.tuk> | plugin enable <id>`
+       tuktuk export plugin <id> <file.tuk> | import <file.tuk> | plugin enable <id>
+       tuktuk plugin grant-transform|revoke-transform <id>
+       tuktuk storage verify | compact <days> | export <run-id> <file> | restore <file> <sha256>`
 
 const (
 	apiTimeout = 15 * time.Second
@@ -75,6 +79,8 @@ func clientCommand(root *os.Root, args []string) error {
 	}
 	c := client{url, string(secret)}
 	switch {
+	case args[0] == "tui" && len(args) == 1:
+		return tui.Run(c.url, c.secret, sendLocal)
 	case args[0] == "models":
 		return c.models(args[1:])
 	case args[0] == "model" && len(args) == 5:

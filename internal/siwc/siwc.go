@@ -47,7 +47,32 @@ func Begin(root *os.Root, account string, stillAllowed func() bool) (string, err
 	if stillAllowed == nil {
 		return "", errNotAllowed
 	}
-	return provider.begin(root, account, stillAllowed)
+	return provider.begin(context.Background(), root, account, stillAllowed, nil)
+}
+
+// SignIn keeps an interactive attempt tied to the operator connection. Unlike
+// Begin (the detached CLI flow), abandoning the dialog stops its callback.
+func SignIn(ctx context.Context, root *os.Root, account string, allowed func() bool, present func(string) error) error {
+	return provider.signIn(ctx, root, account, allowed, present)
+}
+
+func (o oauth) signIn(ctx context.Context, root *os.Root, account string, allowed func() bool, present func(string) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	link, err := o.begin(ctx, root, account, allowed, done)
+	if err != nil {
+		return err
+	}
+	if err := present(link); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
 }
 
 type attempt struct {
@@ -60,14 +85,14 @@ func (a attempt) marker() string {
 	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
-func (o oauth) begin(root *os.Root, account string, allowed func() bool) (string, error) {
+func (o oauth) begin(parent context.Context, root *os.Root, account string, allowed func() bool, result chan<- error) (string, error) {
 	if !plan.ValidID(account) {
 		return "", errInvalidAccount
 	}
-	if allowed != nil && !allowed() {
+	if allowed == nil || !allowed() {
 		return "", errNotAllowed
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := context.WithTimeout(parent, commandTimeout)
 	defer cancel()
 	host, err := hostID(ctx, root)
 	if err != nil {
@@ -111,7 +136,7 @@ func (o oauth) begin(root *os.Root, account string, allowed func() bool) (string
 		return "", err
 	}
 	stopCallback(key)
-	o.serve(l, root, account, a, key)
+	o.serve(parent, l, root, account, a, key, result)
 	challenge := sha256.Sum256([]byte(a.verifier))
 	q := url.Values{
 		"client_id": {a.clientID}, "redirect_uri": {a.redirect}, "response_type": {"code"},
@@ -158,8 +183,8 @@ func stopCallback(key callbackKey) {
 	}
 }
 
-func (o oauth) serve(l net.Listener, root *os.Root, account string, a attempt, key callbackKey) {
-	ctx, cancel := context.WithTimeout(context.Background(), loginLifetime)
+func (o oauth) serve(parent context.Context, l net.Listener, root *os.Root, account string, a attempt, key callbackKey, result chan<- error) {
+	ctx, cancel := context.WithTimeout(parent, loginLifetime)
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 3 * time.Second,
 		WriteTimeout: operationTimeout + time.Second, MaxHeaderBytes: 8 << 10,
@@ -196,12 +221,17 @@ func (o oauth) serve(l net.Listener, root *os.Root, account string, a attempt, k
 		}()
 		callback, done := context.WithTimeout(r.Context(), operationTimeout)
 		defer done()
-		if err := o.complete(callback, root, account, a, q); err != nil {
+		err = o.complete(callback, root, account, a, q)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+		} else {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			io.WriteString(w, "ChatGPT sign-in complete. Return to TukTuk.\n")
 		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		io.WriteString(w, "ChatGPT sign-in complete. Return to TukTuk and refresh your model accounts.\n")
+		if result != nil {
+			http.NewResponseController(w).Flush()
+			result <- err
+		}
 	})
 	active := &callbackServer{l, srv}
 	callbacks.Store(key, active)
@@ -211,6 +241,11 @@ func (o oauth) serve(l net.Listener, root *os.Root, account string, a attempt, k
 		callbacks.CompareAndDelete(key, active)
 		stop()
 		cancel()
+		// Expiry, logout and a replacement attempt can close the listener
+		// without ever receiving a valid browser callback.
+		if result != nil && !consumed.Load() {
+			result <- context.Canceled
+		}
 	}()
 }
 

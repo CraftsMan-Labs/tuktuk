@@ -64,11 +64,11 @@ func TestRestrictedInspectionUsesOnlySelectedAccount(t *testing.T) {
 		account Account
 		prompt  string
 	}{{list[0], email}, {list[0], "Static\nflagged input"}, {list[1], ssn}} {
-		if out, err := Infer(ctx, root, tc.account.Account, "demo", tc.prompt, tc.account.Binding); out != "" || !errors.Is(err, ErrSensitiveInput) || strings.Contains(err.Error(), tc.prompt) {
-			t.Fatalf("blocked turn = %q, %v", out, err)
+		if out, err := Infer(ctx, root, TextRequest{Account: tc.account.Account, Model: "demo", Prompt: tc.prompt, Binding: tc.account.Binding}); out.Text != "" || !errors.Is(err, ErrSensitiveInput) || strings.Contains(err.Error(), tc.prompt) {
+			t.Fatalf("blocked turn = %q, %v", out.Text, err)
 		}
 	}
-	if _, err := Infer(ctx, root, "c-unconfigured", "demo", clean, list[0].Binding); !errors.Is(err, ErrInspectionRequired) {
+	if _, err := Infer(ctx, root, TextRequest{Account: "c-unconfigured", Model: "demo", Prompt: clean, Binding: list[0].Binding}); !errors.Is(err, ErrInspectionRequired) {
 		t.Fatalf("missing required rules: %v", err)
 	}
 	if aGets.Load() != 1 || bGets.Load() != 1 || aPosts.Load() != 0 || bPosts.Load() != 0 {
@@ -78,8 +78,8 @@ func TestRestrictedInspectionUsesOnlySelectedAccount(t *testing.T) {
 		account Account
 		prompt  string
 	}{{list[0], clean}, {list[1], email}} {
-		if out, err := Infer(ctx, root, tc.account.Account, "demo", tc.prompt, tc.account.Binding); err != nil || out != " local greeting\n" {
-			t.Fatalf("permitted turn = %q, %v", out, err)
+		if out, err := Infer(ctx, root, TextRequest{Account: tc.account.Account, Model: "demo", Prompt: tc.prompt, Binding: tc.account.Binding}); err != nil || out.Text != " local greeting\n" {
+			t.Fatalf("permitted turn = %q, %v", out.Text, err)
 		}
 	}
 	if aGets.Load() != 2 || bGets.Load() != 2 || aPosts.Load() != 1 || bPosts.Load() != 1 {
@@ -108,7 +108,7 @@ func TestInvalidInspectionPolicyFailsClosed(t *testing.T) {
 			if list, err := s.list(ctx, root); list != nil || !errors.Is(err, ErrConfig) || strings.Contains(err.Error(), "secret-rule") {
 				t.Fatalf("malformed discovery policy: %+v, %v", list, err)
 			}
-			if _, err := s.infer(ctx, root, "lab", "demo", "clean", strings.Repeat("0", 64)); !errors.Is(err, ErrConfig) {
+			if _, err := s.infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: "clean", Binding: strings.Repeat("0", 64)}); !errors.Is(err, ErrConfig) {
 				t.Fatalf("malformed inference policy: %v", err)
 			}
 		})
@@ -142,10 +142,10 @@ func TestInspectionPolicyChangeDuringDiscoveryPreventsDispatch(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Status != "ready" {
 		t.Fatalf("discovery: %+v, %v", list, err)
 	}
-	if _, err := s.infer(ctx, root, "lab", "demo", "sensitive", list[0].Binding); !errors.Is(err, ErrBinding) {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: "sensitive", Binding: list[0].Binding}); !errors.Is(err, ErrBinding) {
 		t.Fatalf("changed inspection policy: %v", err)
 	}
-	if _, err := s.infer(ctx, root, "lab", "demo", "sensitive", list[0].Binding); !errors.Is(err, ErrSensitiveInput) || gets != 2 {
+	if _, err := s.infer(ctx, root, TextRequest{Account: "lab", Model: "demo", Prompt: "sensitive", Binding: list[0].Binding}); !errors.Is(err, ErrSensitiveInput) || gets != 2 {
 		t.Fatalf("replacement inspection policy: requests %d, error %v", gets, err)
 	}
 }

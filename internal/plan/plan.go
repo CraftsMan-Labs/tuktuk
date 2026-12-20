@@ -19,14 +19,22 @@ import (
 const MaxPlan = 256 << 10
 const MaxInput = 64 << 10
 const MaxModelPromptBytes = 16 << 10
+const MaxModelAttempts = 512
+const maxExecutionSeconds = (1<<63 - 1) / int64(time.Second)
 
 type Input map[string]jsontext.Value
 
 type Plan struct {
-	ID     string
-	Start  string
-	Steps  map[string]Step
-	Owners map[string]string // Step ID to child entry ID; the root owner is "".
+	AgentProtocol       agent.Protocol
+	MaxModelAttempts    int
+	MaxOutputTokens     int
+	MaxExecutionSeconds int
+	HasModels           bool
+	ExplicitBudget      bool
+	ID                  string
+	Start               string
+	Steps               map[string]Step
+	Owners              map[string]string // Step ID to child entry ID; the root owner is "".
 }
 
 type Step struct {
@@ -37,6 +45,7 @@ type Step struct {
 	OnTrue      string         `json:"onTrue"`
 	OnFalse     string         `json:"onFalse"`
 	Prompt      string         `json:"prompt"`
+	Chat        bool           `json:"chat,omitzero"`
 	Account     string         `json:"account"`
 	Model       string         `json:"model"`
 	Tools       []string       `json:"tools"`
@@ -114,11 +123,22 @@ func Load(root *os.Root, id string) (jsontext.Value, error) {
 }
 
 func Parse(data []byte) (*Plan, error) {
+	return ParseWithProtocol(data, agent.CurrentProtocol)
+}
+
+// ParseWithProtocol validates a pinned plan with its original prompt formatter.
+func ParseWithProtocol(data []byte, protocol agent.Protocol) (*Plan, error) {
+	if protocol < agent.LegacyProtocol || protocol > agent.CurrentProtocol {
+		return nil, errors.New("unsupported agent prompt protocol")
+	}
 	var doc struct {
-		Version int              `json:"version"`
-		ID      string           `json:"id"`
-		Start   string           `json:"start"`
-		Steps   []jsontext.Value `json:"steps"`
+		Version             int              `json:"version"`
+		ID                  string           `json:"id"`
+		Start               string           `json:"start"`
+		MaxModelAttempts    jsontext.Value   `json:"maxModelAttempts"`
+		MaxOutputTokens     jsontext.Value   `json:"maxOutputTokens"`
+		MaxExecutionSeconds jsontext.Value   `json:"maxExecutionSeconds"`
+		Steps               []jsontext.Value `json:"steps"`
 	}
 	if len(data) > MaxPlan {
 		return nil, errors.New("workflow exceeds 256 KiB")
@@ -129,8 +149,25 @@ func Parse(data []byte) (*Plan, error) {
 	if doc.Version != 1 || !ValidID(doc.ID) || !ValidID(doc.Start) || len(doc.Steps) == 0 || len(doc.Steps) > 64 {
 		return nil, errors.New("expected a version 1 workflow with valid IDs and 1–64 steps")
 	}
+	attempts := MaxModelAttempts
+	if doc.MaxModelAttempts != nil && (json.Unmarshal(doc.MaxModelAttempts, &attempts) != nil || attempts < 1 || attempts > MaxModelAttempts) {
+		return nil, fmt.Errorf("maxModelAttempts must be between 1 and %d", MaxModelAttempts)
+	}
+	var tokens, seconds int
+	if doc.MaxOutputTokens != nil && (json.Unmarshal(doc.MaxOutputTokens, &tokens) != nil || tokens < 1) {
+		return nil, errors.New("maxOutputTokens must be a positive integer")
+	}
+	if doc.MaxExecutionSeconds != nil && (json.Unmarshal(doc.MaxExecutionSeconds, &seconds) != nil ||
+		seconds < 1 || int64(seconds) > maxExecutionSeconds) {
+		return nil, fmt.Errorf("maxExecutionSeconds must be between 1 and %d", maxExecutionSeconds)
+	}
 	p := &Plan{
-		ID: doc.ID, Start: doc.Start,
+		AgentProtocol:       protocol,
+		MaxModelAttempts:    attempts,
+		MaxOutputTokens:     tokens,
+		MaxExecutionSeconds: seconds,
+		ExplicitBudget:      doc.MaxModelAttempts != nil,
+		ID:                  doc.ID, Start: doc.Start,
 		Steps:  make(map[string]Step, len(doc.Steps)),
 		Owners: make(map[string]string, len(doc.Steps)),
 	}
@@ -162,14 +199,19 @@ func Parse(data []byte) (*Plan, error) {
 				valid = s.Body.Format(jsontext.ReorderRawObjects(true)) == nil && len(s.Body) <= MaxInput
 			}
 		case "model":
-			valid = len(members) == 6 && ValidID(s.Account) && ValidModelName(s.Model) &&
+			p.HasModels = true
+			valid = (len(members) == 6 || len(members) == 7 && s.Chat) && ValidID(s.Account) && ValidModelName(s.Model) &&
 				len(s.Prompt) <= MaxModelPromptBytes && strings.TrimSpace(s.Prompt) != "" && ValidID(s.NextStep)
+			if valid && s.Chat {
+				valid = ChatMessages(s.Prompt) != nil
+			}
 		case "agent":
+			p.HasModels = true
 			validReview := len(members) == 8 && members["reviewFinal"] == nil || len(members) == 9 && s.ReviewFinal
 			valid = validReview && ValidID(s.Account) && ValidModelName(s.Model) &&
 				len(s.Prompt) <= agent.MaxGoalBytes && strings.TrimSpace(s.Prompt) != "" &&
 				agent.ValidTools(s.Tools) && s.MaxTurns >= agent.MinTurns && s.MaxTurns <= agent.MaxTurns &&
-				ValidID(s.NextStep) && len(agent.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)) <= agent.MaxPromptBytes
+				ValidID(s.NextStep) && len(protocol.TurnPrompt(s.Prompt, s.Tools, nil, 1, s.MaxTurns)) <= agent.MaxPromptBytes
 		case "signal":
 			pair := [2]string{s.Signal, s.Key}
 			valid = ValidID(s.Signal) && ValidID(s.Key) && ValidID(s.OnSignal) && !signals[pair]
@@ -292,4 +334,19 @@ func decimal(n string) (string, *big.Int) {
 	}
 	coeff := strings.TrimRight(digits, "0")
 	return sign + coeff, exponent.Add(exponent, big.NewInt(int64(len(digits)-len(coeff)-len(frac))))
+}
+
+// ChatMessages decodes a bounded conversation. Positions, never caller-supplied
+// role names, identify the user and assistant.
+func ChatMessages(prompt string) []string {
+	var messages []string
+	if len(prompt) > MaxModelPromptBytes || json.Unmarshal([]byte(prompt), &messages) != nil || len(messages)%2 != 1 {
+		return nil
+	}
+	for _, text := range messages {
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+	}
+	return messages
 }
