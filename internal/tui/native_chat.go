@@ -34,8 +34,7 @@ func (d destination) nativeTools() (tools []string, grant string) {
 	}
 	if d.mode == "local" && d.grant != nil {
 		for _, tool := range d.grant.Tools {
-			switch tool {
-			case "find", "read_file", "search", "go_diagnostics":
+			if contract, ok := agent.ContractFor(tool); ok && contract.Execution == agent.WorkspaceRead {
 				tools = append(tools, tool)
 				grant = d.grant.ID
 			}

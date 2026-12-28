@@ -148,7 +148,7 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
           return ["Agent turn intent recorded",detail];
         }
         case "agent.proposed":
-          return [`Workspace ${p.proposal.check ? "check" : "edit"} proposed`, `Turn ${p.turn} · Workspace: ${p.workspace}`];
+          return [`Workspace ${p.proposal.check ? "check" : p.proposal.wholeFile ? "write" : "edit"} proposed`, `Turn ${p.turn} · Workspace: ${p.workspace}`];
         case "agent.approved":
         case "agent.rejected": {
           const approved = p.kind==="agent.approved";
@@ -159,7 +159,8 @@ function describe(run: Run, entry: Entry): [title: string, detail: string | stri
         }
         case "agent.observed": {
           const {tool} = p.observation;
-          const title = tool==="edit_file" ? "Workspace edit applied"
+          const title = tool==="edit_file" || tool==="edit" ? "Workspace edit applied"
+            : tool==="write" ? "Workspace file replaced"
             : tool==="run_check" ? `Workspace ${p.observation.result==="check passed" ? "check passed" : "check failed"}`
             : "Agent tool observation recorded";
           const source = p.intentSeq ? ` · Intent #${p.intentSeq}` : "";

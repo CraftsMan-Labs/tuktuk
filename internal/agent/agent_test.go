@@ -78,10 +78,15 @@ func TestWorkspaceToolContracts(t *testing.T) {
 	for _, tc := range []struct {
 		tool, valid, invalid string
 	}{
+		{"read", `"main.go"`, `"../main.go"`},
+		{"ls", `"."`, `"../"`},
+		{"grep", `"^func "`, `"["`},
 		{"read_file", `"main.go"`, `"../main.go"`},
 		{"search", `"literal text"`, `""`},
 		{"find", `"**/*.go"`, `"../*.go"`},
 		{"go_diagnostics", `"main.go"`, `"/main.go"`},
+		{"edit", `"{\"path\":\"main.go\",\"edits\":[{\"oldText\":\"x\",\"newText\":\"\"}]}"`, `"{\"path\":\"main.go\",\"edits\":[]}"`},
+		{"write", `"{\"path\":\"main.go\",\"content\":\"\"}"`, `"{\"path\":\"main.go\",\"content\":null}"`},
 		{"edit_file", `"{\"path\":\"main.go\",\"old\":\"before\",\"new\":\"after\"}"`, `"{\"path\":\"main.go\",\"old\":\"same\",\"new\":\"same\"}"`},
 		{"run_check", `"main.go"`, `{"path":"main.go","command":"anything"}`},
 	} {
@@ -105,12 +110,12 @@ func TestWorkspaceToolContracts(t *testing.T) {
 }
 
 func TestNativeToolConstraints(t *testing.T) {
-	tools := []string{"calculate", "text_stats", "find", "read_file", "search", "go_diagnostics", "find_path"}
+	tools := []string{"calculate", "text_stats", "find", "ls", "read", "grep", "read_file", "search", "go_diagnostics", "find_path"}
 	if !ValidNativeTools(tools) || ValidTools(tools) || !ValidTools(tools[:len(tools)-1]) {
 		t.Fatal("native-only operator Find leaked to legacy tools or discovery was not allowed")
 	}
 	for _, requested := range [][]string{
-		nil, {"edit_file"}, {"run_check"}, {"find_path", "find_path"}, {"calculate", "shell"},
+		nil, {"edit"}, {"write"}, {"edit_file"}, {"run_check"}, {"find_path", "find_path"}, {"calculate", "shell"},
 	} {
 		if ValidNativeTools(requested) {
 			t.Fatalf("accepted uncallable native tools: %v", requested)

@@ -194,7 +194,7 @@ func (a *console) edit(k key) {
 }
 
 func (a *console) handle(k key) bool {
-	if a.screen != "chat" || a.layer == "picker" || a.layer == "sessions" || a.layer == "activity" || a.layer == "model-info" || a.layer == "chat-consent" {
+	if a.screen != "chat" || a.layer == "picker" || a.layer == "sessions" || a.layer == "activity" || a.layer == "model-info" || a.layer == "chat-consent" || a.chatSheet() {
 		switch k.name {
 		case "wheel-up":
 			k.name = "up"

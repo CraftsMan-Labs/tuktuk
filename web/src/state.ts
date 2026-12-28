@@ -43,7 +43,7 @@ export interface EffectIntent {
 export interface Observation { tool: string; input: string; result: string; feedback?: string; callId?: string }
 export interface WorkspaceCheck { path: string; args: string[] | null; sha256: string }
 export interface WorkspaceGrant { id: string; files: string[]; tools: string[]; check?: WorkspaceCheck }
-export interface WorkspaceProposal { path: string; sha256: string; old?: string; new?: string; check?: WorkspaceCheck }
+export interface WorkspaceProposal { path: string; sha256: string; old?: string; new?: string; wholeFile?: boolean; check?: WorkspaceCheck }
 export interface AgentPreview {
   turn: number;
   maxTurns: number;
@@ -190,7 +190,7 @@ function sameCheck(a: WorkspaceCheck | undefined, b: WorkspaceCheck | undefined)
 }
 function sameProposal(a: WorkspaceProposal | undefined, b: WorkspaceProposal | undefined) {
   if (!a || !b) return a===b;
-  return a.path===b.path && a.sha256===b.sha256 && a.old===b.old && a.new===b.new && sameCheck(a.check,b.check);
+  return a.path===b.path && a.sha256===b.sha256 && a.old===b.old && a.new===b.new && a.wholeFile===b.wholeFile && sameCheck(a.check,b.check);
 }
 function sameAgent(a: AgentPreview | undefined, b: AgentPreview | undefined) {
   if (!a || !b) return a===b;

@@ -17,6 +17,7 @@ type composer struct {
 	saved   string
 	savedAt int
 	goal    int // Preferred column plus one for consecutive Up/Down moves.
+	paths   pathPicker
 }
 
 func (c *conversation) rememberDraft() {
@@ -293,7 +294,7 @@ func caretLine(lines []draftLine, cursor int) int {
 }
 
 func (a *console) composerHeight() int {
-	if a.busy() || a.findActive() {
+	if a.busy() && !a.canDraft() || a.findActive() {
 		return 1
 	}
 	return min(len(a.draftLines(a.width-7)), min(6, max(1, a.height/4)))
@@ -318,7 +319,7 @@ func (a *console) drawComposer(set func(int, string, string), top, height int) {
 			return
 		}
 	}
-	if a.busy() {
+	if a.busy() && !a.canDraft() {
 		set(top, ">  Draft paused while this request is in flight", "2")
 		return
 	}

@@ -218,12 +218,15 @@ func TestNativeStagedFindHistoryRequiresCurrentPaths(t *testing.T) {
 }
 
 func TestNativeScalarArgumentsAndReusedID(t *testing.T) {
-	calls := &nativeTurn{tools: []string{"calculate", "text_stats", "find", "read_file", "search", "go_diagnostics"},
+	calls := &nativeTurn{tools: []string{"calculate", "text_stats", "find", "read", "ls", "grep", "read_file", "search", "go_diagnostics"},
 		history: []nativeObservation{{id: "already_used"}}}
 	for _, tc := range []struct{ name, args, value string }{
 		{"calculate", `{"input":"1+2"}`, "1+2"},
 		{"text_stats", `{"input":"x\ny"}`, "x\ny"},
 		{"find", `{"pattern":"**/*.go"}`, "**/*.go"},
+		{"ls", `{"path":"."}`, "."},
+		{"read", `{"path":"src/main.go"}`, "src/main.go"},
+		{"grep", `{"pattern":"^func "}`, "^func "},
 		{"read_file", `{"path":"src/main.go"}`, "src/main.go"},
 		{"search", `{"query":"token"}`, "token"},
 		{"go_diagnostics", `{"path":"src/main.go"}`, "src/main.go"},

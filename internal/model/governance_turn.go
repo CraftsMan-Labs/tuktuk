@@ -159,12 +159,12 @@ func agentDataFields(prompt string, a *AgentContext, decide func(string) string)
 			if obs, ok := strings.CutPrefix(pointer, "/observations/"); ok {
 				index, name, _ := strings.Cut(obs, "/")
 				mutable = name == "input" || name == "result" || name == "feedback"
-				if i, err := strconv.Atoi(index); err == nil && i < len(a.History) && name == "input" && a.History[i].Tool == "edit_file" {
-					path, old, replacement, ok := workspace.EditFields(token.String())
+				if i, err := strconv.Atoi(index); err == nil && i < len(a.History) && name == "input" && workspaceChange(a.History[i].Tool) {
+					values, ok := workspace.ChangeFields(a.History[i].Tool, token.String())
 					if !ok {
 						return nil, errContractInput
 					}
-					for _, value := range [...]string{path, old, replacement} {
+					for _, value := range values {
 						switch decide(value) {
 						case actionDeny:
 							return nil, ErrGovernanceBlocked

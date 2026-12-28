@@ -265,7 +265,7 @@ func TestAgentInspectsDecodedEditObservation(t *testing.T) {
 	}))
 	defer server.Close()
 	root := testRoot(t)
-	tools := []string{"edit_file"}
+	tools := []string{"edit_file", "edit", "write"}
 	w := workspace.Grant{ID: "staged", Files: []string{"private.go", "safe.go"}, Tools: tools}
 	writeConfig(t, root, config{Accounts: map[string]grant{
 		"lab": {
@@ -273,13 +273,15 @@ func TestAgentInspectsDecodedEditObservation(t *testing.T) {
 			Inspection: inspectionPolicy{regexp.MustCompile(`^private\.go$`), regexp.MustCompile(`^private\nfield$`)},
 		},
 	}})
-	for _, input := range []string{
-		`{"path":"private.go","old":"before","new":"after"}`,
-		`{"path":"safe.go","old":"private\nfield","new":"after"}`,
-		`{"path":"safe.go","old":"before","new":"private\nfield"}`,
+	for _, tc := range []struct{ tool, input string }{
+		{"edit_file", `{"path":"private.go","old":"before","new":"after"}`},
+		{"edit_file", `{"path":"safe.go","old":"private\nfield","new":"after"}`},
+		{"edit_file", `{"path":"safe.go","old":"before","new":"private\nfield"}`},
+		{"edit", `{"path":"safe.go","edits":[{"oldText":"a","newText":"b"},{"oldText":"x","newText":"private\nfield"}]}`},
+		{"write", `{"path":"safe.go","content":"private\nfield"}`},
 	} {
 		const goal = "Review the change."
-		history := []agent.Observation{{Tool: "edit_file", Input: input, Result: "applied"}}
+		history := []agent.Observation{{Tool: tc.tool, Input: tc.input, Result: "applied"}}
 		for _, revised := range []bool{false, true} {
 			if revised {
 				history[0].Result = "not applied"

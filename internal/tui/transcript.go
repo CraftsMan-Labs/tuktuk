@@ -62,6 +62,7 @@ type transcriptLayout struct {
 	fittingWidth   int // accumulated while laying out one message
 	partialWidth   int
 	open           bool
+	folded         bool
 }
 
 func (a *console) transcript() {
@@ -128,6 +129,9 @@ func (a *console) transcript() {
 				var fits int
 				if entry.find != nil {
 					fits = t.localSearch(entry.find)
+				} else if t.folded && entry.call != nil {
+					t.add(fit("Tool · "+chatSafe(entry.call.Tool)+"   "+chatSafe(entry.call.Input), n), transcriptLocal)
+					t.add("  Ctrl-O to show output", transcriptQuote)
 				} else {
 					fits = t.toolCall(entry)
 				}
@@ -168,7 +172,7 @@ func (a *console) transcript() {
 			if t.open {
 				t.add("[-] Execution   Ctrl-] close", transcriptExecution)
 				t.wrap(chatSafe(t.runID), "    Run ID: ", "            ", transcriptBody, false, nil)
-				t.add("    Ctrl-O inspect this run", transcriptBody)
+				t.add("    /inspect opens this run", transcriptBody)
 			} else {
 				t.add("[+] Execution   Ctrl-] details", transcriptExecution)
 			}
@@ -227,6 +231,22 @@ func (a *console) chatViewport() {
 		}
 		a.chatRoom = room
 	}
+}
+
+func (a *console) foldToolOutput() {
+	t := &a.chatLayout
+	for i, entry := range a.chat.entries {
+		if entry.call == nil {
+			continue
+		}
+		t.folded = !t.folded
+		a.notice = ""
+		// The prefix preceding the first affected call is still valid.
+		t.blocks = t.blocks[:entry.after+i]
+		a.transcript()
+		return
+	}
+	a.notice = "No tool output in this chat"
 }
 
 func (a *console) chatScrollKey(k key) bool {

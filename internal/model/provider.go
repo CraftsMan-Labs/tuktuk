@@ -260,6 +260,11 @@ func (s service) inferText(ctx context.Context, root *os.Root, input TextRequest
 	}, onDelta)
 }
 
+func workspaceChange(tool string) bool {
+	c, ok := agent.ContractFor(tool)
+	return ok && c.Execution == agent.WorkspaceEdit
+}
+
 // Inspect raw values as well as the assembled prompt. JSON quoting can hide
 // delimiters or bypass anchored rules.
 func inspectAgent(inspection inspectionPolicy, a *AgentContext) error {
@@ -272,12 +277,12 @@ func inspectAgent(inspection inspectionPolicy, a *AgentContext) error {
 			return ErrSensitiveInput
 		}
 		switch {
-		case o.Tool == "edit_file":
-			path, old, replacement, ok := workspace.EditFields(o.Input)
+		case workspaceChange(o.Tool):
+			values, ok := workspace.ChangeFields(o.Tool, o.Input)
 			if !ok {
 				return errContractInput
 			}
-			if inspection.matches(path) || inspection.matches(old) || inspection.matches(replacement) {
+			if slices.ContainsFunc(values, inspection.matches) {
 				return ErrSensitiveInput
 			}
 		case workspace.IsTool(o.Tool) && !workspace.ValidInput(o.Tool, o.Input):

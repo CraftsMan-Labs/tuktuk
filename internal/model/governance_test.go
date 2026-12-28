@@ -100,7 +100,7 @@ func TestGovernanceAgentPayloadAndNestedHistory(t *testing.T) {
 	t.Setenv("TUKTUK_PROFILE", "connected")
 	root := testRoot(t)
 	writeGovernanceFixture(t, root, `{"accounts":{"lab":{"mode":"local","url":"http://127.0.0.1:1234/v1","models":["demo"],
-		"workspaces":{"demo":{"id":"work","files":["doc.txt"],"tools":["edit_file"]}}}},
+		"workspaces":{"demo":{"id":"work","files":["doc.txt"],"tools":["edit_file","write","edit"]}}}},
 		"governance":{"rules":{"private":"^first\nsecond$","denied":"^stop\nnow$","markup":"Turn 3 of 3"},"models":{
 		"lab":{"url":"http://127.0.0.1:1234/v1","models":{"demo":{"private":"redact","denied":"deny","markup":"redact"}}}}}}`)
 	var sent turnRequest
@@ -145,6 +145,23 @@ func TestGovernanceAgentPayloadAndNestedHistory(t *testing.T) {
 			t.Fatalf("classified history escaped: %q, %v, calls %d", out.Text, err, calls)
 		}
 	}
+	for _, tc := range []struct{ tool, input string }{
+		{"write", `{"path":"doc.txt","content":"first\nsecond"}`},
+		{"edit", `{"path":"doc.txt","edits":[{"oldText":"x","newText":"y"},{"oldText":"a","newText":"first\nsecond"}]}`},
+	} {
+		a.Tools = []string{tc.tool}
+		a.History[0] = agent.Observation{Tool: tc.tool, Input: tc.input, Result: "not applied", Feedback: "revise"}
+		if _, err := infer(); err != nil || !strings.Contains(sent.Input[0].Content, `"input":"`+redactionMarker+`"`) {
+			t.Fatalf("nested %s input not redacted: %v", tc.tool, err)
+		}
+		calls = 0
+		a.History[0].Input = strings.Replace(tc.input, `first\nsecond`, `stop\nnow`, 1)
+		if _, err := infer(); !errors.Is(err, ErrGovernanceBlocked) || calls != 0 {
+			t.Fatalf("nested %s input escaped: %v", tc.tool, err)
+		}
+	}
+	a.Tools = []string{"edit_file"}
+	a.History[0] = agent.Observation{Tool: "edit_file", Input: edit, Result: "clean"}
 	a.History[0].Feedback = "clean"
 	a.Turn = 3
 	if _, err := infer(); !errors.Is(err, ErrGovernanceBlocked) || calls != 0 {

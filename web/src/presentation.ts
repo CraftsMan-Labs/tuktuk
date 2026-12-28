@@ -98,12 +98,14 @@ function workspaceEvidence(workspace: string, proposal: WorkspaceProposal) {
   if (!proposal.check) {
     const change = el("div","","workspace-replacement");
     for (const [label,value,kind] of [
-      ["Exact old text",proposal.old ?? "","old"],
-      ["Exact replacement text",proposal.new ?? "","new"],
+      [proposal.wholeFile ? "Entire current file" : "Exact old text",proposal.old ?? "","old"],
+      [proposal.wholeFile ? "Entire replacement file" : "Exact replacement text",proposal.new ?? "","new"],
     ] as const) {
       const part = el("div","",`workspace-${kind}`);
       part.append(el("h5",label));
-      if (kind==="new" && !value) {
+      if (proposal.wholeFile && !value) {
+        part.append(el("p",kind==="new" ? "This will empty the file." : "The file is empty.","model-guidance"));
+      } else if (kind==="new" && !value) {
         part.append(el("p","Empty replacement — deletes the matched text.","model-guidance"));
       } else {
         part.append(modelPrompt(value,label,false));

@@ -1,6 +1,6 @@
 # TukTuk
 
-Run a JSON workflow from the terminal, review it in the browser and resume it after a server restart. The Linux executable includes the server, CLI and web assets. No Pi or Node.js is required at runtime. Workflows without model steps and local file searches do not need a model or external service.
+Chat with a model, review a workflow in the browser or resume it after a server restart. The Linux executable includes the server, CLI and web assets. You don't need Pi or Node.js at runtime.
 
 **Use synthetic data.** The journal stores workflows, inputs, signals, prompts and output in plaintext. Deployment controls do not constitute approval for classified use.
 
@@ -72,6 +72,8 @@ Drag to select text and use your terminal’s copy shortcut (usually Ctrl-Shift-
 
 Type `/` to see commands. Use the arrows to select, Tab to complete, Enter to run, or Esc to dismiss.
 
+### Native chat
+
 For a ChatGPT plan, enter `/login`. Review the account and cloud access, then press Enter to open the system browser. On the same computer, authorize TukTuk and plan usage. Press `u` for the private link if the browser doesn't open. Esc cancels a pending sign-in. After authorization, select a model with the arrows and Enter. `/logout` removes the selected account's local tokens and requests revocation. It doesn't delete runs.
 
 On a fresh home, signing in creates private `models.json` with the `connected` profile, a `personal` account and the currently visible ChatGPT model IDs. New models aren't automatically granted. With an existing file, `/login` only offers already permitted ChatGPT accounts and never rewrites the file. Restricted and air-gapped deployments cannot enable cloud access. See [cloud access](#cloud-access) for account eligibility and managed setup.
@@ -84,17 +86,23 @@ Press Ctrl-P or enter `/model` to list models available to your [configured acco
 
 With a fresh model selection, [chat tools](#use-tools-in-chat) are on and Enter opens a request review. Press Ctrl-G to turn them off; then Enter authorizes one text-only request with the current conversation. Each send creates a local run. The journal retains the transcript before redaction and the reply in plaintext. Use `/find` for a [local search](#find-a-file-or-folder) without a model.
 
-Use Ctrl-J for a newline, PgUp/PgDn to scroll, Ctrl-U to clear a draft, `/new` to clear the conversation, or `/quit` to exit. The encoded conversation must fit 16 KiB. Changing model or account binding resets the conversation. This does not delete previous runs.
+Use Shift-Enter or Ctrl-J for a newline, PgUp/PgDn to scroll, Ctrl-U to clear a draft, `/new` to clear the conversation, or `/quit` to exit. Type ahead while a reply streams; the draft stays unsent until you submit it after the reply. The encoded conversation must fit 16 KiB. Changing model or account binding resets the conversation. This does not delete previous runs.
 
 Chat shows printable Unicode directly and displays control characters as escapes.
 
 | In chat | Action |
 | --- | --- |
+| Ctrl-L or `/model lab/demo` | Open the model picker, optionally filtered by account and model. |
+| `/session` or `/hotkeys` | Check the current run, history size and available tools, or show keyboard shortcuts. |
+| `@` or Tab | Search or complete a staged path. Inserts text, not file contents. |
 | Ctrl-R or `/resume` | Search completed conversations. Use Left/Right for more pages. An uncached destination opens read-only until you select the original model and binding. |
 | `/branch` | Choose the last turn to keep. The next send starts an independent run. |
+| `/fork` | Choose an earlier question to edit. Keep only the turns before it. |
 | Ctrl-T or `/activity` | Find active tasks. Tab filters to decisions. Enter opens the task for review. |
 | Ctrl-G | Toggle chat tools for the selected destination. |
-| Ctrl-] / Ctrl-O | Expand execution details / open the run inspector. |
+| `/settings` | Change the model request limit for this destination until you switch models or exit. Select 1 for text only. |
+| Ctrl-O | Collapse or expand tool output. |
+| Ctrl-] or `/inspect` | Expand execution details or open the run inspector. |
 
 While a reply streams, treat the text as provisional. Only a recorded answer becomes part of conversation history. If the connection breaks, inspect the run before retrying. Closing the client does not cancel an accepted request.
 
@@ -130,10 +138,10 @@ Use the activity button in the header to inspect active tasks or filter to appro
 
 Tools are on for a fresh model selection. Press Ctrl-G in terminal chat or use the **Tools** toggle beside the browser composer to switch to text-only chat. A different account, model or binding starts with its own default. You cannot continue an existing transcript under a different binding. No plugin is required.
 
-Send your question, then review the destination, exact prompt, tools, staged paths (if any) and maximum model requests before accepting potential charges. In the terminal, use PgDn or End to read through the preview, type `authorize` and press Enter. In the browser, confirm in **Review request**. The clients authorize up to **four model requests**, not four tool calls: at most one native call can run per attempt and the last request is text-only. A model can answer without using a tool and finish early. For example, ask `Use calculate to multiply 123 by 37, then report the result.`
+Send your question, then review the destination, exact prompt, tools, staged paths (if any) and maximum model requests before accepting potential charges. In the terminal, use PgDn or End to read through the preview, then press Ctrl-S or type `authorize` and press Enter. In the browser, confirm in **Review request**. The default is **four model requests**, not four tool calls. Only one tool can run per request and the last request is text-only. In the terminal, use `/settings` to select a limit from 2 to 8 for tool-enabled chat. A model can answer early. Try `Use calculate to multiply 123 by 37, then report the result.`
 
 - `calculate` and `text_stats` do bounded local computation. A permitted `find_path` call pauses for a [local lookup decision](#find-a-file-or-folder); it does not give the model direct filesystem access.
-- For a local model with an explicit [staged workspace grant](#review-a-coding-agent), chat can also offer the listed read tools: `find` for relative path globs, `read_file` for text, `search` for literal content matches and `go_diagnostics` for syntax. Review every granted path before authorizing. For example, after granting `find`, ask `Which staged paths match **/*.go?` Chat cannot edit files, run checks or search an unlisted path.
+- For a local model with an explicit [staged workspace grant](#review-a-coding-agent), chat can offer `ls` for directory entries, `find` for path globs, `read` or `read_file` for text, `grep` for regular expressions, `search` for literal matches and `go_diagnostics` for syntax. Grant each tool by name. Review every granted path before authorizing. Native chat cannot edit files, run checks or search an unlisted path.
 
 Responses, Chat Completions and Anthropic Messages use their native tool protocols. The selected model and endpoint must support them. TukTuk does not fall back to another model or interpret assistant text, JSON or a printed `/find` as a tool call.
 
@@ -446,7 +454,7 @@ Add `workspaces` to the `lab` account in `models.json`. The key `demo` must matc
 {
   "mode":"local","url":"http://127.0.0.1:8080/v1","models":["demo"],
   "workspaces":{
-    "demo":{"id":"sample","files":["add.go"],"tools":["find","read_file","search","go_diagnostics","edit_file"]}
+    "demo":{"id":"sample","files":["add.go"],"tools":["ls","find","read","grep","go_diagnostics","edit"]}
   }
 }
 ```
@@ -456,8 +464,8 @@ Save `workflows/fix.json`:
 ```json
 {"version":1,"id":"fix","start":"repair","steps":[
   {"id":"repair","type":"agent","account":"lab","model":"demo",
-   "prompt":"Read add.go. Fix Add with edit_file, check Go syntax and report what changed.",
-   "tools":["read_file","edit_file","go_diagnostics"],"maxTurns":5,"next":"done"},
+   "prompt":"Read add.go. Fix Add with edit, check Go syntax and report what changed.",
+   "tools":["read","edit","go_diagnostics"],"maxTurns":5,"next":"done"},
   {"id":"done","type":"end"}
 ]}
 ```
@@ -467,13 +475,19 @@ Start `./tuktuk run fix input.json` with `{}`. Review the account, allowed files
 | Tool | Input and result |
 | --- | --- |
 | `find` | Relative glob (for example `**/*.go`). Finds paths among granted staged files only. A bare basename pattern matches at any depth; a trailing `/` matches ancestor directories of granted files. No host scan or extra access. |
-| `read_file` | Relative path. Returns bounded file text. |
+| `ls` | Staged directory or `.` for the root. Lists immediate granted entries, with `/` after directories. |
+| `read`, `read_file` | Relative path. Returns bounded file text. Each name needs its own grant. |
+| `grep` | Go regular expression. Searches lines of granted files. |
 | `search` | Literal text. Returns matching lines with file names and line numbers. |
 | `go_diagnostics` | Relative path. Reports Go syntax errors without building, loading dependencies or running the program. |
+| `edit` | A JSON string such as `{"path":"add.go","edits":[{"oldText":"a - b","newText":"a + b"}]}`. Each match must be unique in the original file. Replacements cannot overlap. Review the combined span, including text between matches. |
+| `write` | A JSON string such as `{"path":"notes.txt","content":"Ready\n"}`. Replaces the entire staged file. Empty content clears it. To write a new document, stage an empty file first and grant its path. |
 | `edit_file` | A JSON string such as `{"path":"add.go","old":"a - b","new":"a + b"}` in the `input` field. The old text must match exactly once. An empty replacement deletes that match. |
 | `run_check` | Relative path. Sends the entire file to the approved checker on stdin. Returns pass or fail, never process output. |
 
-Each edit or check pauses the agent. Inspect the **file SHA-256** and exact replacement or command. [Return the proposal for revision](#return-an-agent-draft-for-revision), or approve or reject it in the browser or CLI using the current `task.model.seq`:
+Add `write` to both tool lists only for a workflow that needs whole-file replacement. The 512-byte tool input limit includes the inner JSON. Each side of the review must fit 4,096 UTF-8 bytes. For `write` this includes the entire original file. Chat never receives edit, write or process permissions.
+
+Each edit, write or check pauses the agent. Inspect the **file SHA-256** and exact replacement or command. [Return the proposal for revision](#return-an-agent-draft-for-revision), or approve or reject it in the browser or CLI using the current `task.model.seq`:
 
 ```sh
 ./tuktuk workspace <run-id> <task-id> <seq> approve
@@ -486,7 +500,7 @@ API clients must send `workspace` (the reviewed workspace ID) alongside `maxTurn
 
 ### Workspace limits and trust
 
-Linux must expose `/proc/self/fd` and `/proc/self/fdinfo` so TukTuk can open the checked file descriptor and reject mount crossings. `read_file` marks a shortened result with `[truncated]`.
+Linux must expose `/proc/self/fd` and `/proc/self/fdinfo` so TukTuk can open the checked file descriptor and reject mount crossings. `read` and `read_file` mark a shortened result with `[truncated]`.
 
 Use a dedicated private directory tree owned by the service account (`0700` directories, `0600` files or `0400` for read-only files). Stage regular UTF-8 text up to 64 KiB per file. Use ASCII letters, digits, `_` and `-` in names, with dots permitted after the first character of each path component. Links, mount crossings and unlisted paths are not allowed. Results are bounded to 4,096 bytes. File contents and proposals may remain in plaintext in the journal even when inspection blocks inference. Use separate stages for different trust boundaries. Do not run another writer against a live stage.
 

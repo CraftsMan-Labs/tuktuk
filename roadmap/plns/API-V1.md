@@ -74,7 +74,9 @@ Each committed request intent spends an attempt, even if no reply arrives. The m
 | --- | --- | --- |
 | `calculate`, `text_stats` | `{"input":"…"}` | Bounded integer arithmetic or text counts. |
 | `find` | `{"pattern":"**/*.go"}` | Relative path glob against staged grant entries only. Supports `*`, `?`, character classes and `**` as a path segment. A bare pattern matches basenames at any depth; a trailing `/` matches only ancestor directories of granted files. Patterns are limited to 512 bytes. No host walk. |
-| `read_file`, `go_diagnostics` | `{"path":"add.go"}` | Granted relative path. Returns bounded text or Go syntax diagnostics. |
+| `ls` | `{"path":"."}` | Lists immediate entries under a staged directory, derived only from granted paths. Use `.` at the root. |
+| `read`, `read_file`, `go_diagnostics` | `{"path":"add.go"}` | Granted relative path. Returns bounded text or Go syntax diagnostics. Each name requires its own grant. |
+| `grep` | `{"pattern":"^func "}` | Go regular expression matched against lines in granted staged files. |
 | `search` | `{"query":"synthetic text"}` | Literal text search across granted staged files. Returns paths, line numbers and matching lines. |
 | `find_path` | `{"kind":"file","name":"gummy.py"}` | [Pauses for operator review](#decide-a-chat-lookup). The model receives a fixed status or one explicitly shared file result. The model cannot supply a path, scope or sharing decision. |
 

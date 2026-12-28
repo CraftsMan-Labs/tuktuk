@@ -187,7 +187,7 @@ func confirmModel(input io.Reader, output io.Writer, runID, taskID string, pendi
 			if !ok || account.Mode != "local" || !g.Allows(agent.Tools) || (agent.Workspace != "" && agent.Workspace != g.ID) {
 				return errors.New("workspace tools are not granted for this local model")
 			}
-			if _, err := fmt.Fprintf(output, "Workspace: %q\nFiles: %q\nEach edit or check requires separate approval.\n", g.ID, g.Files); err != nil {
+			if _, err := fmt.Fprintf(output, "Workspace: %q\nFiles: %q\nEach edit, write or check requires separate approval.\n", g.ID, g.Files); err != nil {
 				return err
 			}
 			if slices.Contains(agent.Tools, "run_check") {

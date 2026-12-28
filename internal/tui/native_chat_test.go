@@ -32,7 +32,7 @@ func TestNativeChatConsentLiveToolsAndSequentialFind(t *testing.T) {
 		Account: "lab", Mode: "local", Status: "ready", Binding: strings.Repeat("a", 64),
 		Models: []string{"demo", "plain"}, LocalFind: true, URL: "http://127.0.0.1:1234/v1",
 		Workspaces: map[string]workspace.Grant{"demo": {
-			ID: "staged", Files: []string{"cmd/main.go", "README.md"}, Tools: []string{"search", "edit_file", "find", "read_file"},
+			ID: "staged", Files: []string{"cmd/main.go", "README.md"}, Tools: []string{"search", "edit_file", "find", "read_file", "edit", "write"},
 		}},
 	}
 	tools := []string{"calculate", "text_stats", "find_path", "search", "find", "read_file"}
@@ -99,7 +99,7 @@ func TestNativeChatConsentLiveToolsAndSequentialFind(t *testing.T) {
 	a.openChat()
 	a.showModels([]model.Account{account})
 	a.handle(key{name: "enter"})
-	if frame := strings.Join(a.frame(), "\n"); !strings.Contains(frame, "Tools / up to 4 calls / Ctrl-G") ||
+	if frame := strings.Join(a.frame(), "\n"); !strings.Contains(frame, "Tools / up to 4 model requests / Ctrl-G") ||
 		!strings.Contains(frame, "Enter reviews chat history") || a.busy() {
 		t.Fatal("model selection did not default to review with tools", frame)
 	}
@@ -118,7 +118,7 @@ func TestNativeChatConsentLiveToolsAndSequentialFind(t *testing.T) {
 			t.Fatalf("consent omitted %q: %s", text, previewText)
 		}
 	}
-	if strings.Contains(previewText, "edit_file") {
+	if strings.Contains(previewText, "edit") || strings.Contains(previewText, "write") {
 		t.Fatal("a write tool entered chat consent")
 	}
 	a.handle(key{name: "end"})

@@ -58,6 +58,8 @@ func (a *console) decide(verb string) {
 		details := []string{m.Account + " / " + m.Model, "Workspace  " + m.Agent.Workspace, "File  " + quote(p.Path), "SHA-256  " + p.SHA256}
 		if p.Check != nil {
 			details = append(details, "Entire file on stdin to: "+encoded(p.Check))
+		} else if p.WholeFile {
+			details = append(details, "Replace entire file  "+quote(p.Old), "With  "+quote(p.New))
 		} else {
 			details = append(details, "Replace once  "+quote(p.Old), "With  "+quote(p.New))
 		}
@@ -164,7 +166,7 @@ func (a *console) modelConsent(accounts []model.Account) error {
 						details = append(details, "  "+quote(path))
 					}
 				} else {
-					details = append(details, "Workspace grant  "+encoded(g), "Each edit or check requires separate approval.")
+					details = append(details, "Workspace grant  "+encoded(g), "Each edit, write or check requires separate approval.")
 				}
 			}
 			if p.ReviewFinal {

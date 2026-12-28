@@ -155,7 +155,11 @@ func (r *run) expectedWorkspace(t *task, s plan.Step, c change) (change, bool) {
 func (t *task) actionResult(result string) (change, bool) {
 	o := t.model.agent.pending.request
 	switch o.Tool {
-	case "edit_file":
+	case "write":
+		if result != "write applied" {
+			return change{}, false
+		}
+	case "edit", "edit_file":
 		if result != "edit applied" {
 			return change{}, false
 		}

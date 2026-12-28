@@ -353,7 +353,7 @@ interface ModelCard {
 }
 const modelAttempts = new Map<string,ModelAttempt>();
 const modelKey = (runId: string, taskId: string) => `${runId}:${taskId}`;
-const workspaceTools: Record<string,true> = {find:true,read_file:true,search:true,go_diagnostics:true,edit_file:true,run_check:true};
+const workspaceTools: Record<string,true> = {find:true,read:true,ls:true,grep:true,read_file:true,search:true,go_diagnostics:true,edit:true,write:true,edit_file:true,run_check:true};
 
 function workspaceGrant(account: ModelAccount | undefined, name: string) {
   const grants = account?.mode==="local" ? account.workspaces : undefined;
@@ -442,7 +442,7 @@ function agentReviewCard(runId: string, task: Task, model: ModelProposal, checkp
   const agent = model.agent;
   const draft = agent?.draft;
   const proposal = agent?.proposal;
-  const title = proposal?.check ? "check" : "edit";
+  const title = proposal?.check ? "check" : proposal?.wholeFile ? "file overwrite" : "edit";
   const heading = el("h4",answer ? "Review final answer" : awaiting ? `Review workspace ${title}` : "Workspace operation in progress");
   heading.id = answer ? answerHeading(task.id) : workspaceHeading(task.id);
   const focus = <T extends HTMLElement>(node: T, part: string) => {
@@ -494,7 +494,7 @@ function agentReviewCard(runId: string, task: Task, model: ModelProposal, checkp
   error.setAttribute("role","alert");
   const actions = el("footer");
   const primary = answer ? "accept" : "approve";
-  const approveLabel = answer ? "Accept draft" : proposal?.check ? "Approve and run check" : "Approve exact replacement";
+  const approveLabel = answer ? "Accept draft" : proposal?.check ? "Approve and run check" : proposal?.wholeFile ? "Replace entire file" : "Approve exact replacement";
   const rejectLabel = answer ? "Reject draft and stop agent" : proposal?.check ? "Reject check and stop agent" : "Reject edit and stop agent";
   const approve = focus(el("button",approveLabel,"primary"),primary);
   const reject = focus(el("button",rejectLabel,"danger"),"reject");
@@ -1360,7 +1360,7 @@ async function confirmModel(run: Run, task: Task, model: ModelProposal, account:
     const finish = agent.reviewFinal
       ? " A final answer is held for review; the workflow continues only if you accept it."
       : " The agent stops when it gives a final answer, reaches its turn limit, is cancelled, or cannot continue.";
-    description.textContent = `Authorize up to ${calls} using only the account and model below. The prompt is shown before any policy redaction. The model can use only the listed tools; later prompts include recorded tool input and results.${disclosure}${grant ? " Workspace access is limited to the grant shown. An edit or check pauses the agent for a separate decision." : ""}${finish}`;
+    description.textContent = `Authorize up to ${calls} using only the account and model below. The prompt is shown before any policy redaction. The model can use only the listed tools; later prompts include recorded tool input and results.${disclosure}${grant ? " Workspace access is limited to the grant shown. Each edit, write or check pauses the agent for a separate decision." : ""}${finish}`;
     const promptTitle = agentPromptTitle(agent.turn);
     evidence.replaceChildren(modelEvidence(account,model.model),agentScope(agent),...(grant ? [workspaceScope(grant)] : []),el("h3",promptTitle),modelPrompt(model.prompt,promptTitle));
     const history = hasFeedback && agentHistory(agent);

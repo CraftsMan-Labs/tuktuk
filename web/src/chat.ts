@@ -33,7 +33,7 @@ const provider = {local:"Local endpoint",api:"OpenAI API key",chatgpt:"ChatGPT p
   custom:"Custom API · Chat Completions","custom-responses":"Custom API · Responses",anthropic:"Anthropic Messages"};
 
 const modelCallLimit = 4;
-const stagedReads: Record<string,true> = {find:true,read_file:true,search:true,go_diagnostics:true};
+const stagedReads: Record<string,true> = {find:true,read:true,ls:true,grep:true,read_file:true,search:true,go_diagnostics:true};
 interface ToolChoice extends ToolScope { files?: string[] }
 
 function toolChoice(account: ModelAccount, model: string): ToolChoice {
@@ -209,7 +209,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
     modelButton.disabled = Boolean(busy);
     toolsButton.disabled = !account || Boolean(busy || mustInspect);
     toolsButton.setAttribute("aria-pressed",String(Boolean(account && toolsOn)));
-    wording(toolsButton,!target ? "Tools" : toolsOn ? `Tools on · up to ${modelCallLimit} calls` : "Tools off");
+    wording(toolsButton,!target ? "Tools" : toolsOn ? `Tools on · up to ${modelCallLimit} model requests` : "Tools off");
     fresh.disabled = Boolean(busy);
     clear.hidden = !draft.value || Boolean(busy || mustInspect);
     form.hidden = Boolean(progress?.bound);
@@ -604,7 +604,7 @@ export function createChat({catalog,refreshCatalog,showAccounts,modelEvidence,re
         wording(reviewDescription,choice
           ? "Review the exact prompt, tool access and model call budget. Each attempt may incur usage or charges under the billing mode shown. Tool results can go to this model. Local searches require separate approval; sharing file text requires its own decision and match paths stay private."
           : "Review the destination and exact prompt, including any previous turns. Policy may block or redact the prompt. Tools are off. Workflow inputs are not added automatically.");
-        wording(authorize,choice ? `Authorize up to ${choice.maxTurns} calls` : "Authorize one request");
+        wording(authorize,choice ? `Authorize up to ${choice.maxTurns} model requests` : "Authorize one request");
         reviewEvidence.replaceChildren(modelEvidence(account,destination.model));
         if (choice) reviewEvidence.append(el("h3","Tool access"),toolEvidence(choice));
         reviewEvidence.append(el("h3","Exact prompt"),modelPrompt(preview.prompt));

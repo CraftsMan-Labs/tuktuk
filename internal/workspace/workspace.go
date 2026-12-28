@@ -13,6 +13,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,9 +32,14 @@ const truncated = "\n[truncated]"
 
 const (
 	readFile      = "read_file"
+	read          = "read"
+	ls            = "ls"
+	grep          = "grep"
 	search        = "search"
 	find          = "find"
 	goDiagnostics = "go_diagnostics"
+	edit          = "edit"
+	write         = "write"
 	editFile      = "edit_file"
 	runCheck      = "run_check"
 )
@@ -60,16 +66,17 @@ type Grant struct {
 }
 
 type Proposal struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-	Old    string `json:"old,omitempty"`
-	New    string `json:"new,omitempty"`
-	Check  *Check `json:"check,omitempty"`
+	Path      string `json:"path"`
+	SHA256    string `json:"sha256"`
+	Old       string `json:"old,omitempty"`
+	New       string `json:"new,omitempty"`
+	Check     *Check `json:"check,omitempty"`
+	WholeFile bool   `json:"wholeFile,omitzero"`
 }
 
 func IsTool(name string) bool {
 	switch name {
-	case readFile, search, find, goDiagnostics, editFile, runCheck:
+	case read, ls, grep, readFile, search, find, goDiagnostics, edit, write, editFile, runCheck:
 		return true
 	default:
 		return false
@@ -77,7 +84,7 @@ func IsTool(name string) bool {
 }
 
 func (g Grant) Valid() bool {
-	if len(g.ID) == 0 || len(g.ID) > 64 || len(g.Files) == 0 || len(g.Files) > maxFiles || len(g.Tools) == 0 || len(g.Tools) > 6 {
+	if len(g.ID) == 0 || len(g.ID) > 64 || len(g.Files) == 0 || len(g.Files) > maxFiles || len(g.Tools) == 0 {
 		return false
 	}
 	for i := range len(g.ID) {
@@ -152,15 +159,23 @@ func textControlsOK[S ~string | ~[]byte](s S) bool {
 
 func ValidInput(tool, input string) bool {
 	switch tool {
+	case edit, write:
+		_, ok := parseChange(tool, input)
+		return ok
 	case editFile:
 		_, _, _, ok := EditFields(input)
 		return ok
+	case ls:
+		return input == "." || validPath(strings.TrimSuffix(input, "/"))
+	case grep:
+		_, err := compileGrep(input)
+		return err == nil
 	case search:
 		return input != "" && len(input) <= maxInputBytes && utf8.ValidString(input) && textControlsOK(input)
 	case find:
 		_, ok := parseGlob(input)
 		return ok
-	case readFile, goDiagnostics, runCheck:
+	case read, readFile, goDiagnostics, runCheck:
 		return validPath(input)
 	default:
 		return false
@@ -176,7 +191,9 @@ func ValidReadResult(tool, input, result string) bool {
 	case find:
 		pattern, ok := parseGlob(input)
 		return ok && pattern.validResult(result)
-	case readFile, search, goDiagnostics:
+	case ls, grep:
+		return ValidInput(tool, input) && validRows(tool, input, result, nil)
+	case read, readFile, search, goDiagnostics:
 		// Keep the recorded v1 text checks unchanged for old journals.
 		return ValidInput(tool, input) && strings.IndexByte(result, 0) < 0
 	default:
@@ -207,7 +224,7 @@ func EditFields(input string) (path, old, replacement string, ok bool) {
 // ValidProposal binds the snapshot to the initiating tool input without accessing
 // the filesystem. Apply also checks the current grant and staged file contents.
 func ValidProposal(tool, input string, p Proposal) bool {
-	if len(p.SHA256) != sha256.Size*2 {
+	if len(p.SHA256) != sha256.Size*2 || p.WholeFile != (tool == write) {
 		return false
 	}
 	for i := range len(p.SHA256) {
@@ -217,6 +234,8 @@ func ValidProposal(tool, input string, p Proposal) bool {
 		}
 	}
 	switch tool {
+	case edit, write:
+		return validChange(tool, input, p)
 	case editFile:
 		path, old, replacement, ok := EditFields(input)
 		return ok && p.Path == path && p.Old == old && p.New == replacement && p.Check == nil
@@ -237,13 +256,27 @@ func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (r
 	}
 	path := input
 	var old, replacement string
+	var change changeInput
 	var glob relativeGlob
+	var re *regexp.Regexp
 	switch tool {
+	case edit, write:
+		var ok bool
+		change, ok = parseChange(tool, input)
+		if !ok {
+			return "", nil, errInput
+		}
+		path = change.path
 	case editFile:
 		var ok bool
 		path, old, replacement, ok = EditFields(input)
 		if !ok {
 			return "", nil, errInput
+		}
+	case grep:
+		re, err = compileGrep(input)
+		if err != nil {
+			return "", nil, err
 		}
 	case find:
 		var ok bool
@@ -256,7 +289,7 @@ func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (r
 			return "", nil, errInput
 		}
 	}
-	if tool != search && tool != find && !slices.Contains(g.Files, path) {
+	if tool != search && tool != find && tool != ls && tool != grep && !slices.Contains(g.Files, path) {
 		return "", nil, errNotGranted
 	}
 	s, err := openStage(root, g.ID)
@@ -265,6 +298,12 @@ func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (r
 	}
 	defer s.root.Close()
 	switch tool {
+	case ls:
+		result, err := listPaths(ctx, s, g.Files, input)
+		return result, nil, err
+	case grep:
+		result, err := grepFiles(ctx, s, g.Files, re)
+		return result, nil, err
 	case search:
 		result, err := searchFiles(ctx, s, g.Files, []byte(input))
 		return result, nil, err
@@ -272,18 +311,24 @@ func Prepare(ctx context.Context, root *os.Root, g Grant, tool, input string) (r
 		result, err := findPaths(ctx, s, g.Files, glob)
 		return result, nil, err
 	}
-	data, err := s.read(ctx, path, tool == editFile)
+	data, err := s.read(ctx, path, tool == editFile || tool == edit || tool == write)
 	if err != nil {
 		return "", nil, err
 	}
 	switch tool {
-	case readFile:
+	case read, readFile:
 		if len(data) > MaxResultBytes {
 			return string(resultPrefix(data, MaxResultBytes-len(truncated))) + truncated, nil, nil
 		}
 		return string(data), nil, nil
 	case goDiagnostics:
 		return syntaxDiagnostics(path, data), nil, nil
+	case edit, write:
+		start, end, text, err := change.span(data)
+		if err != nil {
+			return "", nil, err
+		}
+		return "", &Proposal{Path: path, SHA256: digest(data), Old: string(data[start:end]), New: text, WholeFile: tool == write}, nil
 	case editFile:
 		if _, err := editOffset(data, old, replacement); err != nil {
 			return "", nil, err
@@ -308,7 +353,7 @@ func Apply(ctx context.Context, root *os.Root, g Grant, tool, input string, p Pr
 	if tool == runCheck && (g.Check.Path != p.Check.Path || g.Check.SHA256 != p.Check.SHA256 || !slices.Equal(g.Check.Args, p.Check.Args)) {
 		return "", ErrStale
 	}
-	if tool == editFile {
+	if tool != runCheck {
 		select {
 		case editSlot <- struct{}{}:
 			defer func() { <-editSlot }()
@@ -329,7 +374,7 @@ func Apply(ctx context.Context, root *os.Root, g Grant, tool, input string, p Pr
 		return "", err
 	}
 	defer f.close()
-	data, err := f.read(ctx, tool == editFile)
+	data, err := f.read(ctx, tool != runCheck)
 	if err != nil {
 		return "", err
 	}
@@ -343,12 +388,31 @@ func Apply(ctx context.Context, root *os.Root, g Grant, tool, input string, p Pr
 		}
 		return string(resultPrefix(result, MaxResultBytes)), nil
 	}
-	at, err := editOffset(data, p.Old, p.New)
-	if err != nil {
-		return "", err
+	at := 0
+	switch tool {
+	case editFile:
+		at, err = editOffset(data, p.Old, p.New)
+		if err != nil {
+			return "", err
+		}
+	case edit:
+		// Validate uniqueness against the entire file, not just the reviewed span.
+		change, _ := parseChange(tool, input) // ValidProposal checked the input.
+		start, end, text, err := change.span(data)
+		if err != nil || string(data[start:end]) != p.Old || text != p.New {
+			return "", errProposal
+		}
+		at = start
+	case write:
+		if string(data) != p.Old {
+			return "", ErrStale
+		}
 	}
 	if err := f.replace(ctx, data[:at], p.New, data[at+len(p.Old):]); err != nil {
 		return "", err
+	}
+	if tool == write {
+		return "write applied", nil
 	}
 	return "edit applied", nil
 }

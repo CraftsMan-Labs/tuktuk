@@ -31,6 +31,10 @@ func printProposal(out io.Writer, p *workspace.Proposal) error {
 		_, err := fmt.Fprintln(out, "If approved, the checker will receive the entire file on stdin.")
 		return err
 	}
+	if p.WholeFile {
+		_, err := fmt.Fprintf(out, "Replace entire file: %+q\nWith: %+q\n", p.Old, p.New)
+		return err
+	}
 	_, err := fmt.Fprintf(out, "Replace once: %+q\nWith: %+q\n", p.Old, p.New)
 	return err
 }

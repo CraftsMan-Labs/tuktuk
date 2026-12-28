@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -19,6 +20,7 @@ type workspaceBrowser struct {
 	search                  string
 	offset, index           int
 	more, decisions, branch bool
+	fork                    bool
 	sessions                []engine.SessionSummary
 	activity                []engine.Activity
 }
@@ -165,7 +167,16 @@ func (a *console) workspaceKey(k key) {
 		}
 		if b.branch {
 			c := &a.chat
-			prefix := c.messages[:(b.index+1)*2]
+			end := (b.index + 1) * 2
+			if b.fork {
+				end -= 2
+				c.draft = c.messages[end]
+				if strings.HasPrefix(strings.TrimSpace(c.draft), "/") {
+					c.draft = strings.Replace(c.draft, "/", "//", 1)
+				}
+				c.cursor, c.draftSource = len(c.draft), c.target.modelKey()
+			}
+			prefix := c.messages[:end]
 			entries := c.entries
 			c.resetSession()
 			c.messages = prefix[:len(prefix):len(prefix)]
@@ -177,8 +188,12 @@ func (a *console) workspaceKey(k key) {
 					c.entries = append(c.entries, entry)
 				}
 			}
+			fork := b.fork
 			a.openChat()
 			a.notice = "Branch ready / next send creates a new run"
+			if fork {
+				a.notice = "Fork ready / edit the prompt before sending"
+			}
 		} else if a.layer == "activity" {
 			v := b.activity[b.index]
 			a.inspectRun(v.ID, v.TaskID)
@@ -215,6 +230,9 @@ func (a *console) drawSessions(set func(int, string, string), n int) {
 	title, hints := "Sessions", "Enter resume   Esc back   Ctrl-R refresh"
 	if b.branch {
 		title, hints = "Branch after turn", "Enter branch   Esc back"
+		if b.fork {
+			title, hints = "Fork before turn", "Enter edit prompt   Esc back"
+		}
 	} else if a.layer == "activity" {
 		title, hints = "Activity", "Enter inspect   Tab approvals   Esc back"
 		if b.decisions {

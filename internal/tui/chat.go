@@ -28,6 +28,7 @@ type conversation struct {
 	messages       []string
 	entries        []transcriptEntry // Operator-only rows, never part of messages.
 	textOnly       bool
+	requestLimit   int
 	callCount      int
 	preview        *chatPreview
 	draft          string
@@ -57,6 +58,7 @@ func (c *conversation) resetSession() {
 func (c *conversation) setDestination(d destination) {
 	if c.target.modelKey() != d.modelKey() {
 		c.textOnly = false
+		c.requestLimit = 0
 	}
 	c.target = d
 }
@@ -66,14 +68,19 @@ func (c *conversation) toolsEnabled() bool {
 }
 
 func (a *console) chatKey(k key) bool {
+	if a.chatSheet() {
+		a.chatSheetKey(k)
+		return false
+	}
 	c := &a.chat
 	if a.layer == "chat-consent" {
 		p := c.preview
+		quickSend := k.name == "\x13" && a.input == "" && a.scroll == a.maxScroll()
 		if k.name == "esc" {
 			a.input = ""
 			a.scroll = p.scroll
 			a.openChat()
-		} else if a.typedApproval(k, "authorize") {
+		} else if quickSend || a.typedApproval(k, "authorize") {
 			a.scroll = p.scroll
 			a.openChat()
 			a.submitChat(p)
@@ -105,6 +112,13 @@ func (a *console) chatKey(k key) bool {
 		a.pickModel(k)
 		return false
 	}
+	if a.layer == "" && !a.busy() && a.completePathKey(k) {
+		return false
+	}
+	if a.layer == "" && k.name == "\x0f" && (!a.busy() || a.canDraft()) {
+		a.foldToolOutput()
+		return false
+	}
 	if a.layer == "" && a.chatScrollKey(k) {
 		return false
 	}
@@ -129,6 +143,8 @@ func (a *console) chatKey(k key) bool {
 	if a.busy() {
 		if a.pending.kind == "models" {
 			a.editModelFilter(k)
+		} else if a.canDraft() {
+			a.composerKey(k)
 		}
 		return false
 	}
@@ -179,7 +195,7 @@ func (a *console) chatKey(k key) bool {
 			a.notice = ""
 		}
 		return false
-	case "\x10":
+	case "\x0c", "\x10":
 		a.openModels()
 	case "\x19":
 		a.retryFind()
@@ -187,16 +203,19 @@ func (a *console) chatKey(k key) bool {
 		a.openWorkspace("sessions")
 	case "\x14":
 		a.openWorkspace("activity")
-	case "\x0f":
-		if c.runID != "" {
-			a.inspectRun(c.runID, "")
-		}
 	default:
 		a.composerKey(k)
 		return false
 	}
 	a.notice = ""
 	return false
+}
+
+// Typing ahead never submits or authorizes another request.
+func (a *console) canDraft() bool {
+	return a.layer == "" && (a.pending.kind == "startup-models" ||
+		a.pending.kind == "submit" && a.pending.command != nil &&
+			(a.pending.command.verb == "chat" || a.pending.command.verb == "authorize"))
 }
 
 func (a *console) sendChat() bool {
@@ -228,6 +247,16 @@ func (a *console) sendChat() bool {
 		a.openOMT(queryText)
 		return false
 	}
+	if filter, ok := strings.CutPrefix(text, "/model "); ok {
+		if len(filter) > 256 || strings.ContainsAny(filter, "\r\n") {
+			a.notice = "Use one model filter up to 256 bytes"
+			return false
+		}
+		a.openModels()
+		a.editModelFilter(key{text: strings.ReplaceAll(filter, "/", " ")})
+		c.draft, c.cursor, c.draftSource = "", 0, modelKey{}
+		return false
+	}
 	if strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "//") {
 		switch text {
 		case "/quit", "/exit":
@@ -243,6 +272,14 @@ func (a *console) sendChat() bool {
 			a.openModels()
 		case "/provider":
 			a.openProvider()
+		case "/hotkeys", "/session", "/settings":
+			a.openChatSheet(text[1:])
+		case "/inspect":
+			if c.runID != "" {
+				a.inspectRun(c.runID, "")
+			} else {
+				a.notice = "No run in this chat yet"
+			}
 		case "/plugins":
 			a.openPlugins()
 		case "/tools":
@@ -251,8 +288,9 @@ func (a *console) sendChat() bool {
 			a.openWorkspace("sessions")
 		case "/activity":
 			a.openWorkspace("activity")
-		case "/branch":
+		case "/branch", "/fork":
 			a.branch()
+			a.browser.fork = text == "/fork"
 		default:
 			a.notice = "Type / for commands, // for a literal /"
 			return false
@@ -292,7 +330,7 @@ func (a *console) sendChat() bool {
 	}
 	if c.toolsEnabled() {
 		p.request.Tools, p.workspace = c.target.nativeTools()
-		p.request.MaxTurns = chatMaxTurns
+		p.request.MaxTurns = c.maxRequests()
 		a.reviewChat(p)
 	} else {
 		a.submitChat(p)

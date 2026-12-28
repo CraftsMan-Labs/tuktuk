@@ -92,19 +92,18 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 		}
 	}
 
-	hints := "Enter send  ^J newline  Alt-Up/Down history"
-	status := "Ctrl-P models  Ctrl-R chats  Ctrl-T activity"
-	if n >= 72 {
-		hints = "Enter send   Ctrl-J newline   Alt-Up/Down history   PgUp/PgDn transcript"
-		status = "/ commands   ^P models   ^R sessions   ^T activity   ^B plugins"
-	} else if n < len(status) {
-		status = "^P models   ^R sessions   ^T activity"
+	hints := "Enter send   Ctrl-J newline   / commands"
+	status := "^L model   ^R resume   ^T activity"
+	if n >= 64 {
+		status = "Ctrl-L model   Ctrl-R resume   Ctrl-T activity   /hotkeys"
 	}
-	toolMode := "Select a model to use chat tools"
+	toolMode := a.rule(n)
 	switch {
+	case c.target.binding == "":
+		hints = "/ commands   /hotkeys   Ctrl-D quit"
 	case c.toolsEnabled():
-		toolMode = "Tools / up to 4 calls / Ctrl-G"
-		hints = "Enter review   Ctrl-J newline   PgUp/PgDn transcript"
+		toolMode = requestHints[c.maxRequests()]
+		hints = "Enter review   Ctrl-J newline   / commands"
 	case c.textOnly && c.target.mode != "":
 		toolMode = "Text only / Ctrl-G for tools"
 	}
@@ -159,6 +158,9 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 		status, hints = "Declining and continuing with the model...", "PgUp/PgDn scroll   Esc cancel run"
 	case a.busy():
 		status, hints = a.chatBusyStatus(), "PgUp/PgDn transcript   Ctrl-C detach"
+		if a.canDraft() {
+			hints = "Draft the next prompt   Ctrl-C detach"
+		}
 	case a.notice != "":
 		status = a.notice
 	case a.scroll < a.maxScroll():
@@ -168,7 +170,9 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 	}
 
 	if !a.busy() && !a.findActive() {
-		if cmds := c.commands(); len(cmds) != 0 {
+		if a.drawPathChoices(set, statusRow, room, n) {
+			status, hints = "", "Up/Down move   Tab insert   Esc close"
+		} else if cmds := c.commands(); len(cmds) != 0 {
 			count := min(len(cmds), max(0, room-1), 4)
 			first := max(0, c.slash-count+1)
 			for i, cmd := range cmds[first : first+count] {
@@ -184,7 +188,11 @@ func (a *console) drawChat(set, setComposer func(int, string, string), setTransc
 			hints = "Up/Down move   Tab fill   Enter run   Esc close"
 		}
 	}
-	set(statusRow, status, "33")
+	style := "2"
+	if a.notice != "" || a.busy() || a.findActive() {
+		style = "33"
+	}
+	set(statusRow, status, style)
 	if a.findActive() {
 		set(statusRow+1, a.rule(n), "2;36")
 	} else {
@@ -221,9 +229,18 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 	title, badge := "TUKTUK   /   Models", "Details"
 	status, hints := "Enter  Select this model", "Ctrl-R refresh   PgUp/PgDn scroll   Esc back"
 	switch a.layer {
+	case "session":
+		title, badge = "TUKTUK   /   Session", "LOCAL"
+		status, hints = "", "PgUp/PgDn scroll   Esc back"
+	case "hotkeys":
+		title, badge = "TUKTUK   /   Hotkeys", "CHAT"
+		status, hints = "", "PgUp/PgDn scroll   Esc back"
+	case "settings":
+		title, badge = "TUKTUK   /   Settings", "THIS MODEL"
+		status, hints = "Left/Right to change the request limit", "Enter save   Esc cancel"
 	case "chat-consent":
 		title, badge = "TUKTUK   /   Chat consent", "NOT SENT"
-		hints = "PgUp/PgDn scroll   Enter confirm   Esc back"
+		hints = "PgDn review   Ctrl-S authorize   Esc cancel"
 		status = "Type authorize: " + a.input + "_"
 		a.caret, a.caretRow = 20+len(a.input), a.height-3
 	case "setup":
@@ -256,6 +273,7 @@ func (a *console) drawChatOverlay(set func(int, string, string), n int) {
 	} else if a.scroll < a.maxScroll() {
 		status = "PgDn  Review more"
 		if a.layer == "chat-consent" {
+			hints = "PgDn or End to finish review   Esc cancel"
 			a.caret = 0
 		}
 	} else if a.notice != "" {

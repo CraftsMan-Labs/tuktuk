@@ -94,6 +94,10 @@ func findPaths(ctx context.Context, s stage, files []string, pattern relativeGlo
 			matches = append(matches, file)
 		}
 	}
+	return renderPaths(ctx, s, matches, "")
+}
+
+func renderPaths(ctx context.Context, s stage, matches []string, prefix string) (string, error) {
 	slices.Sort(matches)
 	var out strings.Builder
 	for _, match := range slices.Compact(matches) {
@@ -104,7 +108,7 @@ func findPaths(ctx context.Context, s stage, files []string, pattern relativeGlo
 			out.WriteString(truncated)
 			break
 		}
-		if err := checkFindPath(s, match, pattern.dirs); err != nil {
+		if err := checkFindPath(s, prefix+match, strings.HasSuffix(match, "/")); err != nil {
 			return "", err
 		}
 		if out.Len() != 0 {
@@ -169,11 +173,7 @@ func (g Grant) AllowsFindResult(result string) bool {
 	}
 	rows, _ := strings.CutSuffix(result, truncated)
 	for row := range strings.SplitSeq(rows, "\n") {
-		if strings.HasSuffix(row, "/") {
-			if !slices.ContainsFunc(g.Files, func(file string) bool { return strings.HasPrefix(file, row) }) {
-				return false
-			}
-		} else if !slices.Contains(g.Files, row) {
+		if !grantedEntry(g.Files, row) {
 			return false
 		}
 	}

@@ -67,6 +67,12 @@ A fixed lookup status is enough to tell an operator where a file is, but it give
 
 Bundled clients list tools by default on fresh model selection; authorizing model requests and deciding local access remain separate. Existing text chat API requests, private lookup decisions and non-chat plans and journals keep their meaning. Old clients can finish a lookup privately; new clients use the [review contract](plns/API-V1.md#review-and-share-one-file) only when discovery advertises it. For a behavioral rollback, set sharing to `private` or turn tools off, and cancel any pending run you do not intend to finish. For a binary rollback, stop intake and follow the [matched executable, configuration and stopped-home restore procedure](plns/API-V1.md#verify-an-upgrade-and-retain-a-rollback-pair). Preserve the upgraded home separately; do not strip journal fields or replay newer runs as text. An old backup cannot restore newer receipts or transient search results, or recall a shared excerpt from its provider.
 
+### Reviewed changes to staged files
+
+`edit_file` handles one unique match. It cannot fill an empty staged file or change two dependent references together without leaving a partial result between approvals. Both code repairs and configuration updates need those operations. Use the existing workflow proposal for `edit` (one exact span covering all replacements) and `write` (the entire staged file, marked `wholeFile`). Reject oversized evidence rather than shortening the review. Neither tool grants checkout access, creates paths, runs commands or belongs in chat.
+
+Each name requires a new grant and an explicit plan entry. Old proposals and grants keep their meaning. For rollback, disable new plans and restore the [matching pre-upgrade home and executable](plns/API-V1.md#verify-an-upgrade-and-retain-a-rollback-pair). Do not replay new proposals as `edit_file`.
+
 ## Where I draw the security boundary
 
 I want as few external dependencies as practical, but I won’t write my own cryptography to reach zero. I’ll use the standard library first and apply the same [dependency review](feature-matrix.md#dependency-approval) to build tools, transitive packages and code copied into the repository.
